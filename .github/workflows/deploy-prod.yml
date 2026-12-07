@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - '.htaccess'
+      - 'index.php'
       - 'bootstrap.php'
       - 'router.php'
       - 'src/**'
@@ -80,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           : > /tmp/deleted_files.txt
-          TRACKED=".htaccess bootstrap.php router.php src assets api fixtures tenants/.htaccess data/.htaccess VERSION"
+          TRACKED=".htaccess index.php bootstrap.php router.php src assets api fixtures tenants/.htaccess data/.htaccess VERSION"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${SYNC_ALL:-false}" = "true" ]; then
             git ls-files $TRACKED > /tmp/changed_files.txt
           elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then

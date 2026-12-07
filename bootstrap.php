@@ -51,9 +51,31 @@ function ee_cfg(string $key, ?string $default = null): ?string {
     return $default;
 }
 
-// Configurable storage directories (overridable in tests for complete isolation)
-define('EE_TENANTS_DIR', rtrim((string)ee_cfg('EE_TENANTS_DIR', __DIR__ . '/tenants'), '/'));
-define('EE_DATA_DIR', rtrim((string)ee_cfg('EE_DATA_DIR', __DIR__ . '/data'), '/'));
+// Configurable storage directories (overridable in tests for complete isolation).
+// On shared nginx+Apache hosts where the web root is .../html, store runtime tenants/ and data/
+// ONE LEVEL ABOVE html/ so static-file frontends can NEVER serve SQLite DBs, secrets, or raw uploads over HTTP.
+$eeDefaultStorageBase = __DIR__;
+if (basename(__DIR__) === 'html') {
+    $parentDir = dirname(__DIR__);
+    if (is_dir($parentDir) && is_writable($parentDir)) {
+        $eeDefaultStorageBase = $parentDir;
+    }
+}
+define('EE_TENANTS_DIR', rtrim((string)ee_cfg('EE_TENANTS_DIR', $eeDefaultStorageBase . '/tenants'), '/'));
+define('EE_DATA_DIR', rtrim((string)ee_cfg('EE_DATA_DIR', $eeDefaultStorageBase . '/data'), '/'));
+
+// One-time cleanup if an earlier boot created a demo SQLite file inside webroot html/tenants/demo/
+if (EE_TENANTS_DIR !== __DIR__ . '/tenants') {
+    foreach (['election.sqlite', 'election.sqlite-wal', 'election.sqlite-shm'] as $staleDemoFile) {
+        $stalePath = __DIR__ . '/tenants/demo/' . $staleDemoFile;
+        if (is_file($stalePath)) {
+            @unlink($stalePath);
+        }
+    }
+    if (is_dir(__DIR__ . '/tenants/demo')) {
+        @rmdir(__DIR__ . '/tenants/demo');
+    }
+}
 
 // Trusted environment resolution (never trust request HTTP_HOST header)
 $configuredEnv = ee_cfg('APP_ENV');

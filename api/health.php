@@ -41,6 +41,10 @@ try {
 }
 
 // Operational readiness strictly scoped (zero electorate/ballot/tenant counts exposed publicly)
+$realRoot = realpath(EE_ROOT) ?: EE_ROOT;
+$realTenants = realpath(EE_TENANTS_DIR) ?: EE_TENANTS_DIR;
+$storageIsolated = !str_starts_with(str_replace('\\', '/', $realTenants) . '/', str_replace('\\', '/', $realRoot) . '/');
+
 $response = [
     'status'             => $status,
     'app'                => 'societies-elections',
@@ -49,6 +53,7 @@ $response = [
     'default_tenant'     => $activeTenantLabel,
     'database_connected' => $dbConnected,
     'schema_ready'       => $schemaReady,
+    'storage_isolated'   => $storageIsolated,
     'timestamp'          => date('c'),
 ];
 

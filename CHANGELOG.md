@@ -2,6 +2,12 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.1.1] - 2026-12-07
+
+### Security
+- Automatically isolate runtime `tenants/` and `data/` storage one level above `html/` on nginx+Apache shared hosts so static frontends can never expose SQLite databases, tenant secrets, or raw uploads over HTTP (closes #8).
+- Add `storage_isolated` readiness check in `/api/health` and live post-deploy assertion in `deploy-prod.yml`.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

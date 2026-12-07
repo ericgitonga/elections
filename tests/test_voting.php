@@ -295,6 +295,23 @@ try {
         assert_eq('197.232.***.***', VoteEngine::maskIpForStorage('197.232.14.99'), 'IPv4 masked to /16');
     });
 
+    // 9. Outside-webroot storage auto-isolation when deployed under .../html
+    test_case('Outside-webroot storage isolation under html/ webroot', function () use ($tmpBase) {
+        $fakeSite = $tmpBase . '/fake_site';
+        $fakeHtml = $fakeSite . '/html';
+        mkdir($fakeHtml, 0755, true);
+        copy(__DIR__ . '/../bootstrap.php', $fakeHtml . '/bootstrap.php');
+        file_put_contents($fakeHtml . '/VERSION', "0.1.1\n");
+        $cmd = sprintf(
+            'php -r %s',
+            escapeshellarg('putenv("EE_TENANTS_DIR="); putenv("EE_DATA_DIR="); require ' . var_export($fakeHtml . '/bootstrap.php', true) . '; echo EE_TENANTS_DIR . "|" . EE_DATA_DIR;')
+        );
+        $out = trim((string)shell_exec($cmd));
+        [$tDir, $dDir] = explode('|', $out, 2);
+        assert_eq($fakeSite . '/tenants', $tDir, 'EE_TENANTS_DIR resolves one level above html/');
+        assert_eq($fakeSite . '/data', $dDir, 'EE_DATA_DIR resolves one level above html/');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

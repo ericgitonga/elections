@@ -157,7 +157,7 @@ jobs:
           set -euo pipefail
           EXPECTED_VER="$(tr -d '[:space:]' < VERSION)"
           python3 - "$EXPECTED_VER" << 'PYEOF'
-          import json, sys, time, urllib.request
+          import json, sys, time, urllib.error, urllib.request
           expected = sys.argv[1]
           url = "https://elections.ericgitonga.com/api/health"
           last_err = ""
@@ -166,9 +166,22 @@ jobs:
                   req = urllib.request.Request(url, headers={"User-Agent": "ElectionsDeployProbe/1.0", "Cache-Control": "no-cache"})
                   with urllib.request.urlopen(req, timeout=15) as resp:
                       data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                      if resp.status == 200 and data.get("status") == "ok" and data.get("version") == expected:
-                          print(f"Verified elections.ericgitonga.com ready: version={expected}")
-                          sys.exit(0)
+                      if (
+                          resp.status == 200
+                          and data.get("status") == "ok"
+                          and data.get("version") == expected
+                          and data.get("storage_isolated") is True
+                      ):
+                          # Also assert demo SQLite is NOT reachable via HTTP under webroot
+                          try:
+                              urllib.request.urlopen("https://elections.ericgitonga.com/tenants/demo/election.sqlite", timeout=10)
+                              last_err = "CRITICAL: /tenants/demo/election.sqlite was publicly reachable!"
+                          except urllib.error.HTTPError as he:
+                              if he.code in (403, 404):
+                                  print(f"Verified elections.ericgitonga.com ready: version={expected}, storage_isolated=True, sqlite_http={he.code}")
+                                  sys.exit(0)
+                              last_err = f"Unexpected sqlite probe status: {he.code}"
+                          continue
                       last_err = f"HTTP {resp.status}: {data}"
               except Exception as exc:
                   last_err = str(exc)

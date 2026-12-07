@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.2.2] - 2026-12-07
+
+### Fixed
+- Styled `.modal-content` alongside `.modal-card` in `assets/css/style.css` so the Ballot Confirmation (`#confirm-modal`) and Formal Poll Closure (`#close-polls-modal`) dialogs render with a solid white card backdrop, rounded corners, shadow, and gold top accent border (#20).
+
 ## [0.2.1] - 2026-12-07
 
 ### Fixed

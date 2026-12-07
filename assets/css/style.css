@@ -514,7 +514,8 @@ body {
     display: flex;
 }
 
-.modal-card {
+.modal-card,
+.modal-content {
     background: #ffffff;
     max-width: 500px;
     width: 100%;

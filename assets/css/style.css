@@ -1705,3 +1705,29 @@ body {
     color: #ffffff;
     margin-top: 0.75rem;
 }
+
+/* Password Visibility Toggle */
+.password-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+.password-input-wrap input {
+    padding-right: 4.5rem !important;
+}
+.password-toggle-btn {
+    position: absolute;
+    right: 0.45rem;
+    background: #f1f5f9;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    color: var(--brand-primary-dark);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 0.28rem 0.6rem;
+    cursor: pointer;
+    line-height: 1.2;
+}
+.password-toggle-btn:hover {
+    background: #e2e8f0;
+}

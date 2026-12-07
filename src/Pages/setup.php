@@ -408,7 +408,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($loginCsrf) ?>">
                     <div class="form-field">
                         <label for="platform-password">Platform Admin Password</label>
-                        <input id="platform-password" name="platform_password" type="password" required autocomplete="off" placeholder="Enter Platform Admin password">
+                        <div class="password-input-wrap">
+                            <input id="platform-password" name="platform_password" type="password" required autocomplete="off" placeholder="Enter Platform Admin password">
+                            <button type="button" class="password-toggle-btn" data-target="platform-password" aria-pressed="false" aria-label="Show password">Show</button>
+                        </div>
                     </div>
                     <button type="submit" class="btn btn-primary" style="width:100%;">Unlock Setup Wizard &rarr;</button>
                 </form>
@@ -567,7 +570,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     </div>
                     <div class="form-field">
                         <label for="registrar-pin">Returning Officer PIN / Password * (min 6 chars)</label>
-                        <input id="registrar-pin" name="registrar_pin" type="password" required minlength="6" autocomplete="new-password" placeholder="Strong PIN or passphrase">
+                        <div class="password-input-wrap">
+                            <input id="registrar-pin" name="registrar_pin" type="password" required minlength="6" autocomplete="new-password" placeholder="Strong PIN or passphrase">
+                            <button type="button" class="password-toggle-btn" data-target="registrar-pin" aria-pressed="false" aria-label="Show password">Show</button>
+                        </div>
                         <div class="form-help">Stored strictly as a bcrypt hash; never persisted in plaintext.</div>
                     </div>
                     <div class="form-field">
@@ -757,6 +763,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
     <script src="/assets/js/setup.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 <?php endif; ?>
 
+<script src="/assets/js/password-toggle.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 </main>
 </body>
 </html>

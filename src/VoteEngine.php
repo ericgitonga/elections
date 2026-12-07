@@ -908,7 +908,7 @@ class VoteEngine {
                 throw new ElectionRuleException('Voter roll cannot be modified after polls have closed.');
             }
 
-            $isProdLive = (!$this->tenant->isDemo && EE_APP_ENV === 'production' && !defined('EE_TESTING'));
+            $isProdLive = ($this->tenant->isLiveProduction() && EE_APP_ENV === 'production' && !defined('EE_TESTING'));
             if ($isProdLive) {
                 $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE consumed = 1')->fetchColumn();
                 if ($this->tenant->isPollsOpenBySchedule(false) || $ballotsCast > 0) {

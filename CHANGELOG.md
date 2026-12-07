@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.2.1] - 2026-12-07
+
+### Fixed
+- Fix `APP_ENV=production` instantiation failure on new Sandbox or immediately-open organizations by avoiding redundant `syncVoterRoll()` on brand-new databases and scoping the production roll freeze strictly to active paid organizations (closes #18).
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

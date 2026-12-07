@@ -1,0 +1,388 @@
+<?php
+namespace ElectionEngine;
+
+use PDO;
+use RuntimeException;
+
+/**
+ * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
+ */
+class Database {
+    /** @var array<string, PDO> */
+    private static array $instances = [];
+    private static ?PDO $platformInstance = null;
+
+    public static function forTenant(TenantConfig $tenant): PDO {
+        $key = $tenant->tenantId . '|' . $tenant->dbType . '|' . $tenant->sqlitePath;
+        if (!isset(self::$instances[$key])) {
+            $pdo = self::createTenantConnection($tenant);
+            self::initTenantSchema($pdo);
+            self::autoSeedTenant($pdo, $tenant);
+            self::$instances[$key] = $pdo;
+        }
+        return self::$instances[$key];
+    }
+
+    public static function forPlatform(): PDO {
+        if (self::$platformInstance === null) {
+            if (!is_dir(EE_DATA_DIR)) {
+                mkdir(EE_DATA_DIR, 0755, true);
+            }
+            $pdo = new PDO('sqlite:' . EE_DATA_DIR . '/platform.sqlite');
+            $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+            $pdo->exec('PRAGMA journal_mode = WAL;');
+            $pdo->exec('PRAGMA busy_timeout = 5000;');
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS auth_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    client_key TEXT NOT NULL,
+                    attempted_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_platform_auth_lookup ON auth_attempts(scope, client_key, attempted_at);
+            ");
+            self::$platformInstance = $pdo;
+        }
+        return self::$platformInstance;
+    }
+
+    public static function resetConnections(): void {
+        self::$instances = [];
+        self::$platformInstance = null;
+    }
+
+    private static function createTenantConnection(TenantConfig $tenant): PDO {
+        if ($tenant->dbType === 'mysql') {
+            $dsn = sprintf(
+                'mysql:host=%s;dbname=%s;charset=utf8mb4',
+                $tenant->mysqlConfig['host'] ?? 'localhost',
+                $tenant->mysqlConfig['name'] ?? ''
+            );
+            return new PDO(
+                $dsn,
+                $tenant->mysqlConfig['user'] ?? '',
+                $tenant->mysqlConfig['pass'] ?? '',
+                [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                    PDO::ATTR_EMULATE_PREPARES => false,
+                ]
+            );
+        }
+
+        $dir = dirname($tenant->sqlitePath);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $pdo->exec('PRAGMA journal_mode = WAL;');
+        $pdo->exec('PRAGMA busy_timeout = 5000;');
+        return $pdo;
+    }
+
+    public static function initTenantSchema(PDO $pdo): void {
+        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        if ($driver === 'sqlite') {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS voters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    member_name TEXT NOT NULL,
+                    member_group TEXT DEFAULT 'Member',
+                    voting_eligible INTEGER DEFAULT 1,
+                    email TEXT,
+                    telephone TEXT,
+                    consumed INTEGER DEFAULT 0,
+                    consumed_at DATETIME NULL,
+                    attendance_status TEXT DEFAULT 'Pending',
+                    proxy_holder TEXT NULL,
+                    checked_in INTEGER DEFAULT 0,
+                    checked_in_at DATETIME NULL,
+                    last_seen_at DATETIME NULL,
+                    early_vote_allowed INTEGER DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_voters_token_hash ON voters(token_hash);
+                CREATE INDEX IF NOT EXISTS idx_voters_consumed ON voters(consumed);
+
+                CREATE TABLE IF NOT EXISTS votes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ballot_id TEXT NOT NULL,
+                    position_id TEXT NOT NULL DEFAULT 'default',
+                    candidate_name TEXT NOT NULL,
+                    cast_date TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_votes_ballot_id ON votes(ballot_id);
+                CREATE INDEX IF NOT EXISTS idx_votes_position ON votes(position_id);
+                CREATE INDEX IF NOT EXISTS idx_votes_candidate ON votes(candidate_name);
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    details TEXT,
+                    created_at DATETIME NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS page_visits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    visited_at DATETIME NOT NULL,
+                    route TEXT NOT NULL,
+                    token_label TEXT,
+                    ip_address TEXT NOT NULL,
+                    country TEXT,
+                    country_code TEXT,
+                    city TEXT,
+                    isp TEXT,
+                    device_type TEXT,
+                    user_agent TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_visits_visited_at ON page_visits(visited_at);
+                CREATE INDEX IF NOT EXISTS idx_visits_route ON page_visits(route);
+                CREATE INDEX IF NOT EXISTS idx_visits_ip ON page_visits(ip_address);
+
+                CREATE TABLE IF NOT EXISTS election_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT NOT NULL,
+                    updated_at DATETIME NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS auth_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    client_key TEXT NOT NULL,
+                    attempted_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auth_attempts_lookup ON auth_attempts(scope, client_key, attempted_at);
+                CREATE INDEX IF NOT EXISTS idx_auth_attempts_time ON auth_attempts(scope, attempted_at);
+
+                CREATE TABLE IF NOT EXISTS runoff_rounds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    round_number INTEGER UNIQUE NOT NULL,
+                    position_id TEXT NOT NULL DEFAULT 'default',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    seats_to_fill INTEGER NOT NULL,
+                    candidates_json TEXT NOT NULL,
+                    opened_at DATETIME NOT NULL,
+                    closed_at DATETIME NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS runoff_ballot_consumption (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    round_id INTEGER NOT NULL,
+                    voter_id INTEGER NOT NULL,
+                    consumed_at DATETIME NOT NULL,
+                    UNIQUE(round_id, voter_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_runoff_consumption_round ON runoff_ballot_consumption(round_id);
+
+                CREATE TABLE IF NOT EXISTS runoff_votes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    round_id INTEGER NOT NULL,
+                    ballot_id TEXT NOT NULL,
+                    candidate_name TEXT NOT NULL,
+                    cast_date TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_runoff_votes_round ON runoff_votes(round_id);
+                CREATE INDEX IF NOT EXISTS idx_runoff_votes_ballot ON runoff_votes(ballot_id);
+            ");
+
+            $seedClosedStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
+            $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);
+        } else {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS voters (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    token_hash VARCHAR(64) UNIQUE NOT NULL,
+                    member_name VARCHAR(120) NOT NULL,
+                    member_group VARCHAR(60) DEFAULT 'Member',
+                    voting_eligible TINYINT(1) DEFAULT 1,
+                    email VARCHAR(120) NULL,
+                    telephone VARCHAR(30) NULL,
+                    consumed TINYINT(1) DEFAULT 0,
+                    consumed_at DATETIME NULL,
+                    attendance_status VARCHAR(30) DEFAULT 'Pending',
+                    proxy_holder VARCHAR(120) NULL,
+                    checked_in TINYINT(1) DEFAULT 0,
+                    checked_in_at DATETIME NULL,
+                    last_seen_at DATETIME NULL,
+                    early_vote_allowed TINYINT(1) DEFAULT 0,
+                    INDEX idx_voters_token_hash (token_hash),
+                    INDEX idx_voters_consumed (consumed)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS votes (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    ballot_id VARCHAR(64) NOT NULL,
+                    position_id VARCHAR(64) NOT NULL DEFAULT 'default',
+                    candidate_name VARCHAR(120) NOT NULL,
+                    cast_date VARCHAR(20) NOT NULL,
+                    INDEX idx_votes_ballot_id (ballot_id),
+                    INDEX idx_votes_position (position_id),
+                    INDEX idx_votes_candidate (candidate_name)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    action VARCHAR(64) NOT NULL,
+                    details TEXT NULL,
+                    created_at DATETIME NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS page_visits (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    visited_at DATETIME NOT NULL,
+                    route VARCHAR(120) NOT NULL,
+                    token_label VARCHAR(64) NULL,
+                    ip_address VARCHAR(45) NOT NULL,
+                    country VARCHAR(64) NULL,
+                    country_code VARCHAR(10) NULL,
+                    city VARCHAR(64) NULL,
+                    isp VARCHAR(120) NULL,
+                    device_type VARCHAR(20) NULL,
+                    user_agent VARCHAR(255) NULL,
+                    INDEX idx_visits_visited_at (visited_at),
+                    INDEX idx_visits_route (route),
+                    INDEX idx_visits_ip (ip_address)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS election_settings (
+                    setting_key VARCHAR(64) PRIMARY KEY,
+                    setting_value VARCHAR(255) NOT NULL,
+                    updated_at DATETIME NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS auth_attempts (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    scope VARCHAR(32) NOT NULL,
+                    client_key VARCHAR(64) NOT NULL,
+                    attempted_at INT NOT NULL,
+                    INDEX idx_auth_attempts_lookup (scope, client_key, attempted_at),
+                    INDEX idx_auth_attempts_time (scope, attempted_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS runoff_rounds (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    round_number INT UNIQUE NOT NULL,
+                    position_id VARCHAR(64) NOT NULL DEFAULT 'default',
+                    status VARCHAR(16) NOT NULL DEFAULT 'open',
+                    seats_to_fill INT NOT NULL,
+                    candidates_json TEXT NOT NULL,
+                    opened_at DATETIME NOT NULL,
+                    closed_at DATETIME NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS runoff_ballot_consumption (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    round_id INT NOT NULL,
+                    voter_id INT NOT NULL,
+                    consumed_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_runoff_round_voter (round_id, voter_id),
+                    INDEX idx_runoff_consumption_round (round_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS runoff_votes (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    round_id INT NOT NULL,
+                    ballot_id VARCHAR(64) NOT NULL,
+                    candidate_name VARCHAR(120) NOT NULL,
+                    cast_date VARCHAR(20) NOT NULL,
+                    INDEX idx_runoff_votes_round (round_id),
+                    INDEX idx_runoff_votes_ballot (ballot_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            ");
+
+            $seedClosedStmt = $pdo->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
+            $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);
+        }
+    }
+
+    private static function autoSeedTenant(PDO $pdo, TenantConfig $tenant): void {
+        try {
+            $votersData = [];
+            $seedFile = $tenant->tenantDir . '/seed_voters.json';
+            if (is_file($seedFile) && is_readable($seedFile)) {
+                $decoded = json_decode((string)file_get_contents($seedFile), true);
+                if (is_array($decoded)) {
+                    $votersData = $decoded;
+                }
+            } elseif ($tenant->isDemo && !empty($tenant->demoVotersSeed)) {
+                foreach ($tenant->demoVotersSeed as $dv) {
+                    if (!is_array($dv) || empty($dv['member_name'])) {
+                        continue;
+                    }
+                    $code = (string)($dv['token'] ?? '');
+                    if ($code === '') {
+                        continue;
+                    }
+                    $votersData[] = [
+                        'token_hash'      => VoteEngine::hashTokenWithSecret($code, $tenant->appSecret),
+                        'member_name'     => (string)$dv['member_name'],
+                        'member_group'    => (string)($dv['member_group'] ?? 'Full Member'),
+                        'voting_eligible' => array_key_exists('voting_eligible', $dv) ? (int)!empty($dv['voting_eligible']) : 1,
+                        'email'           => $dv['email'] ?? null,
+                        'telephone'       => $dv['telephone'] ?? null,
+                    ];
+                }
+            }
+
+            if (empty($votersData)) {
+                return;
+            }
+
+            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            $sqliteTx = false;
+            if ($driver === 'sqlite') {
+                $pdo->exec('BEGIN IMMEDIATE');
+                $sqliteTx = true;
+            } else {
+                $pdo->beginTransaction();
+            }
+
+            try {
+                $count = (int)$pdo->query('SELECT COUNT(*) FROM voters')->fetchColumn();
+                if ($count === 0) {
+                    $insertSql = $driver === 'sqlite'
+                        ? 'INSERT OR IGNORE INTO voters (token_hash, member_name, member_group, voting_eligible, email, telephone) VALUES (:hash, :name, :grp, :elig, :email, :phone)'
+                        : 'INSERT IGNORE INTO voters (token_hash, member_name, member_group, voting_eligible, email, telephone) VALUES (:hash, :name, :grp, :elig, :email, :phone)';
+                    $stmt = $pdo->prepare($insertSql);
+                    foreach ($votersData as $v) {
+                        if (empty($v['token_hash']) || empty($v['member_name'])) {
+                            continue;
+                        }
+                        $stmt->execute([
+                            ':hash'  => (string)$v['token_hash'],
+                            ':name'  => (string)$v['member_name'],
+                            ':grp'   => (string)($v['member_group'] ?? 'Member'),
+                            ':elig'  => array_key_exists('voting_eligible', $v) ? (int)!empty($v['voting_eligible']) : 1,
+                            ':email' => $v['email'] ?? null,
+                            ':phone' => $v['telephone'] ?? null,
+                        ]);
+                    }
+                }
+                if ($sqliteTx) {
+                    $pdo->exec('COMMIT');
+                } else {
+                    $pdo->commit();
+                }
+            } catch (\Throwable $inner) {
+                if ($sqliteTx) {
+                    @$pdo->exec('ROLLBACK');
+                } elseif ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $inner;
+            }
+        } catch (\Throwable $e) {
+            error_log('Tenant auto-seed failed: ' . $e->getMessage());
+        }
+    }
+}

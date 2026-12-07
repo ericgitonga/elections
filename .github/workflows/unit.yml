@@ -1,0 +1,26 @@
+name: Unit & Security Tests
+
+on:
+  push:
+    branches: [main, preview]
+  pull_request:
+    branches: [main, preview]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo, pdo_sqlite, sqlite3, json, mbstring, zip, gd, fileinfo
+
+      - name: Run Unit & Multi-Tenant Engine Tests
+        run: php -d zend.assertions=1 tests/test_voting.php
+
+      - name: Run HTTP Security, Cross-Tenant Isolation & Setup Wizard Tests
+        run: php -d zend.assertions=1 tests/test_http_security.php

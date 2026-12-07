@@ -1,0 +1,310 @@
+<?php
+/**
+ * Societies Elections Platform — Automated Unit & Multi-Tenant Engine Test Suite
+ * Run: php -d zend.assertions=1 tests/test_voting.php
+ */
+
+declare(strict_types=1);
+
+define('EE_TESTING', true);
+
+$tmpBase = sys_get_temp_dir() . '/ee_unit_' . bin2hex(random_bytes(4));
+mkdir($tmpBase . '/tenants', 0755, true);
+mkdir($tmpBase . '/data', 0755, true);
+putenv('EE_TENANTS_DIR=' . $tmpBase . '/tenants');
+putenv('EE_DATA_DIR=' . $tmpBase . '/data');
+putenv('APP_ENV=development');
+
+require_once __DIR__ . '/../bootstrap.php';
+require_once __DIR__ . '/../src/TenantConfig.php';
+require_once __DIR__ . '/../src/Database.php';
+require_once __DIR__ . '/../src/VoteEngine.php';
+require_once __DIR__ . '/../src/TenantManager.php';
+
+use ElectionEngine\TenantConfig;
+use ElectionEngine\TenantManager;
+use ElectionEngine\Database;
+use ElectionEngine\VoteEngine;
+use ElectionEngine\ElectionRuleException;
+
+$passed = 0;
+
+function test_case(string $name, callable $fn): void {
+    global $passed;
+    echo "[Test " . ($passed + 1) . "] {$name}... ";
+    $fn();
+    $passed++;
+    echo "PASSED\n";
+}
+
+function assert_true(bool $cond, string $msg): void {
+    if (!$cond) {
+        throw new RuntimeException("Assertion failed: {$msg}");
+    }
+}
+
+function assert_eq($expected, $actual, string $msg): void {
+    if ($expected !== $actual) {
+        throw new RuntimeException("Assertion failed ({$msg}): expected " . var_export($expected, true) . ", got " . var_export($actual, true));
+    }
+}
+
+try {
+    // 1. Demo fixture integrity & zero AAMC PII
+    test_case('Bundled Societies Elections Demo fixture & 8 mock candidates', function () {
+        $demo = TenantManager::loadDemo('/');
+        assert_eq('Societies Elections Demo', $demo->orgName, 'Demo org name');
+        assert_eq('DEMO', $demo->shortCode, 'Demo shortCode');
+        assert_true($demo->isDemo, 'isDemo flag');
+        assert_eq(2, count($demo->positions), 'Demo has 2 positions');
+        $allCands = $demo->getAllCandidates();
+        assert_eq(8, count($allCands), 'Demo has all 8 mock candidates');
+        $names = array_column($allCands, 'name');
+        assert_true(in_array('Aaron Brady', $names, true), 'Contains Aaron Brady');
+        assert_true(in_array('Vanessa Navratilova', $names, true), 'Contains Vanessa Navratilova');
+        $fixtureRaw = file_get_contents(TenantManager::demoFixturePath());
+        assert_true(stripos((string)$fixtureRaw, 'Alliance Alumni Mixed Choir') === false, 'No AAMC name in demo fixture');
+        assert_true(stripos((string)$fixtureRaw, 'SOCA-L5SEYGP') === false, 'No AAMC reg no in demo fixture');
+    });
+
+    // 2. Slug validation & reserved blocklist
+    test_case('Tenant slug allowlist & reserved slug blocking', function () {
+        assert_true(TenantConfig::isValidSlug('agaa-2027'), 'Valid slug accepted');
+        assert_true(TenantConfig::isValidSlug('kilimani-estate'), 'Valid hyphenated slug accepted');
+        assert_true(!TenantConfig::isValidSlug('demo'), 'Reserved demo rejected for live tenants');
+        assert_true(!TenantConfig::isValidSlug('setup'), 'Reserved setup rejected');
+        assert_true(!TenantConfig::isValidSlug('../etc'), 'Path traversal rejected');
+        assert_true(!TenantConfig::isValidSlug('UPPER_CASE'), 'Uppercase/underscore rejected');
+        assert_true(!TenantConfig::isValidSlug('ab'), 'Too short slug rejected');
+    });
+
+    // 3. Dynamic hex color sanitization & shade derivation
+    test_case('Dynamic brand CSS theming & XSS color rejection', function () {
+        assert_eq('#1b4332', TenantConfig::sanitizeHexColor('#1B4332', '#1a2b4c'), 'Valid hex normalized');
+        assert_eq('#1a2b4c', TenantConfig::sanitizeHexColor('red; background:url(x)', '#1a2b4c'), 'CSS injection rejected');
+        $demo = TenantManager::loadDemo('/');
+        $vars = $demo->cssThemeVariables();
+        assert_true(isset($vars['--brand-primary'], $vars['--brand-primary-dark'], $vars['--brand-accent']), 'Theme CSS vars present');
+        foreach ($vars as $v) {
+            assert_true((bool)preg_match('/^#[0-9a-f]{6}$/', $v), "Derived shade {$v} is safe hex");
+        }
+    });
+
+    // 4. Multi-position atomic ballot casting, validation & double-vote blocking on Demo
+    test_case('Multi-position atomic ballot casting & double-vote blocking', function () {
+        $demo = TenantManager::loadDemo('/');
+        $engine = new VoteEngine($demo);
+
+        // Missing chairperson selection rejected
+        $threw = false;
+        try {
+            $engine->castBallot('DEMO-VOTR-0001', ['chairperson' => [], 'general_committee' => ['Bramwel Chan']]);
+        } catch (ElectionRuleException $e) {
+            $threw = true;
+        }
+        assert_true($threw, 'Empty required position rejected');
+
+        // Exceeding maxSelections rejected
+        $threw = false;
+        try {
+            $engine->castBallot('DEMO-VOTR-0001', [
+                'chairperson' => ['Aaron Brady'],
+                'general_committee' => ['Bramwel Chan', 'Diego Haaland', 'Rodman Jordan', 'Sophia Perez'],
+            ]);
+        } catch (ElectionRuleException $e) {
+            $threw = true;
+        }
+        assert_true($threw, 'Over-selection (>3) rejected');
+
+        // Valid multi-position ballot accepted
+        $receipt = $engine->castBallot('DEMO-VOTR-0001', [
+            'chairperson' => ['Halima Duchamps'],
+            'general_committee' => ['Bramwel Chan', 'Vanessa Navratilova'],
+        ]);
+        assert_true($receipt['success'], 'Valid ballot recorded');
+        assert_true($demo->isValidBallotId($receipt['ballot_id']), 'Receipt ID matches DEMO prefix');
+        assert_eq(3, $receipt['selections_count'], '3 total selections across 2 positions');
+
+        // Replay blocked atomically
+        $replayed = false;
+        try {
+            $engine->castBallot('DEMO-VOTR-0001', [
+                'chairperson' => ['Aaron Brady'],
+                'general_committee' => ['Sophia Perez'],
+            ]);
+        } catch (ElectionRuleException $e) {
+            $replayed = true;
+        }
+        assert_true($replayed, 'Double-vote blocked');
+
+        // Ballot secrecy: date-only cast_date & zero voter linkage
+        $pdo = $engine->getDb();
+        $voteRows = $pdo->query('SELECT ballot_id, position_id, candidate_name, cast_date FROM votes')->fetchAll(PDO::FETCH_ASSOC);
+        assert_eq(3, count($voteRows), '3 decoupled vote rows stored');
+        foreach ($voteRows as $vr) {
+            assert_true((bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $vr['cast_date']), 'cast_date is date-only');
+        }
+        $consumedAt = (string)$pdo->query("SELECT consumed_at FROM voters WHERE consumed = 1 LIMIT 1")->fetchColumn();
+        assert_true(str_ends_with($consumedAt, ':00:00'), 'consumed_at is hour-bucketed');
+    });
+
+    // 5. Practice sandbox isolation
+    test_case('Practice sandbox dry-run isolation', function () {
+        $demo = TenantManager::loadDemo('/');
+        $engine = new VoteEngine($demo);
+        $beforeCount = (int)$engine->getDb()->query('SELECT COUNT(*) FROM votes')->fetchColumn();
+        $sim = $engine->castBallot($demo->testVoterToken, [
+            'chairperson' => ['Aaron Brady'],
+            'general_committee' => ['Diego Haaland'],
+        ], true);
+        assert_true(!empty($sim['is_test']), 'Marked as test ballot');
+        assert_true(str_starts_with($sim['ballot_id'], 'DEMO-TEST-'), 'Uses DEMO-TEST- prefix');
+        $afterCount = (int)$engine->getDb()->query('SELECT COUNT(*) FROM votes')->fetchColumn();
+        assert_eq($beforeCount, $afterCount, 'Practice ballot did not alter official votes');
+    });
+
+    // 6. Demo reset
+    test_case('One-click Demo reset clears ballots & resets turnout', function () {
+        assert_true(TenantManager::resetDemo(), 'resetDemo succeeded');
+        $demo = TenantManager::loadDemo('/');
+        $engine = new VoteEngine($demo);
+        $turnout = $engine->getAggregateTurnout();
+        assert_eq(0, $turnout['ballots_cast'], 'Zero ballots after demo reset');
+        assert_eq(18, $turnout['total_voters'], '18 accredited demo voters preserved');
+    });
+
+    // 7. Tenant instantiation, CSV token minting, abstain support & cross-tenant isolation
+    test_case('Tenant instantiation, CSV token generation, abstain & cross-tenant isolation', function () {
+        $csv = "Name,Email,Phone,Group,Eligible\n"
+            . "Alice Njeri,alice@acme.org,+254700111222,Full,Y\n"
+            . "Bob Omondi,bob@acme.org,+254700111223,Full,Y\n"
+            . "Carol Wambui,carol@acme.org,+254700111224,Full,Y\n"
+            . "David Observer,david@acme.org,+254700111225,Associate,N\n";
+
+        $payload = [
+            'tenantId' => 'acme-society',
+            'organization' => [
+                'name' => 'Acme Residents Society',
+                'shortCode' => 'ACME',
+                'tagline' => '2027 Estate AGM',
+                'electionTitle' => 'Estate Board Elections',
+                'primaryColor' => '#1b4332',
+                'accentColor' => '#d4a017',
+                'timezone' => 'Africa/Nairobi',
+            ],
+            'schedule' => [
+                'pollsOpenAt' => date('c', time() - 3600),
+                'tallyRevealDelaySeconds' => 0,
+                'statusOverride' => 'open',
+            ],
+            'governance' => [
+                'quorumEnabled' => true,
+                'quorumNumerator' => 2,
+                'quorumDenominator' => 3,
+                'allowEarlyVoting' => true,
+                'enableRunoffs' => true,
+            ],
+            'positions' => [
+                [
+                    'id' => 'chair',
+                    'title' => 'Chairperson',
+                    'seats' => 1,
+                    'minSelections' => 1,
+                    'maxSelections' => 1,
+                    'candidates' => [
+                        ['name' => 'Candidate Alpha'],
+                        ['name' => 'Candidate Beta'],
+                    ],
+                ],
+                [
+                    'id' => 'treasurer',
+                    'title' => 'Treasurer',
+                    'seats' => 1,
+                    'minSelections' => 0, // Abstain allowed!
+                    'maxSelections' => 1,
+                    'candidates' => [
+                        ['name' => 'Candidate Gamma'],
+                        ['name' => 'Candidate Delta'],
+                    ],
+                ],
+            ],
+        ];
+
+        $res = TenantManager::instantiateTenant($payload, 'SecPin9876', $csv, 'https://elections.ericgitonga.com');
+        assert_eq(3, $res['voters_seeded'], '3 eligible voters seeded (1 observer excluded)');
+        assert_eq(4, count($res['dispatch_rows']), '4 dispatch rows (including observer notice)');
+        $aliceCode = $res['dispatch_rows'][0]['access_code'];
+        $bobCode = $res['dispatch_rows'][1]['access_code'];
+        $carolCode = $res['dispatch_rows'][2]['access_code'];
+        assert_true(str_starts_with($aliceCode, 'ACME-'), 'Token uses ACME- prefix');
+        assert_eq('', $res['dispatch_rows'][3]['access_code'], 'Observer gets no voting code');
+
+        $acme = TenantManager::loadTenant('acme-society');
+        assert_true($acme !== null, 'Tenant loaded from disk');
+        assert_true($acme->verifyRegistrarPin('SecPin9876'), 'Hashed RO PIN verified');
+        assert_true(!$acme->verifyRegistrarPin('wrongpin'), 'Wrong RO PIN rejected');
+
+        // Cross-tenant isolation: DEMO token must NEVER work on ACME, and ACME token must NEVER work on DEMO
+        $acmeEngine = new VoteEngine($acme);
+        $demoEngine = new VoteEngine(TenantManager::loadDemo('/'));
+        assert_true($acmeEngine->verifyToken('DEMO-VOTR-0001') === null, 'Demo token rejected on ACME');
+        assert_true($demoEngine->verifyToken($aliceCode) === null, 'ACME token rejected on Demo');
+
+        // Cast ballot with abstention on optional Treasurer position
+        $r1 = $acmeEngine->castBallot($aliceCode, ['chair' => ['Candidate Alpha'], 'treasurer' => []]);
+        assert_true(str_starts_with($r1['ballot_id'], 'ACME-'), 'ACME receipt prefix');
+        assert_eq(1, $r1['selections_count'], 'Abstain accepted when minSelections=0');
+
+        // Create a tie for Chairperson (1-1) so we test per-position cutoff tie-break run-off!
+        $acmeEngine->castBallot($bobCode, ['chair' => ['Candidate Beta'], 'treasurer' => ['Candidate Gamma']]);
+        // Quorum is 2/3 of 3 = 2 -> 2 ballots cast satisfies quorum!
+        assert_true($acmeEngine->setPollsClosed(true, true, false), 'Polls closed after meeting 2/3 quorum');
+
+        $ties = $acmeEngine->getPendingCutoffTies();
+        assert_true(isset($ties['chair']), 'Cutoff tie detected on chair');
+        assert_true(!isset($ties['treasurer']), 'No tie on treasurer (1-0)');
+
+        // Launch & complete run-off round 1 for Chairperson
+        $ro = $acmeEngine->launchRunoffFromTie('chair');
+        assert_eq(1, $ro['round_number'], 'Run-off Round 1 created');
+        $roBallot = $acmeEngine->castRunoffBallot($carolCode, ['Candidate Alpha']);
+        assert_true(str_starts_with($roBallot['ballot_id'], 'ACME-R1-'), 'Run-off ballot ID has ACME-R1- prefix');
+        assert_true($acmeEngine->closeRunoffRound($ro['id']), 'Run-off round closed');
+        $roRes = $acmeEngine->getRunoffResults($ro['id']);
+        assert_eq('Candidate Alpha', $roRes['classified']['rows'][0]['name'], 'Run-off winner resolved');
+        assert_eq('elected', $roRes['classified']['rows'][0]['seat_status'], 'Run-off winner marked elected');
+        assert_eq([], $acmeEngine->getPendingCutoffTies(), 'No pending ties remaining');
+
+        // Standalone ZIP export
+        $zipPath = TenantManager::buildStandaloneExportZip('acme-society');
+        assert_true(is_file($zipPath) && filesize($zipPath) > 200, 'Standalone ZIP export generated');
+        @unlink($zipPath);
+
+        // Tenant list & purge
+        $tenants = TenantManager::listTenants();
+        assert_eq(1, count($tenants), '1 instantiated tenant listed');
+        assert_true(TenantManager::purgeTenant('acme-society'), 'Tenant purged cleanly');
+        assert_true(!TenantManager::tenantExists('acme-society'), 'Purged tenant no longer exists');
+    });
+
+    // 8. CSV formula neutralization & masked IP telemetry
+    test_case('CSV formula neutralization & masked IP telemetry', function () {
+        assert_eq("'=CMD()", VoteEngine::sanitizeCsvCell('=CMD()'), 'Leading = neutralized');
+        assert_eq("'+1+1", VoteEngine::sanitizeCsvCell('+1+1'), 'Leading + neutralized');
+        assert_eq("'@SUM(A1)", VoteEngine::sanitizeCsvCell('@SUM(A1)'), 'Leading @ neutralized');
+        assert_eq('197.232.***.***', VoteEngine::maskIpForStorage('197.232.14.99'), 'IPv4 masked to /16');
+    });
+
+    echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
+} finally {
+    Database::resetConnections();
+    // Cleanup temporary test directory
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($tmpBase, RecursiveDirectoryIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($it as $file) {
+        $file->isDir() ? @rmdir($file->getPathname()) : @unlink($file->getPathname());
+    }
+    @rmdir($tmpBase);
+}

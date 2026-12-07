@@ -1,0 +1,36 @@
+name: E2E Verification
+
+on:
+  push:
+    branches: [main, preview]
+  pull_request:
+    branches: [main, preview]
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo, pdo_sqlite, sqlite3, json, mbstring, zip, gd, fileinfo
+
+      - name: PHP Syntax Lint
+        run: find . -name "*.php" -not -path "*/.git/*" -exec php -l {} \;
+
+      - name: Setup Python & Playwright
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright Chromium
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: Run Cross-Browser E2E Suite
+        run: python tests/test_browsers.py

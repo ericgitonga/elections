@@ -1,0 +1,178 @@
+name: Deploy Production (elections.ericgitonga.com)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.htaccess'
+      - 'index.php'
+      - 'bootstrap.php'
+      - 'router.php'
+      - 'src/**'
+      - 'assets/**'
+      - 'api/**'
+      - 'fixtures/**'
+      - 'tenants/.htaccess'
+      - 'data/.htaccess'
+      - 'VERSION'
+      - '.github/workflows/deploy-prod.yml'
+      - '.github/scripts/ftps_deploy.py'
+      - '.github/scripts/letsencrypt_geny_intermediates.pem'
+  workflow_dispatch:
+    inputs:
+      sync_all:
+        description: 'Upload all tracked application files instead of only commit diff'
+        required: false
+        default: 'true'
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ftp-deploy-elections-prod
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy-prod:
+    name: Test and Upload to elections.ericgitonga.com
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo, pdo_sqlite, sqlite3, json, mbstring, zip, gd, fileinfo
+
+      - name: Run Pre-Deploy Verification
+        run: |
+          set -euo pipefail
+          find . -name "*.php" -not -path "*/.git/*" -exec php -l {} \;
+          php -d zend.assertions=1 tests/test_voting.php
+          php -d zend.assertions=1 tests/test_http_security.php
+
+      - name: Check FTPS Secrets
+        id: check_creds
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          if [ -n "$FTP_SERVER" ] && [ -n "$FTP_USERNAME" ] && [ -n "$FTP_PASSWORD" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=FTPS Secrets Missing::Configure FTP_SERVER, FTP_USERNAME, and FTP_PASSWORD to enable automated FTPS deployment."
+          fi
+
+      - name: Detect Pertinent Changed Files
+        if: steps.check_creds.outputs.configured == 'true'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          SYNC_ALL: ${{ inputs.sync_all }}
+        run: |
+          set -euo pipefail
+          : > /tmp/deleted_files.txt
+          TRACKED=".htaccess index.php bootstrap.php router.php src assets api fixtures tenants/.htaccess data/.htaccess VERSION"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${SYNC_ALL:-false}" = "true" ]; then
+            git ls-files $TRACKED > /tmp/changed_files.txt
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            git diff -M --name-only --diff-filter=ACMRT "$BEFORE_SHA" "$AFTER_SHA" -- $TRACKED > /tmp/changed_files.txt
+            git diff -M --name-status "$BEFORE_SHA" "$AFTER_SHA" -- $TRACKED | python3 .github/scripts/ftps_deploy.py --mode prod --extract-retired-from-stdin > /tmp/deleted_files.txt || true
+          else
+            git ls-files $TRACKED > /tmp/changed_files.txt
+          fi
+          cat /tmp/changed_files.txt
+
+      - name: Auto-Detect Subdomain Root & Upload via FTPS
+        if: steps.check_creds.outputs.configured == 'true'
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_SERVER_DIR: ${{ secrets.FTP_SERVER_DIR }}
+        run: |
+          set -euo pipefail
+          RESOLVED_ROOT="$(python3 - << 'PYEOF'
+          import os, sys
+          sys.path.insert(0, ".github/scripts")
+          from ftps_deploy import connect_verified_ftps
+
+          explicit = os.environ.get("FTP_SERVER_DIR", "").strip()
+          if explicit:
+              print(explicit)
+              sys.exit(0)
+
+          ftp = connect_verified_ftps(
+              os.environ["FTP_SERVER"],
+              os.environ["FTP_USERNAME"],
+              os.environ["FTP_PASSWORD"],
+              tls_servername="angryhosting.com",
+          )
+          candidates = [
+              "/ericgitonga.com/elections/html",
+              "/ericgitonga.com/elections",
+              "/elections.ericgitonga.com/www/html",
+              "/elections.ericgitonga.com/html",
+              "/elections.ericgitonga.com",
+          ]
+          found = ""
+          for cand in candidates:
+              try:
+                  ftp.cwd(cand)
+                  found = cand
+                  break
+              except Exception:
+                  continue
+          if not found:
+              listing = []
+              try:
+                  ftp.retrlines("LIST /ericgitonga.com", listing.append)
+              except Exception:
+                  ftp.retrlines("LIST /", listing.append)
+              ftp.quit()
+              raise SystemExit("Could not auto-detect elections.ericgitonga.com root. Set FTP_SERVER_DIR secret. Listing: " + " | ".join(listing))
+          ftp.quit()
+          print(found)
+          PYEOF
+          )"
+          echo "Deploying to remote root: $RESOLVED_ROOT"
+          TLS_ARG=()
+          if [[ "${FTP_SERVER}" != "angryhosting.com" && "${FTP_SERVER}" != *.angryhosting.com ]]; then
+            TLS_ARG=(--tls-servername "angryhosting.com")
+          fi
+          python3 .github/scripts/ftps_deploy.py --mode prod --app-root "$RESOLVED_ROOT" --files-list /tmp/changed_files.txt --deleted-files-list /tmp/deleted_files.txt --release-sha "${GITHUB_SHA}" "${TLS_ARG[@]}"
+
+      - name: Verify Live Health Readiness
+        if: steps.check_creds.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="$(tr -d '[:space:]' < VERSION)"
+          python3 - "$EXPECTED_VER" << 'PYEOF'
+          import json, sys, time, urllib.request
+          expected = sys.argv[1]
+          url = "https://elections.ericgitonga.com/api/health"
+          last_err = ""
+          for _ in range(8):
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "ElectionsDeployProbe/1.0", "Cache-Control": "no-cache"})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      if resp.status == 200 and data.get("status") == "ok" and data.get("version") == expected:
+                          print(f"Verified elections.ericgitonga.com ready: version={expected}")
+                          sys.exit(0)
+                      last_err = f"HTTP {resp.status}: {data}"
+              except Exception as exc:
+                  last_err = str(exc)
+              time.sleep(3)
+          print(f"::error title=Readiness Failed::{last_err}")
+          sys.exit(1)
+          PYEOF

@@ -1,0 +1,52 @@
+<?php
+/**
+ * Shared bottom layout partial: closing </main> and organization-driven footer.
+ * Expected variables:
+ *   \ElectionEngine\TenantConfig $tenant
+ */
+?>
+</main>
+
+<footer class="site-footer no-print">
+    <div class="header-container">
+        <p>&copy; <?= date('Y') ?> <?= htmlspecialchars($tenant->orgName) ?>. All rights reserved.</p>
+        <p style="margin-top: 0.25rem;">
+            <span class="footer-rule-badge"><?= htmlspecialchars($tenant->governingRule) ?></span>
+            <?php if ($tenant->registrationNumber !== ''): ?>
+                &bull; <span>Reg. <?= htmlspecialchars($tenant->registrationNumber) ?></span>
+            <?php endif; ?>
+        </p>
+
+        <?php if (!empty($tenant->footerLinks)): ?>
+        <div class="footer-links-row" style="margin-top: 0.65rem; display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap;">
+            <?php foreach ($tenant->footerLinks as $lnk): ?>
+                <?php
+                    $label = trim((string)($lnk['label'] ?? ''));
+                    $href = trim((string)($lnk['url'] ?? ''));
+                    if ($label === '' || !preg_match('#^(https?://|/)#i', $href)) continue;
+                ?>
+                <a href="<?= htmlspecialchars($href) ?>" <?= str_starts_with($href, 'http') ? 'target="_blank" rel="noopener noreferrer"' : '' ?> style="color: var(--brand-accent-light); text-decoration: none; font-size: 0.85rem;">
+                    <?= htmlspecialchars($label) ?>
+                </a>
+            <?php endforeach; ?>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($tenant->privacyLawName !== ''): ?>
+        <div class="dpa-footer-notice" style="margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid rgba(255,255,255,0.12); font-size: 0.78rem; color: #cbd5e1; max-width: 680px; margin-left: auto; margin-right: auto; line-height: 1.55;">
+            <strong>Privacy &amp; Ballot Secrecy Notice (<?= htmlspecialchars($tenant->privacyLawName) ?>):</strong>
+            Voter eligibility records are physically decoupled from cast ballot selections. No administrator, Returning Officer, or system operator can trace any ballot back to an individual voter.
+        </div>
+        <?php endif; ?>
+
+        <p style="margin-top: 0.75rem; font-size: 0.74rem; opacity: 0.7;">
+            Powered by Societies Elections Engine v<?= htmlspecialchars(EE_APP_VERSION) ?>
+            <?php if ($tenant->isDemo): ?>
+                &bull; <a href="/setup" style="color: #e2e8f0;">Launch Setup Wizard</a>
+            <?php endif; ?>
+        </p>
+    </div>
+</footer>
+
+</body>
+</html>

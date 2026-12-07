@@ -1,0 +1,4 @@
+{
+  "buildCommand": "echo 'Native PHP FTPS project; Vercel deployment disabled.'",
+  "ignoreCommand": "exit 0"
+}

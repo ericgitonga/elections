@@ -1,0 +1,135 @@
+<?php
+/**
+ * Shared top layout partial: <head>, dynamic org theme CSS variables, Demo Presentation Bar, and site header.
+ * Expected variables:
+ *   \ElectionEngine\TenantConfig $tenant
+ *   string $pageTitle
+ *   string $pageSubtitle (optional)
+ *   bool   $isPractice (optional)
+ *   bool   $isRunoffActive (optional)
+ *   array  $activeRunoff (optional)
+ *   bool   $showHeaderNav (optional, default true)
+ *   bool   $scrubUrlToken (optional)
+ *   string $scrubUrlTarget (optional)
+ *   string $extraHeadHtml (optional)
+ */
+$pageSubtitle = $pageSubtitle ?? ($isPractice ?? false ? ($tenant->tagline . ' — Practice Sandbox') : $tenant->tagline);
+$showHeaderNav = $showHeaderNav ?? true;
+$isPracticeFlag = !empty($isPractice);
+$themeVars = $tenant->cssThemeVariables();
+$demoResetCsrf = $tenant->isDemo ? ee_csrf_token($tenant->tenantId, 'demo_reset_csrf') : '';
+$demoFlash = $tenant->isDemo ? ee_session_get($tenant->tenantId, 'demo_flash', '') : '';
+if ($demoFlash !== '') {
+    ee_session_unset($tenant->tenantId, 'demo_flash');
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?= htmlspecialchars($pageTitle) ?> &mdash; <?= htmlspecialchars($tenant->orgName) ?></title>
+    <link rel="stylesheet" href="/assets/css/fonts.css">
+    <link rel="stylesheet" href="/assets/css/style.css?v=<?= htmlspecialchars(EE_APP_VERSION) ?>">
+    <style>
+        :root {
+<?php foreach ($themeVars as $varName => $varHex): ?>
+            <?= $varName ?>: <?= $varHex ?>;
+<?php endforeach; ?>
+        }
+    </style>
+    <?php if (!empty($scrubUrlToken)): ?>
+    <script>
+        if (window.history && window.history.replaceState) {
+            window.history.replaceState({}, document.title, <?= json_encode($scrubUrlTarget ?? '') ?> || window.location.pathname);
+        }
+    </script>
+    <?php endif; ?>
+    <?= $extraHeadHtml ?? '' ?>
+</head>
+<body id="top">
+
+<?php if ($tenant->isDemo): ?>
+<div class="demo-banner no-print" role="region" aria-label="Presentation Demo Controls">
+    <div class="demo-banner-inner">
+        <div class="demo-banner-tag">
+            <span class="demo-pill">Presentation Demo</span>
+            <span><?= htmlspecialchars($tenant->orgName) ?> &bull; Mock Candidates &bull; RO PIN: <code>246810</code></span>
+        </div>
+        <div class="demo-banner-actions">
+            <a href="<?= htmlspecialchars($tenant->url('?token=DEMO-VOTR-0001')) ?>" class="demo-action-btn demo-action-btn-accent">Try Sample Voter</a>
+            <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="demo-action-btn">Practice Sandbox</a>
+            <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="demo-action-btn">RO Dashboard</a>
+            <a href="/setup" class="demo-action-btn">Configure Organization</a>
+            <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
+                <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
+                <button type="submit" class="demo-action-btn" title="Clear all demo ballots and reset turnout to zero">&#8635; Reset Demo</button>
+            </form>
+        </div>
+    </div>
+</div>
+<?php endif; ?>
+
+<header class="site-header">
+    <div class="header-container">
+        <?php if ($tenant->logoUrl !== ''): ?>
+            <div class="crest-logo">
+                <img src="<?= htmlspecialchars($tenant->logoUrl) ?>" alt="<?= htmlspecialchars($tenant->orgName) ?> logo">
+            </div>
+        <?php else: ?>
+            <div class="crest-icon"><?= $tenant->crestIcon ?></div>
+        <?php endif; ?>
+        <h1 class="site-title"><?= htmlspecialchars($tenant->orgName) ?></h1>
+        <p class="site-subtitle"><?= htmlspecialchars($pageSubtitle) ?></p>
+        <div class="header-badges no-print">
+            <div class="election-badge">
+                <span>&#128197;</span>
+                <span><?= htmlspecialchars($tenant->electionDateLabel()) ?></span>
+            </div>
+            <?php if ($isPracticeFlag): ?>
+                <div class="status-pill" style="background: #4338ca; color: #ffffff; font-weight: 600; padding: 0.4rem 0.85rem; display: inline-flex; align-items: center; gap: 0.4rem;">
+                    <span>&#127919;</span>
+                    <span>Practice Sandbox</span>
+                </div>
+                <a href="<?= htmlspecialchars($tenant->url()) ?>" class="ro-badge-btn">
+                    <span>&larr;</span>
+                    <span>Official Portal</span>
+                </a>
+            <?php elseif ($showHeaderNav): ?>
+                <?php if (!empty($isRunoffActive) && !empty($activeRunoff)): ?>
+                    <div class="status-pill" style="background: #d97706; color: #ffffff; font-weight: 600; padding: 0.4rem 0.85rem; display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <span>&#9889;</span>
+                        <span>Tie-Break Run-Off (Round <?= (int)$activeRunoff['round_number'] ?>)</span>
+                    </div>
+                <?php endif; ?>
+                <?php if (!empty($tenant->modules['nominees'])): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="ro-badge-btn">
+                        <span>&#128101;</span>
+                        <span>Meet the Candidates</span>
+                    </a>
+                <?php endif; ?>
+                <?php if (!empty($tenant->modules['register'])): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('register')) ?>" class="ro-badge-btn">
+                        <span>&#128203;</span>
+                        <span>Voter Register</span>
+                    </a>
+                <?php endif; ?>
+                <?php if (!empty($tenant->modules['safeguards'])): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" class="ro-badge-btn">
+                        <span>&#128737;</span>
+                        <span>Safeguards</span>
+                    </a>
+                <?php endif; ?>
+                <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="ro-badge-btn ro-trigger-btn">
+                    <span>&#9878;</span>
+                    <span>Returning Officer</span>
+                </a>
+            <?php endif; ?>
+        </div>
+    </div>
+</header>
+
+<main class="main-content">
+<?php if ($demoFlash !== ''): ?>
+    <div class="alert alert-success" style="margin-bottom: 1.25rem;"><?= htmlspecialchars($demoFlash) ?></div>
+<?php endif; ?>

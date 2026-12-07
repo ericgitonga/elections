@@ -1,0 +1,598 @@
+<?php
+/**
+ * Returning Officer & Scrutineer Command Center (Multi-Position, Quorum, Sealed Tally, Tie-Break Run-Offs).
+ * Expected variable from router.php:
+ *   \ElectionEngine\TenantConfig $tenant
+ */
+
+use ElectionEngine\VoteEngine;
+use ElectionEngine\ElectionRuleException;
+
+ee_start_session(true);
+
+$engine = new VoteEngine($tenant);
+$clientIp = VoteEngine::getTrustedClientIp();
+$resultsUrl = $tenant->url('results');
+
+$now = time();
+$lockoutWindow = 900;
+$maxPerIpAttempts = 5;
+$roIdleTimeout = 1800;
+$roAbsoluteTimeout = 14400;
+
+$roLoginCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_login_csrf');
+$rateLimit = $engine->checkRateLimit('ro_login', $clientIp, $lockoutWindow, $maxPerIpAttempts);
+$isLockedOut = !$rateLimit['allowed'];
+$remainingLockout = (int)$rateLimit['retry_after'];
+$authError = (string)ee_session_get($tenant->tenantId, 'ro_auth_error', '');
+if ($authError !== '') {
+    ee_session_unset($tenant->tenantId, 'ro_auth_error');
+}
+
+// Enforce RO session idle & absolute expiry
+if (ee_session_get($tenant->tenantId, 'registrar_authenticated', false)) {
+    $authAt = (int)ee_session_get($tenant->tenantId, 'ro_auth_at', 0);
+    $lastActivity = (int)ee_session_get($tenant->tenantId, 'ro_last_activity', 0);
+    if ($authAt <= 0 || ($now - $authAt) > $roAbsoluteTimeout || ($lastActivity > 0 && ($now - $lastActivity) > $roIdleTimeout)) {
+        ee_session_unset($tenant->tenantId, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
+        $authError = 'Your Returning Officer session expired due to inactivity. Please sign in again.';
+    } else {
+        ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
+    }
+}
+
+// POST-only PIN Authentication
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_POST)) {
+    $postedLoginCsrf = (isset($_POST['login_csrf_token']) && is_string($_POST['login_csrf_token'])) ? $_POST['login_csrf_token'] : '';
+    if ($postedLoginCsrf === '' || !hash_equals($roLoginCsrfToken, $postedLoginCsrf)) {
+        http_response_code(403);
+        $authError = 'Security session expired. Please refresh the page and enter your PIN again.';
+    } elseif (!is_string($_POST['pin'])) {
+        http_response_code(400);
+        $authError = 'Invalid PIN submission format.';
+    } else {
+        $reservation = $engine->reserveAuthAttempt('ro_login', $clientIp, $lockoutWindow, $maxPerIpAttempts);
+        if (!$reservation['allowed']) {
+            $isLockedOut = true;
+            $remainingLockout = (int)$reservation['retry_after'];
+            http_response_code(429);
+            $authError = sprintf('Security lockout active due to excessive failed attempts. Try again in %d minute(s).', max(1, (int)ceil($remainingLockout / 60)));
+        } elseif ($tenant->verifyRegistrarPin($_POST['pin'])) {
+            $engine->clearAuthFailures('ro_login', $clientIp);
+            $isLockedOut = false;
+            if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
+                session_regenerate_id(true);
+            }
+            ee_session_set($tenant->tenantId, 'registrar_authenticated', true);
+            ee_session_set($tenant->tenantId, 'ro_auth_at', $now);
+            ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
+            ee_session_set($tenant->tenantId, 'ro_csrf_token', bin2hex(random_bytes(24)));
+            ee_session_set($tenant->tenantId, 'ro_login_csrf', bin2hex(random_bytes(24)));
+            $roLoginCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_login_csrf');
+        } else {
+            $remaining = (int)$reservation['remaining'];
+            if ($remaining <= 0) {
+                $isLockedOut = true;
+                http_response_code(429);
+                $authError = 'Too many failed attempts. Returning Officer portal is locked for 15 minutes.';
+            } else {
+                $authError = sprintf('Invalid Security PIN. (%d attempt%s remaining)', $remaining, $remaining === 1 ? '' : 's');
+            }
+        }
+    }
+}
+
+$isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false);
+$roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
+$canResetElection = ($tenant->isDemo || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
+
+$flashMsg = (string)ee_session_get($tenant->tenantId, 'ro_flash_msg', '');
+$flashErr = (string)ee_session_get($tenant->tenantId, 'ro_flash_err', '');
+ee_session_unset($tenant->tenantId, 'ro_flash_msg', 'ro_flash_err');
+
+// Handle Authenticated POST Actions
+if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['action'])) {
+    $action = is_string($_POST['action']) ? $_POST['action'] : '';
+    $postedCsrf = (isset($_POST['csrf_token']) && is_string($_POST['csrf_token'])) ? $_POST['csrf_token'] : '';
+    if ($postedCsrf === '' || !hash_equals($roCsrfToken, $postedCsrf)) {
+        ee_session_set($tenant->tenantId, 'ro_flash_err', 'Security token expired. Please try that action again.');
+        header('Location: ' . $resultsUrl, true, 303);
+        exit;
+    }
+
+    try {
+        switch ($action) {
+            case 'logout':
+                ee_session_unset($tenant->tenantId, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
+                if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
+                    session_regenerate_id(true);
+                }
+                ee_session_set($tenant->tenantId, 'ro_login_csrf', bin2hex(random_bytes(24)));
+                break;
+
+            case 'close_polls':
+                $engine->setPollsClosed(true, true, $tenant->isDemo || EE_APP_ENV === 'preview');
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls formally closed. Final candidate standings and certified CSV exports are now unlocked.');
+                break;
+
+            case 'reopen_polls':
+                $engine->setPollsClosed(false, false, true);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls reopened (available in Demo/Preview mode only).');
+                break;
+
+            case 'reset_election':
+                $engine->resetElectionState($tenant->isDemo);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.');
+                break;
+
+            case 'set_attendance':
+                $voterId = (int)($_POST['voter_id'] ?? 0);
+                $status = is_string($_POST['status'] ?? null) ? $_POST['status'] : '';
+                $proxyHolder = is_string($_POST['proxy_holder'] ?? null) ? $_POST['proxy_holder'] : null;
+                $engine->setAttendanceStatus($voterId, $status, $proxyHolder);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Member attendance updated.');
+                break;
+
+            case 'toggle_early_vote':
+                $voterId = (int)($_POST['voter_id'] ?? 0);
+                $allow = (($_POST['allow'] ?? '0') === '1');
+                if ($engine->setEarlyVoteAllowed($voterId, $allow)) {
+                    ee_session_set($tenant->tenantId, 'ro_flash_msg', $allow ? 'Early / absentee voting unlocked for member.' : 'Early voting access revoked.');
+                } else {
+                    ee_session_set($tenant->tenantId, 'ro_flash_err', 'Unable to update early voting permission (member may have already voted or polls are closed).');
+                }
+                break;
+
+            case 'launch_runoff':
+                $posId = is_string($_POST['position_id'] ?? null) ? $_POST['position_id'] : null;
+                $launched = $engine->launchRunoffFromTie($posId);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', sprintf(
+                    'Tie-Break Run-Off Round %d opened for %s (%d seat%s).',
+                    $launched['round_number'],
+                    $launched['position_title'],
+                    $launched['seats_to_fill'],
+                    $launched['seats_to_fill'] === 1 ? '' : 's'
+                ));
+                break;
+
+            case 'close_runoff':
+                $roundId = (int)($_POST['round_id'] ?? 0);
+                $engine->closeRunoffRound($roundId);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Tie-break run-off round formally closed. Results are now unlocked.');
+                break;
+        }
+    } catch (ElectionRuleException $e) {
+        ee_session_set($tenant->tenantId, 'ro_flash_err', $e->getMessage());
+    } catch (\Throwable $e) {
+        error_log('RO action error: ' . $e->getMessage());
+        ee_session_set($tenant->tenantId, 'ro_flash_err', 'Action failed. Please try again.');
+    }
+
+    header('Location: ' . $resultsUrl, true, 303);
+    exit;
+}
+
+$pollsClosed = $engine->isPollsClosed();
+$pollsFormallyClosed = $engine->isPollsFormallyClosed();
+$quorum = $isAuthenticated ? $engine->getQuorumStats() : null;
+$verifiedQuorum = $quorum ? $engine->getVerifiedMeetingQuorum((int)$quorum['required_count']) : null;
+$quorumSatisfied = !$tenant->quorumEnabled || ($quorum !== null && (
+    $quorum['required_count'] <= 0
+    || $quorum['ballots_cast'] >= $quorum['required_count']
+    || $quorum['deliberative_count'] >= $quorum['required_count']
+    || $verifiedQuorum !== null
+));
+
+$isBeforeTallyReveal = (!$tenant->isDemo && EE_APP_ENV !== 'preview' && $tenant->tallyRevealDelaySeconds > 0 && time() < $tenant->tallyRevealTimestamp);
+$isTallySealed = $isBeforeTallyReveal || !$pollsFormallyClosed;
+$canClosePolls = !$pollsFormallyClosed && ($tenant->isDemo || EE_APP_ENV === 'preview' || (!$isBeforeTallyReveal && $quorumSatisfied));
+
+// CSV Exports (authenticated only)
+if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
+    $exportType = $_GET['export'];
+    $writeRow = static function ($stream, array $cells): void {
+        fputcsv($stream, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cells));
+    };
+    $slugPrefix = strtoupper($tenant->shortCode);
+
+    if ($exportType === 'csv') {
+        if ($isTallySealed) {
+            http_response_code(403);
+            exit('Candidate results CSV remains sealed until polls are formally closed.');
+        }
+        $res = $engine->getResults();
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $slugPrefix . '_Election_Results_' . date('Ymd_His') . '.csv"');
+        $out = fopen('php://output', 'w');
+        $writeRow($out, [$tenant->orgName . ' — Certified Election Results']);
+        $writeRow($out, ['Election', $tenant->electionTitle]);
+        $writeRow($out, ['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
+        $writeRow($out, ['Accredited Voters', $res['total_voters'], 'Ballots Cast', $res['ballots_cast'], 'Turnout %', $res['turnout_pct'] . '%']);
+        fputcsv($out, []);
+        $writeRow($out, ['Position', 'Rank', 'Candidate Name', 'Votes', '% of Ballots', 'Status']);
+        foreach ($res['positions'] as $posRes) {
+            foreach ($posRes['classified']['rows'] as $row) {
+                $statusLabel = match ($row['seat_status']) {
+                    'elected'     => 'Elected',
+                    'tied_cutoff' => 'Tied at Cutoff',
+                    default       => 'Runner-Up',
+                };
+                $writeRow($out, [$posRes['title'], $row['display_rank'], $row['name'], $row['tally'], $row['percent'] . '%', $statusLabel]);
+            }
+        }
+        fclose($out);
+        exit;
+    }
+
+    if ($exportType === 'quorum') {
+        $rows = $engine->getAllQuorumForExport();
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $slugPrefix . '_Quorum_Register_' . date('Ymd_His') . '.csv"');
+        $out = fopen('php://output', 'w');
+        $writeRow($out, [$tenant->orgName . ' — Quorum & Attendance Register']);
+        $writeRow($out, ['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
+        fputcsv($out, []);
+        $writeRow($out, ['ID', 'Member Name', 'Group', 'Attendance Status', 'Proxy Holder', 'Checked In At', 'Ballot Cast', 'Consumed Hour']);
+        foreach ($rows as $r) {
+            $writeRow($out, [$r['id'], $r['member_name'], $r['member_group'], $r['attendance_status'], $r['proxy_holder'] ?? '', $r['checked_in_at'] ?? '', !empty($r['consumed']) ? 'Yes' : 'No', $r['consumed_at'] ?? '']);
+        }
+        fclose($out);
+        exit;
+    }
+
+    if ($exportType === 'runoff_csv') {
+        $roundNum = (int)($_GET['round'] ?? 0);
+        $round = $engine->getRunoffRoundByNumber($roundNum);
+        if ($round === null || $round['status'] !== 'closed') {
+            http_response_code(403);
+            exit('Run-off CSV export is available only after the round is formally closed.');
+        }
+        $roRes = $engine->getRunoffResults($round['id']);
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $slugPrefix . '_RunOff_Round_' . $roundNum . '_' . date('Ymd_His') . '.csv"');
+        $out = fopen('php://output', 'w');
+        $writeRow($out, [$tenant->orgName . " — Tie-Break Run-Off Round {$roundNum} ({$round['position_title']})"]);
+        $writeRow($out, ['Seats to Fill', $round['seats_to_fill'], 'Ballots Cast', $roRes['ballots_cast'], 'Turnout %', $roRes['turnout_pct'] . '%']);
+        fputcsv($out, []);
+        $writeRow($out, ['Rank', 'Candidate Name', 'Votes', '% of Ballots', 'Status']);
+        foreach ($roRes['classified']['rows'] as $row) {
+            $writeRow($out, [$row['display_rank'], $row['name'], $row['tally'], $row['percent'] . '%', $row['seat_status']]);
+        }
+        fclose($out);
+        exit;
+    }
+}
+
+$results = $isAuthenticated ? ($isTallySealed ? $engine->getAggregateTurnout() : $engine->getResults()) : null;
+$activeRunoff = $isAuthenticated ? $engine->getActiveRunoffRound() : null;
+$allRunoffs = $isAuthenticated ? $engine->getAllRunoffRounds() : [];
+$pendingTies = ($isAuthenticated && !$isTallySealed) ? $engine->getPendingCutoffTies() : [];
+
+$pageTitle = 'Returning Officer Dashboard';
+$pageSubtitle = 'Official Scrutineer & Governance Portal';
+$isRunoffActive = $activeRunoff !== null;
+require EE_ROOT . '/src/Views/layout_top.php';
+?>
+
+<nav class="breadcrumb-nav" aria-label="Breadcrumb">
+    <ol class="breadcrumb-list">
+        <li><a href="<?= htmlspecialchars($tenant->url()) ?>">Home</a></li>
+        <li aria-current="page">Returning Officer Dashboard</li>
+    </ol>
+</nav>
+
+<?php if (!$isAuthenticated): ?>
+    <div class="card card-gold" style="max-width: 480px; margin: 0 auto;">
+        <h2 class="ballot-title" style="text-align: center; margin-bottom: 0.5rem;">Returning Officer Sign-In</h2>
+        <p style="text-align: center; color: var(--text-secondary); font-size: 0.9rem; margin-bottom: 1.25rem;">
+            Restricted to accredited scrutineers and the Returning Officer for <strong><?= htmlspecialchars($tenant->orgName) ?></strong>.
+        </p>
+
+        <?php if ($tenant->isDemo): ?>
+            <div class="alert" style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); color: var(--brand-primary-dark); margin-bottom: 1rem;">
+                <strong>Demo Scrutineer PIN:</strong> <code>246810</code>
+            </div>
+        <?php endif; ?>
+
+        <?php if ($authError !== ''): ?>
+            <div class="alert alert-error" role="alert" style="margin-bottom: 1rem;"><?= htmlspecialchars($authError) ?></div>
+        <?php endif; ?>
+
+        <?php if ($isLockedOut): ?>
+            <div class="alert alert-error" role="alert">
+                Lockout active. Try again in <?= max(1, (int)ceil($remainingLockout / 60)) ?> minute(s).
+            </div>
+        <?php else: ?>
+            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>">
+                <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($roLoginCsrfToken) ?>">
+                <div class="form-field">
+                    <label for="ro-pin-input">Security PIN / Password</label>
+                    <input id="ro-pin-input" name="pin" type="password" required autocomplete="off" placeholder="Enter Returning Officer PIN">
+                </div>
+                <button type="submit" class="btn btn-primary" style="width: 100%;">Unlock Scrutineer Dashboard &rarr;</button>
+            </form>
+        <?php endif; ?>
+    </div>
+
+<?php else: ?>
+    <?php if ($flashMsg !== ''): ?>
+        <div class="alert alert-success" style="margin-bottom: 1rem;"><?= htmlspecialchars($flashMsg) ?></div>
+    <?php endif; ?>
+    <?php if ($flashErr !== ''): ?>
+        <div class="alert alert-error" style="margin-bottom: 1rem;"><?= htmlspecialchars($flashErr) ?></div>
+    <?php endif; ?>
+
+    <!-- Action Toolbar -->
+    <div class="card" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem;">
+        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+            <span class="status-pill" style="background: <?= $pollsFormallyClosed ? '#fef2f2; color: #b91c1c' : '#f0fdf4; color: #15803d' ?>;">
+                <?= $pollsFormallyClosed ? '&#128274; Polls Formally Closed' : '&#128994; Polls Open' ?>
+            </span>
+            <button type="button" id="ro-refresh-btn" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#8635; Refresh</button>
+            <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
+            <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Quorum CSV</a>
+            <?php if (!$isTallySealed): ?>
+                <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Certified Results CSV</a>
+            <?php endif; ?>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+            <?php if (!$pollsFormallyClosed): ?>
+                <button type="button" id="open-close-polls-modal-btn" class="btn btn-primary" <?= $canClosePolls ? '' : 'disabled title="Requires quorum and tally seal window"' ?> style="background: #b91c1c; border-color: #b91c1c; padding: 0.45rem 0.9rem; font-size: 0.85rem;">
+                    &#128274; Close Polls &amp; Reveal Tally
+                </button>
+            <?php elseif ($canResetElection): ?>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="reopen_polls">
+                    <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">Reopen Polls (Demo/Preview)</button>
+                </form>
+            <?php endif; ?>
+
+            <?php if ($canResetElection): ?>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" data-confirm="Reset all ballots, turnout, attendance, and run-offs back to zero?" style="display:inline;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="reset_election">
+                    <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#8635; Reset Counts</button>
+                </form>
+            <?php endif; ?>
+
+            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                <input type="hidden" name="action" value="logout">
+                <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">Sign Out</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- KPI Grid -->
+    <div class="metrics-grid" style="margin-bottom: 1.5rem;">
+        <div class="metric-card">
+            <div class="metric-value"><?= (int)$results['total_voters'] ?></div>
+            <div class="metric-label">Accredited Voters</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value"><?= (int)$results['ballots_cast'] ?></div>
+            <div class="metric-label">Ballots Cast</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-value"><?= htmlspecialchars((string)$results['turnout_pct']) ?>%</div>
+            <div class="metric-label">Voter Turnout</div>
+        </div>
+        <div class="metric-card" style="border-left: 4px solid <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
+            <div class="metric-value" style="color: <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
+                <?= $tenant->quorumEnabled ? ((int)$quorum['deliberative_count'] . ' / ' . (int)$quorum['required_count']) : 'N/A' ?>
+            </div>
+            <div class="metric-label">
+                <?= $tenant->quorumEnabled ? ($quorumSatisfied ? 'Quorum Met' : 'Quorum Pending') . ' (' . htmlspecialchars($tenant->quorumRuleLabel) . ')' : 'Quorum Gate Disabled' ?>
+            </div>
+        </div>
+    </div>
+
+    <!-- Candidate Standings (Sealed vs Revealed) -->
+    <?php if ($isTallySealed): ?>
+        <div class="card card-gold" style="margin-bottom: 1.5rem; text-align: center;">
+            <div style="font-size: 2.25rem; margin-bottom: 0.5rem;">&#128274;</div>
+            <h2 class="ballot-title" style="margin-bottom: 0.4rem;">Ballot Box Sealed While Voting Is Active</h2>
+            <p style="color: var(--text-secondary); max-width: 580px; margin: 0 auto;">
+                To protect ballot secrecy and prevent live tally inference, candidate standings and the Certified Results CSV remain locked until polls are formally closed
+                <?= $isBeforeTallyReveal ? (' after ' . htmlspecialchars($tenant->tallyRevealLabel())) : '' ?>.
+                Aggregate turnout and quorum remain live above.
+            </p>
+        </div>
+    <?php else: ?>
+        <?php foreach ($results['positions'] as $posId => $posRes): ?>
+            <div class="card card-gold" style="margin-bottom: 1.5rem;">
+                <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem; margin-bottom: 1rem;">
+                    <h2 class="ballot-title"><?= htmlspecialchars($posRes['title']) ?></h2>
+                    <span class="status-pill status-pill-gold">
+                        <?= (int)$posRes['seats'] ?> Seat<?= (int)$posRes['seats'] === 1 ? '' : 's' ?> to Fill
+                    </span>
+                </div>
+
+                <?php if (!empty($posRes['classified']['has_cutoff_tie'])): ?>
+                    <div class="alert" style="background: #fffbeb; border: 1px solid #f59e0b; color: #92400e; margin-bottom: 1rem;">
+                        <strong>Cutoff Tie Detected:</strong> Multiple candidates are tied at <?= (int)$posRes['classified']['cutoff_tally'] ?> vote(s) across the seat cutoff.
+                        <?php if (isset($pendingTies[$posId])): ?>
+                            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="margin-top: 0.6rem;">
+                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                <input type="hidden" name="action" value="launch_runoff">
+                                <input type="hidden" name="position_id" value="<?= htmlspecialchars($posId) ?>">
+                                <button type="submit" class="btn btn-primary" style="padding: 0.4rem 0.9rem; font-size: 0.84rem;">
+                                    &#9889; Launch Tie-Break Run-Off (Round <?= (int)$pendingTies[$posId]['next_round_number'] ?>)
+                                </button>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
+
+                <div style="overflow-x: auto;">
+                    <table class="data-table" style="width: 100%; border-collapse: collapse;">
+                        <thead>
+                            <tr>
+                                <th style="text-align:left;padding:0.6rem;">Rank</th>
+                                <th style="text-align:left;padding:0.6rem;">Candidate</th>
+                                <th style="text-align:right;padding:0.6rem;">Votes</th>
+                                <th style="text-align:right;padding:0.6rem;">Share</th>
+                                <th style="text-align:left;padding:0.6rem;">Standing</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($posRes['classified']['rows'] as $row): ?>
+                                <?php
+                                    $badgeStyle = match ($row['seat_status']) {
+                                        'elected'     => 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;',
+                                        'tied_cutoff' => 'background:#fffbeb;color:#b45309;border:1px solid #fcd34d;',
+                                        default       => 'background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;',
+                                    };
+                                    $badgeText = match ($row['seat_status']) {
+                                        'elected'     => 'Elected',
+                                        'tied_cutoff' => 'Tied at Cutoff',
+                                        default       => 'Runner-Up',
+                                    };
+                                ?>
+                                <tr style="border-top: 1px solid var(--border-color);">
+                                    <td style="padding:0.6rem;font-weight:700;">#<?= (int)$row['display_rank'] ?></td>
+                                    <td style="padding:0.6rem;font-weight:600;"><?= htmlspecialchars($row['name']) ?></td>
+                                    <td style="padding:0.6rem;text-align:right;font-family:monospace;font-weight:700;"><?= (int)$row['tally'] ?></td>
+                                    <td style="padding:0.6rem;text-align:right;"><?= htmlspecialchars((string)$row['percent']) ?>%</td>
+                                    <td style="padding:0.6rem;">
+                                        <span class="status-pill" style="font-size:0.75rem;padding:0.2rem 0.6rem;<?= $badgeStyle ?>"><?= $badgeText ?></span>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        <?php endforeach; ?>
+    <?php endif; ?>
+
+    <!-- Tie-Break Run-Off Rounds Section -->
+    <?php if (!empty($allRunoffs)): ?>
+        <div class="card" style="margin-bottom: 1.5rem;">
+            <h3 class="ballot-title" style="margin-bottom: 1rem;">Tie-Break Run-Off Rounds</h3>
+            <?php foreach ($allRunoffs as $ro): ?>
+                <?php $roData = $engine->getRunoffResults($ro['id']); ?>
+                <div style="border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem; margin-bottom: 1rem;">
+                    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.75rem;">
+                        <strong>Round <?= (int)$ro['round_number'] ?>: <?= htmlspecialchars($ro['position_title']) ?> (<?= (int)$ro['seats_to_fill'] ?> seat<?= (int)$ro['seats_to_fill'] === 1 ? '' : 's' ?>)</strong>
+                        <div style="display:flex;gap:0.5rem;align-items:center;">
+                            <span class="status-pill" style="font-size:0.78rem;"><?= $ro['status'] === 'open' ? 'Open (' . (int)$roData['ballots_cast'] . ' cast)' : 'Closed (' . (int)$roData['ballots_cast'] . ' cast)' ?></span>
+                            <?php if ($ro['status'] === 'open'): ?>
+                                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                    <input type="hidden" name="action" value="close_runoff">
+                                    <input type="hidden" name="round_id" value="<?= (int)$ro['id'] ?>">
+                                    <button type="submit" class="btn btn-primary" style="padding:0.35rem 0.75rem;font-size:0.8rem;background:#b91c1c;border-color:#b91c1c;">Close Run-Off</button>
+                                </form>
+                            <?php else: ?>
+                                <a href="<?= htmlspecialchars($resultsUrl . '?export=runoff_csv&round=' . (int)$ro['round_number']) ?>" class="btn btn-secondary" style="padding:0.35rem 0.75rem;font-size:0.8rem;">&#11015; Export CSV</a>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+                    <?php if ($ro['status'] === 'closed'): ?>
+                        <table style="width:100%;border-collapse:collapse;">
+                            <?php foreach ($roData['classified']['rows'] as $rRow): ?>
+                                <tr style="border-top:1px solid var(--border-color);">
+                                    <td style="padding:0.45rem;">#<?= (int)$rRow['display_rank'] ?> <?= htmlspecialchars($rRow['name']) ?></td>
+                                    <td style="padding:0.45rem;text-align:right;font-family:monospace;font-weight:700;"><?= (int)$rRow['tally'] ?></td>
+                                    <td style="padding:0.45rem;text-align:right;"><?= htmlspecialchars($rRow['seat_status']) ?></td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </table>
+                    <?php else: ?>
+                        <p style="font-size:0.86rem;color:var(--text-secondary);">Ballot box sealed while run-off voting is open. Members can reuse their existing personal voting link to cast a run-off ballot.</p>
+                    <?php endif; ?>
+                </div>
+            <?php endforeach; ?>
+        </div>
+    <?php endif; ?>
+
+    <!-- Quorum, Attendance & Early Voting Roster -->
+    <div class="card" style="margin-bottom: 1.5rem;">
+        <h3 class="ballot-title" style="margin-bottom: 0.75rem;">Accredited Electorate, Attendance &amp; Early Voting</h3>
+        <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; font-size: 0.88rem;">
+                <thead>
+                    <tr>
+                        <th style="text-align:left;padding:0.55rem;">Member</th>
+                        <th style="text-align:left;padding:0.55rem;">Group</th>
+                        <th style="text-align:left;padding:0.55rem;">Attendance</th>
+                        <th style="text-align:left;padding:0.55rem;">Ballot Status</th>
+                        <?php if ($tenant->allowEarlyVoting && !$pollsFormallyClosed): ?>
+                            <th style="text-align:left;padding:0.55rem;">Early Vote</th>
+                        <?php endif; ?>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($quorum['roster'] as $m): ?>
+                        <tr style="border-top: 1px solid var(--border-color);">
+                            <td style="padding:0.55rem;font-weight:600;"><?= htmlspecialchars($m['member_name']) ?></td>
+                            <td style="padding:0.55rem;color:var(--text-secondary);"><?= htmlspecialchars((string)$m['member_group']) ?></td>
+                            <td style="padding:0.55rem;">
+                                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                    <input type="hidden" name="action" value="set_attendance">
+                                    <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
+                                    <input type="hidden" name="proxy_holder" value="<?= htmlspecialchars((string)($m['proxy_holder'] ?? '')) ?>">
+                                    <select name="status" class="attendance-status-select" data-member-name="<?= htmlspecialchars($m['member_name']) ?>" data-current-status="<?= htmlspecialchars((string)$m['attendance_status']) ?>" style="padding:0.25rem 0.45rem;border:1px solid var(--border-color);border-radius:4px;">
+                                        <?php foreach (['Pending', 'Present', 'Proxy', 'Apology'] as $st): ?>
+                                            <option value="<?= $st ?>" <?= ($m['attendance_status'] === $st) ? 'selected' : '' ?>><?= $st ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </form>
+                                <?php if (!empty($m['proxy_holder'])): ?>
+                                    <span style="font-size:0.78rem;color:var(--text-muted);">(Proxy: <?= htmlspecialchars($m['proxy_holder']) ?>)</span>
+                                <?php endif; ?>
+                            </td>
+                            <td style="padding:0.55rem;">
+                                <?= !empty($m['consumed']) ? '<span style="color:var(--success);font-weight:600;">&#10003; Voted</span>' : '<span style="color:var(--text-muted);">Not Yet Voted</span>' ?>
+                            </td>
+                            <?php if ($tenant->allowEarlyVoting && !$pollsFormallyClosed): ?>
+                                <td style="padding:0.55rem;">
+                                    <?php if (empty($m['consumed'])): ?>
+                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                            <input type="hidden" name="action" value="toggle_early_vote">
+                                            <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
+                                            <input type="hidden" name="allow" value="<?= !empty($m['early_vote_allowed']) ? '0' : '1' ?>">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.55rem;font-size:0.76rem;">
+                                                <?= !empty($m['early_vote_allowed']) ? 'Revoke Early' : 'Allow Early' ?>
+                                            </button>
+                                        </form>
+                                    <?php else: ?>
+                                        &mdash;
+                                    <?php endif; ?>
+                                </td>
+                            <?php endif; ?>
+                        </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Close Polls Confirmation Modal -->
+    <div id="close-polls-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="close-polls-title">
+        <div class="modal-content">
+            <h3 id="close-polls-title" class="ballot-title" style="margin-bottom: 0.5rem;">Confirm Formal Poll Closure</h3>
+            <p style="color: var(--text-secondary); margin-bottom: 1rem;">
+                <strong><?= (int)$results['ballots_cast'] ?></strong> of <strong><?= (int)$results['total_voters'] ?></strong> accredited voters have cast ballots (<strong><?= max(0, (int)$results['total_voters'] - (int)$results['ballots_cast']) ?></strong> remaining).
+                <?= !$canResetElection ? ' On production, closing polls is permanent and cannot be undone.' : ' Closing polls will unlock the final candidate standings.' ?>
+            </p>
+            <div style="display:flex;gap:0.75rem;justify-content:flex-end;">
+                <button type="button" id="close-polls-modal-cancel" class="btn btn-secondary">Cancel</button>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="close_polls">
+                    <button type="submit" class="btn btn-primary" style="background:#b91c1c;border-color:#b91c1c;">Confirm &amp; Close Polls</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="/assets/js/results.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
+<?php endif; ?>
+
+<?php require EE_ROOT . '/src/Views/layout_bottom.php'; ?>

@@ -1,0 +1,17 @@
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Block direct HTTP access to internal directories and sensitive dotfiles
+    RewriteRule ^(\.git|tenants|data|src|fixtures|tests|\.github)(/|$) - [F,L]
+    RewriteRule (^|/)\.(env|htaccess|gitignore) - [F,L]
+
+    # Serve existing static assets directly
+    RewriteCond %{REQUEST_URI} ^/assets/
+    RewriteCond %{REQUEST_FILENAME} -f
+    RewriteRule ^ - [L]
+
+    # Route everything else through the unified front controller
+    RewriteRule ^ router.php [L,QSA]
+</IfModule>

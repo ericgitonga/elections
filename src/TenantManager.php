@@ -547,16 +547,13 @@ class TenantManager {
             );
         }
 
-        // Initialize database and sync voters if provided
+        // Initialize database (autoSeedTenant populates seed_voters.json on fresh DB);
+        // only run syncVoterRoll when updating an existing tenant ($overwrite === true).
         Database::resetConnections();
         $pdo = Database::forTenant($validated);
-        if (!empty($parsedVoters['seed_rows'])) {
+        if ($overwrite && !empty($parsedVoters['seed_rows'])) {
             $engine = new VoteEngine($validated, $pdo);
-            // If DB already had rows during an update, sync them cleanly
-            $existingCount = (int)$pdo->query('SELECT COUNT(*) FROM voters')->fetchColumn();
-            if ($existingCount > 0) {
-                $engine->syncVoterRoll($parsedVoters['seed_rows']);
-            }
+            $engine->syncVoterRoll($parsedVoters['seed_rows']);
         }
 
         return [

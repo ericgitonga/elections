@@ -452,6 +452,44 @@ try {
         TenantManager::purgeTenant('runda-hoa');
     });
 
+    // 12. Production-mode (APP_ENV=production) instantiation of sandbox & open-immediately orgs (#18)
+    test_case('APP_ENV=production instantiation of sandbox and open-immediately orgs', function () use ($tmpBase) {
+        $prodTmp = $tmpBase . '/prod_mode_test';
+        mkdir($prodTmp . '/tenants', 0755, true);
+        mkdir($prodTmp . '/data', 0755, true);
+        $script = <<<'PHP'
+putenv('APP_ENV=production');
+putenv('EE_TENANTS_DIR=' . $argv[1]);
+putenv('EE_DATA_DIR=' . $argv[2]);
+require $argv[3] . '/bootstrap.php';
+require $argv[3] . '/src/TenantConfig.php';
+require $argv[3] . '/src/Database.php';
+require $argv[3] . '/src/VoteEngine.php';
+require $argv[3] . '/src/TenantManager.php';
+$csv = "Name,Email,Phone,Group,Eligible\nVoter One,v1@test.ke,+25470001,Full,Y\n";
+$basePayload = [
+    'organization' => ['name' => 'Prod Test Org', 'shortCode' => 'PTO', 'tagline' => 'AGM', 'electionTitle' => 'Board'],
+    'schedule' => ['pollsOpenAt' => date('c', time() - 3600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+    'governance' => ['quorumEnabled' => false],
+    'positions' => [['id' => 'p1', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A'], ['name' => 'B']]]],
+];
+$p1 = $basePayload; $p1['tenantId'] = 'prod-sandbox-org';
+$r1 = ElectionEngine\TenantManager::instantiateTenant($p1, 'Pin123456', $csv, 'https://elections.ericgitonga.com', false, 'sandbox', 1, 'u@test.ke');
+$p2 = $basePayload; $p2['tenantId'] = 'prod-open-org';
+$r2 = ElectionEngine\TenantManager::instantiateTenant($p2, 'Pin123456', $csv, 'https://elections.ericgitonga.com', false, 'active', null, 'admin');
+echo ($r1['voters_seeded'] === 1 && $r2['voters_seeded'] === 1) ? 'PROD_OK' : 'PROD_FAIL';
+PHP;
+        $cmd = sprintf(
+            'php -r %s -- %s %s %s',
+            escapeshellarg($script),
+            escapeshellarg($prodTmp . '/tenants'),
+            escapeshellarg($prodTmp . '/data'),
+            escapeshellarg(realpath(__DIR__ . '/..'))
+        );
+        $out = trim((string)shell_exec($cmd));
+        assert_eq('PROD_OK', $out, 'Both sandbox and open-immediately orgs instantiate cleanly under APP_ENV=production');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

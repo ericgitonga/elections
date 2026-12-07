@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.1.2] - 2026-12-07
+
+### Added
+- Strict-CSP accessible Show/Hide password toggle (`assets/js/password-toggle.js`) on Platform Admin sign-in (`/setup`), Returning Officer PIN setup (`/setup` Step 2), and Returning Officer sign-in (`/results`) with Playwright E2E coverage (closes #10).
+
 ## [0.1.1] - 2026-12-07
 
 ### Security

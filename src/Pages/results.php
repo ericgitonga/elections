@@ -307,7 +307,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($roLoginCsrfToken) ?>">
                 <div class="form-field">
                     <label for="ro-pin-input">Security PIN / Password</label>
-                    <input id="ro-pin-input" name="pin" type="password" required autocomplete="off" placeholder="Enter Returning Officer PIN">
+                    <div class="password-input-wrap">
+                        <input id="ro-pin-input" name="pin" type="password" required autocomplete="off" placeholder="Enter Returning Officer PIN">
+                        <button type="button" class="password-toggle-btn" data-target="ro-pin-input" aria-pressed="false" aria-label="Show password">Show</button>
+                    </div>
                 </div>
                 <button type="submit" class="btn btn-primary" style="width: 100%;">Unlock Scrutineer Dashboard &rarr;</button>
             </form>
@@ -595,4 +598,5 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <script src="/assets/js/results.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 <?php endif; ?>
 
+<script src="/assets/js/password-toggle.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 <?php require EE_ROOT . '/src/Views/layout_bottom.php'; ?>

@@ -134,6 +134,12 @@ def main() -> int:
             ctx = browser.new_context(viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            # Verify Show/Hide password toggle works under strict CSP
+            assert page.get_attribute("#platform-password", "type") == "password"
+            page.click("button.password-toggle-btn[data-target='platform-password']")
+            assert page.get_attribute("#platform-password", "type") == "text"
+            page.click("button.password-toggle-btn[data-target='platform-password']")
+            assert page.get_attribute("#platform-password", "type") == "password"
             page.fill("#platform-password", admin_pass)
             page.click("button[type='submit']")
             page.wait_for_selector("#setup-wizard-form", timeout=5000)

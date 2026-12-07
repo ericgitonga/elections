@@ -17,8 +17,8 @@ $pageSubtitle = $pageSubtitle ?? ($isPractice ?? false ? ($tenant->tagline . ' â
 $showHeaderNav = $showHeaderNav ?? true;
 $isPracticeFlag = !empty($isPractice);
 $themeVars = $tenant->cssThemeVariables();
-$demoResetCsrf = $tenant->isDemo ? ee_csrf_token($tenant->tenantId, 'demo_reset_csrf') : '';
-$demoFlash = $tenant->isDemo ? ee_session_get($tenant->tenantId, 'demo_flash', '') : '';
+$demoResetCsrf = ($tenant->isDemo || $tenant->isSandbox()) ? ee_csrf_token($tenant->tenantId, 'demo_reset_csrf') : '';
+$demoFlash = ($tenant->isDemo || $tenant->isSandbox()) ? ee_session_get($tenant->tenantId, 'demo_flash', '') : '';
 if ($demoFlash !== '') {
     ee_session_unset($tenant->tenantId, 'demo_flash');
 }
@@ -64,6 +64,25 @@ if ($demoFlash !== '') {
             <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
                 <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
                 <button type="submit" class="demo-action-btn" title="Clear all demo ballots and reset turnout to zero">&#8635; Reset Demo</button>
+            </form>
+        </div>
+    </div>
+</div>
+<?php elseif ($tenant->isSandbox()): ?>
+<div class="demo-banner no-print" style="background:#78350f;border-bottom-color:#fbbf24;" role="region" aria-label="Unpaid Sandbox Notice">
+    <div class="demo-banner-inner">
+        <div class="demo-banner-tag">
+            <span class="demo-pill" style="background:#fbbf24;color:#451a03;">
+                <?= $tenant->billingStatus === 'pending_verification' ? 'Payment Pending Review' : 'Sandbox / Demo Mode' ?>
+            </span>
+            <span>Unpaid Preview &mdash; Official voting &amp; voter codes unlock once payment is confirmed.</span>
+        </div>
+        <div class="demo-banner-actions">
+            <a href="<?= htmlspecialchars($tenant->url('?token=' . urlencode($tenant->testVoterToken))) ?>" class="demo-action-btn demo-action-btn-accent">Test Sandbox Ballot</a>
+            <a href="/setup" class="demo-action-btn">Submit Proof of Payment</a>
+            <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
+                <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
+                <button type="submit" class="demo-action-btn">&#8635; Reset Sandbox</button>
             </form>
         </div>
     </div>

@@ -305,14 +305,19 @@ class VoteEngine {
         if ($isPractice || $this->isDryRunToken($token)) {
             return [
                 'id'                 => 0,
-                'member_name'        => $this->isDryRunToken($token) ? 'Preview Test Voter (Simulation)' : 'Practice Sandbox Voter',
-                'member_group'       => 'Practice',
+                'member_name'        => $this->tenant->isSandbox() ? 'Sandbox Demo Voter (Unpaid Preview)' : ($this->isDryRunToken($token) ? 'Preview Test Voter (Simulation)' : 'Practice Sandbox Voter'),
+                'member_group'       => $this->tenant->isSandbox() ? 'Sandbox' : 'Practice',
                 'voting_eligible'    => 1,
                 'consumed'           => 0,
                 'consumed_at'        => null,
                 'early_vote_allowed' => 0,
                 'is_test'            => true,
             ];
+        }
+
+        // Unpaid sandbox tenants cannot redeem real single-use voter codes until payment is verified
+        if ($this->tenant->isSandbox()) {
+            return null;
         }
 
         $hash = $this->hashToken($clean);
@@ -436,7 +441,7 @@ class VoteEngine {
         if ($isPractice || $this->isDryRunToken($token)) {
             $ballotId = $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6)));
 
-            if (EE_APP_ENV === 'preview' || $this->tenant->isDemo) {
+            if (EE_APP_ENV === 'preview' || $this->tenant->isDemo || $this->tenant->isSandbox()) {
                 try {
                     $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :created_at)');
                     $auditStmt->execute([
@@ -455,6 +460,10 @@ class VoteEngine {
                 'selections_count' => $totalSelections,
                 'is_test'          => true,
             ];
+        }
+
+        if ($this->tenant->isSandbox()) {
+            throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
         }
 
         $tokenHash = $this->hashToken($clean);
@@ -1480,7 +1489,7 @@ class VoteEngine {
      * Reset votes, consumption, run-offs, and attendance — strictly allowed ONLY for demo, preview, or tests.
      */
     public function resetElectionState(bool $allowForDemo = false): bool {
-        $allowed = ($this->tenant->isDemo && $allowForDemo)
+        $allowed = (($this->tenant->isDemo || $this->tenant->isSandbox()) && $allowForDemo)
             || EE_APP_ENV === 'preview'
             || EE_APP_ENV === 'development'
             || defined('EE_TESTING');

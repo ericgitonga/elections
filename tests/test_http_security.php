@@ -21,6 +21,7 @@ $env = array_merge($_ENV, [
     'EE_DATA_DIR'         => $tmpBase . '/data',
     'APP_ENV'             => 'development',
     'PLATFORM_ADMIN_HASH' => $adminHash,
+    'EE_SKIP_REG_DELAY'   => '1',
 ]);
 
 $cmd = sprintf('php -d session.save_path=%s -S 127.0.0.1:%d %s', escapeshellarg($tmpBase . '/sessions'), $port, escapeshellarg(realpath(__DIR__ . '/../router.php')));
@@ -261,7 +262,7 @@ try {
         assert_ok(str_contains($after['body'], 'Kilimani Residents Association'), 'Instantiated tenant confirmation shown');
 
         // Download Dispatch CSV
-        $csvResp = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv", [], $c);
+        $csvResp = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=kilimani-hoa", [], $c);
         assert_ok($csvResp['status'] === 200 && str_contains($csvResp['body'], 'KRA-'), 'Dispatch CSV contains minted KRA- tokens');
         preg_match('/KRA-[0-9A-F]{4}-[0-9A-F]{4}/', $csvResp['body'], $tm);
         assert_ok(!empty($tm[0]), 'Extracted real KRA voter code from dispatch CSV');
@@ -299,6 +300,142 @@ try {
             'selections' => ['estate_chairperson' => ['Faith Mutua']],
         ], $vc);
         assert_ok($kSub['status'] === 303 && str_contains($kSub['location'], '/kilimani-hoa/receipt?id=KRA-'), 'KRA ballot cast cleanly');
+    });
+
+    // 5. Client Self-Registration -> Admin Approval -> Forced Sandbox Mode -> Proof of Payment -> Super-Admin Activation
+    http_test('Client self-registration, approval, unpaid sandbox lock & payment activation', function () use ($baseUrl, $adminPass) {
+        // 5a. Self-register as new client organizer
+        $cc = [];
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $cc);
+        $regCsrf = extract_input($setupPage['body'], 'login_csrf_token');
+        $regTrap = extract_input($setupPage['body'], 'reg_trap');
+        preg_match('/data-human-proof="([0-9a-f]{64})"/', $setupPage['body'], $hm);
+        assert_ok(!empty($hm[1]), 'Human proof attribute present');
+
+        $regResp = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $regCsrf,
+            'auth_action'      => 'self_register',
+            'reg_trap'         => $regTrap,
+            'reg_human'        => $hm[1],
+            'website'          => '',
+            'reg_name'         => 'Wanjiru Kamau',
+            'reg_org'          => 'Karen Golf Society',
+            'reg_email'        => 'wanjiru@karengolf.ke',
+            'reg_password'     => 'KarenPass#2027',
+        ], $cc);
+        assert_ok($regResp['status'] === 200 && str_contains($regResp['body'], 'pending administrator approval'), 'Self-registration enters pending approval state');
+
+        // 5b. Pending client CANNOT sign in yet
+        $loginCsrf2 = extract_input($regResp['body'], 'login_csrf_token');
+        $pendingLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $loginCsrf2,
+            'auth_action'      => 'client_login',
+            'client_email'     => 'wanjiru@karengolf.ke',
+            'client_password'  => 'KarenPass#2027',
+        ], $cc);
+        assert_ok(str_contains($pendingLogin['body'], 'pending administrator approval'), 'Unapproved client blocked from signing in');
+
+        // 5c. Super-Admin signs in and approves Wanjiru
+        $ac = [];
+        $aGet = http_req('GET', "{$baseUrl}/setup", [], $ac);
+        $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
+        $aLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $aLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $ac);
+        assert_ok(str_contains($aLogin['body'], 'wanjiru@karengolf.ke'), 'Super-Admin sees pending self-registered user');
+        $aCsrf = extract_input($aLogin['body'], 'csrf_token');
+
+        $approve = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'   => $aCsrf,
+            'setup_action' => 'set_user_status',
+            'user_id'      => '1',
+            'status'       => 'approved',
+        ], $ac);
+        assert_ok($approve['status'] === 303, 'Super-Admin approved client');
+
+        // 5d. Approved client signs in & creates org (attempting to spoof initial_billing_status=active MUST be ignored!)
+        $cc2 = [];
+        $cGet = http_req('GET', "{$baseUrl}/setup", [], $cc2);
+        $cLoginCsrf = extract_input($cGet['body'], 'login_csrf_token');
+        $cLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $cLoginCsrf,
+            'auth_action'      => 'client_login',
+            'client_email'     => 'wanjiru@karengolf.ke',
+            'client_password'  => 'KarenPass#2027',
+        ], $cc2);
+        assert_ok(str_contains($cLogin['body'], 'Organizer Workspace'), 'Approved client signed into workspace');
+        $cCsrf = extract_input($cLogin['body'], 'csrf_token');
+
+        // Client CANNOT purge another org (kilimani-hoa)
+        $forbPurge = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'   => $cCsrf,
+            'setup_action' => 'purge_tenant',
+            'slug'         => 'kilimani-hoa',
+        ], $cc2);
+        assert_ok($forbPurge['status'] === 303, 'Forbidden purge redirected with error');
+        $afterPurgeAttempt = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $cc2);
+        assert_ok($afterPurgeAttempt['status'] === 200, 'Other client org untouched after forbidden purge attempt');
+
+        // Client creates karen-golf (even sending initial_billing_status=active must stay SANDBOX!)
+        $cCreate = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $cCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'initial_billing_status' => 'active',
+            'org_name'               => 'Karen Golf Society',
+            'tenant_slug'            => 'karen-golf',
+            'short_code'             => 'KGS',
+            'election_title'         => 'Captain Election',
+            'polls_open_at'          => '2026-01-01T08:00',
+            'tally_reveal_delay_min' => '0',
+            'polls_status_override'  => 'open',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'KGS-PIN-888',
+            'voter_csv_text'         => "Name,Email,Phone,Group,Eligible\nMember A,a@kgs.ke,+254700009,Full,Y\nMember B,b@kgs.ke,+254700010,Full,Y",
+            'positions' => [0 => [
+                'title' => 'Club Captain', 'seats' => '1', 'min' => '1', 'max' => '1',
+                'candidates' => [0 => ['name' => 'Capt Alpha'], 1 => ['name' => 'Capt Beta']],
+            ]],
+        ], $cc2);
+        assert_ok($cCreate['status'] === 303, 'Client org created in sandbox');
+
+        // Verify Sandbox banner on /karen-golf/ AND HTTP 403 on Dispatch CSV & Standalone ZIP
+        $pubC = [];
+        $kgPortal = http_req('GET', "{$baseUrl}/karen-golf/", [], $pubC);
+        assert_ok(str_contains($kgPortal['body'], 'Sandbox / Demo Mode'), 'Unpaid sandbox banner shown on /karen-golf/');
+        $lockedCsv = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=karen-golf", [], $cc2);
+        assert_ok($lockedCsv['status'] === 403, 'Dispatch CSV returns HTTP 403 while unpaid sandbox');
+        $lockedZip = http_req('GET', "{$baseUrl}/setup?download=standalone_zip&slug=karen-golf", [], $cc2);
+        assert_ok($lockedZip['status'] === 403, 'Standalone ZIP returns HTTP 403 while unpaid sandbox');
+
+        // 5e. Client submits Proof of Payment -> Super-Admin approves -> CSV & ZIP unlock with HTTP 200!
+        $popPost = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'      => $cCsrf,
+            'setup_action'    => 'submit_payment',
+            'tenant_slug'     => 'karen-golf',
+            'payment_method'  => 'M-Pesa',
+            'transaction_ref' => 'MPESA998877',
+            'amount_kes'      => 'KES 35,000',
+            'payer_name'      => 'Wanjiru Kamau',
+        ], $cc2);
+        assert_ok($popPost['status'] === 303, 'Proof of payment submitted');
+
+        $aApprovePay = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'   => $aCsrf,
+            'setup_action' => 'review_payment',
+            'payment_id'   => '1',
+            'decision'     => 'approved',
+        ], $ac);
+        assert_ok($aApprovePay['status'] === 303, 'Super-Admin approved payment');
+
+        // Sandbox banner gone, Dispatch CSV & ZIP now return HTTP 200 for client!
+        $kgLive = http_req('GET', "{$baseUrl}/karen-golf/", [], $pubC);
+        assert_ok(!str_contains($kgLive['body'], 'Sandbox / Demo Mode'), 'Sandbox banner removed after payment confirmation');
+        $unlockedCsv = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=karen-golf", [], $cc2);
+        assert_ok($unlockedCsv['status'] === 200 && str_contains($unlockedCsv['body'], 'KGS-'), 'Client downloads deterministic Dispatch CSV after payment');
+        $unlockedZip = http_req('GET', "{$baseUrl}/setup?download=standalone_zip&slug=karen-golf", [], $cc2);
+        assert_ok($unlockedZip['status'] === 200 && str_starts_with($unlockedZip['body'], 'PK'), 'Client downloads Standalone ZIP after payment');
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

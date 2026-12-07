@@ -41,6 +41,44 @@ class Database {
                     attempted_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_platform_auth_lookup ON auth_attempts(scope, client_key, attempted_at);
+
+                CREATE TABLE IF NOT EXISTS form_nonces (
+                    nonce_hash TEXT PRIMARY KEY,
+                    used_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS platform_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT UNIQUE NOT NULL,
+                    full_name TEXT NOT NULL,
+                    organization_hint TEXT DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'client',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_by TEXT NOT NULL DEFAULT 'self',
+                    created_at DATETIME NOT NULL,
+                    approved_at DATETIME NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_platform_users_status ON platform_users(status);
+
+                CREATE TABLE IF NOT EXISTS payment_submissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_slug TEXT NOT NULL,
+                    submitted_by_user_id INTEGER NULL,
+                    submitted_by_email TEXT NOT NULL,
+                    payment_method TEXT NOT NULL,
+                    transaction_ref TEXT NOT NULL,
+                    amount_kes TEXT NOT NULL,
+                    payer_name TEXT NOT NULL,
+                    notes TEXT DEFAULT '',
+                    receipt_filename TEXT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    review_note TEXT DEFAULT '',
+                    submitted_at DATETIME NOT NULL,
+                    reviewed_at DATETIME NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_payment_tenant ON payment_submissions(tenant_slug);
+                CREATE INDEX IF NOT EXISTS idx_payment_status ON payment_submissions(status);
             ");
             self::$platformInstance = $pdo;
         }

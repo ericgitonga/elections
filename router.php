@@ -29,6 +29,7 @@ require_once __DIR__ . '/src/TenantConfig.php';
 require_once __DIR__ . '/src/Database.php';
 require_once __DIR__ . '/src/VoteEngine.php';
 require_once __DIR__ . '/src/TenantManager.php';
+require_once __DIR__ . '/src/PlatformAuth.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
@@ -109,16 +110,19 @@ if (isset($subSegments[0]) && strtolower($subSegments[0]) === 'media' && isset($
     exit;
 }
 
-// One-click Demo Reset (strictly Demo tenant only, POST + CSRF required)
-if ($subPath === 'demo-reset' && $tenant->isDemo) {
+// One-click Demo / Sandbox Reset (strictly Demo or Unpaid Sandbox tenants only, POST + CSRF required)
+if ($subPath === 'demo-reset' && ($tenant->isDemo || $tenant->isSandbox())) {
     ee_start_session(true);
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         $postedCsrf = (isset($_POST['demo_reset_csrf']) && is_string($_POST['demo_reset_csrf'])) ? $_POST['demo_reset_csrf'] : '';
         $expectedCsrf = ee_csrf_token($tenant->tenantId, 'demo_reset_csrf');
         if ($postedCsrf !== '' && hash_equals($expectedCsrf, $postedCsrf)) {
-            TenantManager::resetDemo();
+            $engine = new VoteEngine($tenant);
+            $engine->resetElectionState(true);
             ee_session_unset($tenant->tenantId, 'verified_voter_token', 'verified_voter_scope', 'practice_voter_token', 'last_receipt', 'authorized_receipt_id');
-            ee_session_set($tenant->tenantId, 'demo_flash', 'Demo election reset cleanly — all sample votes, turnout, and run-offs are back to zero for your next presentation.');
+            ee_session_set($tenant->tenantId, 'demo_flash', $tenant->isSandbox()
+                ? 'Sandbox rehearsal data reset cleanly.'
+                : 'Demo election reset cleanly — all sample votes, turnout, and run-offs are back to zero for your next presentation.');
         }
     }
     header('Location: ' . $tenant->url(), true, 303);

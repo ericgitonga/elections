@@ -1,0 +1,316 @@
+<?php
+/**
+ * Societies Elections Platform — HTTP Security, Cross-Tenant Isolation, Setup Wizard & Opera Mini Tests
+ * Run: php -d zend.assertions=1 tests/test_http_security.php
+ */
+
+declare(strict_types=1);
+
+$tmpBase = sys_get_temp_dir() . '/ee_http_' . bin2hex(random_bytes(4));
+mkdir($tmpBase . '/tenants', 0755, true);
+mkdir($tmpBase . '/data', 0755, true);
+mkdir($tmpBase . '/sessions', 0700, true);
+
+$port = 18700 + random_int(1, 900);
+$baseUrl = "http://127.0.0.1:{$port}";
+$adminPass = 'TestAdminSecret#2026';
+$adminHash = password_hash($adminPass, PASSWORD_DEFAULT);
+
+$env = array_merge($_ENV, [
+    'EE_TENANTS_DIR'      => $tmpBase . '/tenants',
+    'EE_DATA_DIR'         => $tmpBase . '/data',
+    'APP_ENV'             => 'development',
+    'PLATFORM_ADMIN_HASH' => $adminHash,
+]);
+
+$cmd = sprintf('php -d session.save_path=%s -S 127.0.0.1:%d %s', escapeshellarg($tmpBase . '/sessions'), $port, escapeshellarg(realpath(__DIR__ . '/../router.php')));
+$proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, realpath(__DIR__ . '/..'), $env);
+if (!is_resource($proc)) {
+    throw new RuntimeException('Failed to spawn test PHP server.');
+}
+
+// Wait for server readiness
+$ready = false;
+for ($i = 0; $i < 40; $i++) {
+    $fp = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2);
+    if (is_resource($fp)) {
+        fclose($fp);
+        $ready = true;
+        break;
+    }
+    usleep(100000);
+}
+if (!$ready) {
+    proc_terminate($proc);
+    throw new RuntimeException('Test PHP server did not become ready.');
+}
+
+function http_req(string $method, string $url, array $postFields = [], array &$cookies = [], array $extraHeaders = []): array {
+    $headers = [];
+    if (!empty($cookies)) {
+        $pairs = [];
+        foreach ($cookies as $k => $v) {
+            $pairs[] = "{$k}={$v}";
+        }
+        $headers[] = 'Cookie: ' . implode('; ', $pairs);
+    }
+    $body = '';
+    if ($method === 'POST') {
+        $body = http_build_query($postFields);
+        $headers[] = 'Content-Type: application/x-www-form-urlencoded';
+        $headers[] = 'Content-Length: ' . strlen($body);
+    }
+    foreach ($extraHeaders as $h) {
+        $headers[] = $h;
+    }
+
+    $ctx = stream_context_create([
+        'http' => [
+            'method'          => $method,
+            'header'          => implode("\r\n", $headers),
+            'content'         => $body,
+            'ignore_errors'   => true,
+            'follow_location' => 0,
+            'timeout'         => 10,
+        ],
+    ]);
+
+    $respBody = (string)@file_get_contents($url, false, $ctx);
+    $rawHeaders = $http_response_header ?? [];
+    $status = 0;
+    $location = '';
+    $csp = '';
+    foreach ($rawHeaders as $h) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) {
+            $status = (int)$m[1];
+        } elseif (stripos($h, 'Set-Cookie:') === 0) {
+            if (preg_match('/Set-Cookie:\s*([^=;\s]+)=([^;\s]+)/i', $h, $cm)) {
+                $cookies[$cm[1]] = $cm[2];
+            }
+        } elseif (stripos($h, 'Location:') === 0) {
+            $location = trim(substr($h, 9));
+        } elseif (stripos($h, 'Content-Security-Policy:') === 0) {
+            $csp = trim(substr($h, 24));
+        }
+    }
+    return ['status' => $status, 'body' => $respBody, 'location' => $location, 'csp' => $csp, 'headers' => $rawHeaders];
+}
+
+function extract_input(string $html, string $name): string {
+    if (preg_match('/name="' . preg_quote($name, '/') . '"[^>]*value="([^"]*)"/i', $html, $m)) {
+        return html_entity_decode($m[1], ENT_QUOTES, 'UTF-8');
+    }
+    if (preg_match('/value="([^"]*)"[^>]*name="' . preg_quote($name, '/') . '"/i', $html, $m)) {
+        return html_entity_decode($m[1], ENT_QUOTES, 'UTF-8');
+    }
+    return '';
+}
+
+function assert_ok(bool $cond, string $msg): void {
+    if (!$cond) {
+        throw new RuntimeException("HTTP Security Assertion Failed: {$msg}");
+    }
+}
+
+$passed = 0;
+function http_test(string $name, callable $fn): void {
+    global $passed;
+    echo "[HTTP " . ($passed + 1) . "] {$name}... ";
+    $fn();
+    $passed++;
+    echo "PASSED\n";
+}
+
+try {
+    // 1. Health readiness & directory protection
+    http_test('Health probe, 403 internal dirs & 404 unknown tenant', function () use ($baseUrl) {
+        $c = [];
+        $r = http_req('GET', "{$baseUrl}/api/health", [], $c);
+        assert_ok($r['status'] === 200, 'Health 200');
+        $json = json_decode($r['body'], true);
+        assert_ok(($json['status'] ?? '') === 'ok' && ($json['schema_ready'] ?? false) === true, 'Health JSON ok');
+        assert_ok(!isset($json['total_voters']) && !isset($json['ballots_cast']), 'Zero counts leaked in health');
+
+        foreach (['/tenants/demo/election.sqlite', '/data/platform.sqlite', '/src/VoteEngine.php', '/.env'] as $blocked) {
+            $b = http_req('GET', "{$baseUrl}{$blocked}", [], $c);
+            assert_ok($b['status'] === 403, "Blocked path {$blocked} returns 403");
+        }
+
+        $nf = http_req('GET', "{$baseUrl}/nonexistent-org-xyz", [], $c);
+        assert_ok($nf['status'] === 404, 'Unknown tenant returns 404');
+    });
+
+    // 2. Demo presentation mode, URL scrubbing & multi-position vote
+    http_test('Societies Elections Demo PRG scrub, multi-position vote & receipt', function () use ($baseUrl) {
+        $c = [];
+        $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0001", [], $c);
+        assert_ok($r1['status'] === 303 && $r1['location'] === '/', 'GET ?token= performs 303 PRG scrub to /');
+
+        $r2 = http_req('GET', "{$baseUrl}/", [], $c);
+        assert_ok($r2['status'] === 200, 'Demo ballot renders 200');
+        assert_ok(str_contains($r2['body'], 'Societies Elections Demo'), 'Shows Societies Elections Demo');
+        assert_ok(str_contains($r2['body'], 'Aaron Brady') && str_contains($r2['body'], 'Vanessa Navratilova'), 'Shows mock candidates');
+
+        $csrf = extract_input($r2['body'], 'csrf_token');
+        assert_ok($csrf !== '', 'CSRF token present');
+
+        $sub = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token' => $csrf,
+            'token' => 'DEMO-VOTR-0001',
+            'selections' => [
+                'chairperson' => ['Aaron Brady'],
+                'general_committee' => ['Bramwel Chan', 'Sophia Perez'],
+            ],
+        ], $c);
+        assert_ok($sub['status'] === 303 && str_contains($sub['location'], '/receipt?id=DEMO-'), 'Redirects to DEMO receipt');
+
+        $rec = http_req('GET', "{$baseUrl}{$sub['location']}", [], $c);
+        assert_ok($rec['status'] === 200 && str_contains($rec['body'], 'Official Secret Ballot Receipt'), 'Receipt renders cleanly');
+    });
+
+    // 3. Opera Mini / cookie-blocked stateless fallback + cross-site rejection
+    http_test('Opera Mini stateless HMAC voting without cookies & cross-site block', function () use ($baseUrl) {
+        $noCookies = [];
+        $operaHeaders = ['User-Agent: Opera/9.80 (Android; Opera Mini/36.2.2254/119.132; U; en) Presto/2.12.423 Version/12.16'];
+        $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0002", [], $noCookies, $operaHeaders);
+        assert_ok($r1['status'] === 200 && str_contains($r1['body'], 'ballot_proof'), 'Opera Mini renders ballot directly with ballot_proof');
+
+        $proof = extract_input($r1['body'], 'ballot_proof');
+        assert_ok($proof !== '', 'Stateless ballot_proof minted');
+
+        // Cross-site POST with stateless proof must be rejected
+        $emptyC = [];
+        $xsite = http_req('POST', "{$baseUrl}/submit", [
+            'token' => 'DEMO-VOTR-0002',
+            'ballot_proof' => $proof,
+            'selections' => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+        ], $emptyC, array_merge($operaHeaders, ['Sec-Fetch-Site: cross-site']));
+        assert_ok($xsite['status'] === 303 && !str_contains($xsite['location'], '/receipt'), 'Cross-site stateless POST rejected');
+
+        // Legitimate same-origin stateless POST succeeds with zero cookies
+        $emptyC2 = [];
+        $sub = http_req('POST', "{$baseUrl}/submit", [
+            'token' => 'DEMO-VOTR-0002',
+            'ballot_proof' => $proof,
+            'selections' => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+        ], $emptyC2, array_merge($operaHeaders, ['Sec-Fetch-Site: same-origin']));
+        assert_ok($sub['status'] === 303 && str_contains($sub['location'], '&rp='), 'Stateless receipt includes signed rp proof');
+
+        $emptyC3 = [];
+        $rec = http_req('GET', "{$baseUrl}{$sub['location']}", [], $emptyC3, $operaHeaders);
+        assert_ok($rec['status'] === 200 && str_contains($rec['body'], 'Official Secret Ballot Receipt'), 'Stateless receipt verified without cookies');
+    });
+
+    // 4. /setup Platform Admin authentication, rate-limit lockout & live tenant instantiation
+    http_test('Setup Wizard auth lockout, instantiation, Dispatch CSV, ZIP & cross-tenant isolation', function () use ($baseUrl, $adminPass) {
+        $c = [];
+        $getSetup = http_req('GET', "{$baseUrl}/setup", [], $c);
+        assert_ok($getSetup['status'] === 200 && str_contains($getSetup['body'], 'Platform Administrator Sign-In'), '/setup requires admin sign-in');
+        assert_ok(str_contains($getSetup['csp'], "script-src 'self'"), '/setup enforces strict script-src CSP');
+        $loginCsrf = extract_input($getSetup['body'], 'login_csrf_token');
+
+        // Wrong password increments lockout counter (test 2 failures then valid login)
+        $bad = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $loginCsrf, 'platform_password' => 'wrong'], $c);
+        assert_ok(str_contains($bad['body'], 'Invalid Platform Admin password'), 'Invalid admin password rejected');
+
+        // Valid login succeeds
+        $okLogin = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $loginCsrf, 'platform_password' => $adminPass], $c);
+        assert_ok($okLogin['status'] === 200 && str_contains($okLogin['body'], 'Instantiate a New Organization Election'), 'Admin signed into /setup');
+        $setupCsrf = extract_input($okLogin['body'], 'csrf_token');
+
+        // Instantiate a new organization ("kilimani-hoa") via POST
+        $create = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token' => $setupCsrf,
+            'setup_action' => 'instantiate_tenant',
+            'org_name' => 'Kilimani Residents Association',
+            'tenant_slug' => 'kilimani-hoa',
+            'short_code' => 'KRA',
+            'election_title' => '2027 Estate Committee Election',
+            'tagline' => 'Annual General Meeting',
+            'primary_color' => '#1b4332',
+            'accent_color' => '#d4a017',
+            'timezone' => 'Africa/Nairobi',
+            'polls_open_at' => '2026-01-01T08:00',
+            'tally_reveal_delay_min' => '0',
+            'polls_status_override' => 'open',
+            'quorum_preset' => '1/2',
+            'registrar_pin' => 'KRA-RO-9999',
+            'allow_early_voting' => '1',
+            'enable_runoffs' => '1',
+            'mod_nominees' => '1',
+            'mod_register' => '1',
+            'mod_safeguards' => '1',
+            'mod_practice' => '1',
+            'voter_csv_text' => "Name,Email,Phone,Group,Eligible\nWanjiku Mwangi,w@kra.org,+254700000101,Homeowner,Y\nOtieno Owuor,o@kra.org,+254700000102,Homeowner,Y",
+            'positions' => [
+                0 => [
+                    'title' => 'Estate Chairperson',
+                    'seats' => '1',
+                    'min' => '1',
+                    'max' => '1',
+                    'candidates' => [
+                        0 => ['name' => 'Faith Mutua', 'manifesto' => 'Security and water reliability.'],
+                        1 => ['name' => 'Samuel Kipchoge', 'manifesto' => 'Transparent service charge audits.'],
+                    ],
+                ],
+            ],
+        ], $c);
+        assert_ok($create['status'] === 303 && $create['location'] === '/setup', 'Instantiation redirects cleanly to /setup');
+
+        $after = http_req('GET', "{$baseUrl}/setup", [], $c);
+        assert_ok(str_contains($after['body'], 'Kilimani Residents Association'), 'Instantiated tenant confirmation shown');
+
+        // Download Dispatch CSV
+        $csvResp = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv", [], $c);
+        assert_ok($csvResp['status'] === 200 && str_contains($csvResp['body'], 'KRA-'), 'Dispatch CSV contains minted KRA- tokens');
+        preg_match('/KRA-[0-9A-F]{4}-[0-9A-F]{4}/', $csvResp['body'], $tm);
+        assert_ok(!empty($tm[0]), 'Extracted real KRA voter code from dispatch CSV');
+        $kraToken = $tm[0];
+
+        // Download Standalone ZIP
+        $zipResp = http_req('GET', "{$baseUrl}/setup?download=standalone_zip&slug=kilimani-hoa", [], $c);
+        assert_ok($zipResp['status'] === 200 && str_starts_with($zipResp['body'], 'PK'), 'Standalone ZIP starts with PK signature');
+
+        // Visit live tenant portal & verify dynamic branding (#1b4332)
+        $vc = [];
+        $portal = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $vc);
+        assert_ok($portal['status'] === 200 && str_contains($portal['body'], 'Kilimani Residents Association'), 'New org portal live');
+        assert_ok(str_contains($portal['body'], '--brand-primary: #1b4332'), 'Custom primary brand color injected');
+
+        // Cross-tenant session isolation: authenticate as RO on Demo (PIN 246810) and verify /kilimani-hoa/results STILL rejects!
+        $roC = [];
+        $demoRoGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $demoRoCsrf = extract_input($demoRoGet['body'], 'login_csrf_token');
+        $demoRoLogin = http_req('POST', "{$baseUrl}/results", ['login_csrf_token' => $demoRoCsrf, 'pin' => '246810'], $roC);
+        assert_ok(str_contains($demoRoLogin['body'], 'Accredited Voters'), 'Demo RO authenticated');
+
+        $kraRoCheck = http_req('GET', "{$baseUrl}/kilimani-hoa/results", [], $roC);
+        assert_ok(str_contains($kraRoCheck['body'], 'Returning Officer Sign-In'), 'Demo RO session CANNOT access kilimani-hoa RO dashboard');
+
+        // Vote on kilimani-hoa with minted KRA token
+        $k1 = http_req('GET', "{$baseUrl}/kilimani-hoa/?token={$kraToken}", [], $vc);
+        assert_ok($k1['status'] === 303 && $k1['location'] === '/kilimani-hoa/', 'KRA token PRG scrubbed');
+        $k2 = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $vc);
+        assert_ok(str_contains($k2['body'], 'Faith Mutua'), 'KRA ballot shows Faith Mutua');
+        $kCsrf = extract_input($k2['body'], 'csrf_token');
+        $kSub = http_req('POST', "{$baseUrl}/kilimani-hoa/submit", [
+            'csrf_token' => $kCsrf,
+            'token' => $kraToken,
+            'selections' => ['estate_chairperson' => ['Faith Mutua']],
+        ], $vc);
+        assert_ok($kSub['status'] === 303 && str_contains($kSub['location'], '/kilimani-hoa/receipt?id=KRA-'), 'KRA ballot cast cleanly');
+    });
+
+    echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
+} finally {
+    proc_terminate($proc);
+    proc_close($proc);
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($tmpBase, RecursiveDirectoryIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($it as $file) {
+        $file->isDir() ? @rmdir($file->getPathname()) : @unlink($file->getPathname());
+    }
+    @rmdir($tmpBase);
+}

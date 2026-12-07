@@ -1,0 +1,27 @@
+# Runtime data, databases & secrets (NEVER track client data or credentials)
+tenants/*
+!tenants/.htaccess
+!tenants/.gitkeep
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/platform_secrets.php
+.env
+.env.local
+*_secrets.php
+
+# Local-only agent & ops docs
+CLAUDE.md
+AGENTS.md
+SKILL.md
+ONBOARDING.md
+.claude/
+.agents/
+extras/
+
+# Python / OS / IDE artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.log

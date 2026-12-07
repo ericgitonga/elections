@@ -1,0 +1,190 @@
+{
+  "tenantId": "demo",
+  "isDemo": true,
+  "organization": {
+    "name": "Societies Elections Demo",
+    "shortCode": "DEMO",
+    "tagline": "Annual General Meeting & Electronic Voting Showcase",
+    "electionTitle": "Executive Chairperson & General Committee Elections",
+    "logoUrl": "",
+    "crestIcon": "&#9878;",
+    "primaryColor": "#1a2b4c",
+    "accentColor": "#c59b27",
+    "timezone": "Africa/Nairobi",
+    "timezoneAbbr": "EAT",
+    "contactLabel": "the Returning Officer or Secretariat Desk",
+    "contactEmail": "",
+    "registrationNumber": "DEMO-SOC-001",
+    "governingRule": "Model Society Constitution, Rules 6(a) & 8(e)",
+    "privacyLawName": "Kenya Data Protection Act, 2019 (Sections 29 & 32)",
+    "footerLinks": [
+      { "label": "Practice Sandbox", "url": "/practice" },
+      { "label": "Election Safeguards", "url": "/safeguards" },
+      { "label": "Configure Your Organization", "url": "/setup" }
+    ]
+  },
+  "schedule": {
+    "pollsOpenAt": "2026-01-01T08:00:00+03:00",
+    "tallyRevealDelaySeconds": 0,
+    "statusOverride": "open"
+  },
+  "governance": {
+    "quorumEnabled": true,
+    "quorumNumerator": 2,
+    "quorumDenominator": 3,
+    "quorumRuleLabel": "2/3 of accredited voting members",
+    "allowEarlyVoting": true,
+    "enableRunoffs": true
+  },
+  "modules": {
+    "nominees": true,
+    "register": true,
+    "jd": true,
+    "safeguards": true,
+    "practice": true
+  },
+  "positions": [
+    {
+      "id": "chairperson",
+      "title": "Executive Chairperson",
+      "description": "Presides over Annual General Meetings, Executive Committee sessions, and institutional governance.",
+      "seats": 1,
+      "minSelections": 1,
+      "maxSelections": 1,
+      "candidates": [
+        {
+          "id": "cand_1",
+          "name": "Aaron Brady",
+          "subtitle": "Finance & Governance Advocate",
+          "photoUrl": "/assets/photos/fake/aaron_brady.png",
+          "manifesto": "Aaron Brady brings 11 years of community governance and financial oversight experience, advocating for transparent quarterly reporting, audited budgets, and accessible digital participation for diaspora members."
+        },
+        {
+          "id": "cand_2",
+          "name": "Halima Duchamps",
+          "subtitle": "Constitutional Strategy Lead",
+          "photoUrl": "/assets/photos/fake/halima_duchamps.png",
+          "manifesto": "Halima Duchamps is a governance strategist committed to clear bylaws, timely AGM notices, member-first communication, and sustainable institutional partnerships."
+        },
+        {
+          "id": "cand_3",
+          "name": "Zoe Patel",
+          "subtitle": "Partnerships & Chapter Growth",
+          "photoUrl": "/assets/photos/fake/zoe_patel.png",
+          "manifesto": "Zoe Patel focuses on strategic partnerships, regional chapter engagement across time zones, and measurable annual impact reviews."
+        }
+      ]
+    },
+    {
+      "id": "general_committee",
+      "title": "General Committee Members",
+      "description": "Select between 1 and 3 committee members to lead sub-committees and member programmes.",
+      "seats": 3,
+      "minSelections": 1,
+      "maxSelections": 3,
+      "candidates": [
+        {
+          "id": "cand_4",
+          "name": "Bramwel Chan",
+          "subtitle": "Member Onboarding & Records",
+          "photoUrl": "/assets/photos/fake/bramwel_chan.png",
+          "manifesto": "Bramwel Chan focuses on smooth member onboarding, mentoring newer cohorts, and keeping membership registers accurate and transparent."
+        },
+        {
+          "id": "cand_5",
+          "name": "Diego Haaland",
+          "subtitle": "Regional Outreach Coordinator",
+          "photoUrl": "/assets/photos/fake/diego_haaland.png",
+          "manifesto": "Diego Haaland has coordinated regional outreach chapters for six years and champions structured annual calendars with clear sub-committee accountability."
+        },
+        {
+          "id": "cand_6",
+          "name": "Rodman Jordan",
+          "subtitle": "Operations & Budgeting",
+          "photoUrl": "/assets/photos/fake/rodman_jordan.png",
+          "manifesto": "Rodman Jordan leads operations and logistics workshops, prioritizing disciplined budgeting, transparent vendor procurement, and dependable event execution."
+        },
+        {
+          "id": "cand_7",
+          "name": "Sophia Perez",
+          "subtitle": "Welfare & Member Engagement",
+          "photoUrl": "/assets/photos/fake/sophia_perez.png",
+          "manifesto": "Sophia Perez emphasizes member welfare, active sub-committee participation, and practical digital communication channels."
+        },
+        {
+          "id": "cand_8",
+          "name": "Vanessa Navratilova",
+          "subtitle": "Audit & Risk Oversight",
+          "photoUrl": "/assets/photos/fake/vanessa_navratilova.png",
+          "manifesto": "Vanessa Navratilova brings audit and risk management expertise to safeguard member funds, compliance filings, and long-term continuity."
+        }
+      ]
+    }
+  ],
+  "roleProfile": {
+    "title": "Executive Chairperson & General Committee Terms of Reference (Sample)",
+    "summary": "This sample role profile demonstrates how organizations publish candidate duties, eligibility rules, and sub-committee mandates directly alongside their ballot.",
+    "sections": [
+      {
+        "heading": "1. Mandate & Fiduciary Duty",
+        "items": [
+          "Uphold the registered Society Constitution and resolutions of the Annual General Meeting.",
+          "Exercise prudent financial stewardship and ensure timely annual filings.",
+          "Maintain impartiality and member confidentiality across all committee operations."
+        ]
+      },
+      {
+        "heading": "2. Term of Office & Expected Commitment",
+        "items": [
+          "Elected officials serve a one-year term from AGM to AGM, eligible for re-election per the bylaws.",
+          "Commit to monthly committee briefings and active leadership of at least one working sub-committee."
+        ]
+      }
+    ]
+  },
+  "publicRegister": {
+    "updatedLabel": "Live Demo Roll",
+    "members": [
+      { "name": "Amina Ochieng (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Brian Kamau (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Catherine Wanjiku (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Daniel Kiprop (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Esther Muthoni (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Felix Otieno (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Grace Njoroge (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Hassan Abdullahi (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Irene Chebet (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "James Mutua (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Kendi Mwiti (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Lukas Barasa (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Mercy Akinyi (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Nathaniel Korir (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Olivia Nyambura (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Patrick Simiyu (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Rachael Ndungu (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Samuel Kiptoo (Demo)", "member_group": "Full Member", "voting_eligible": true },
+      { "name": "Teresia Wambui (Demo)", "member_group": "Associate Observer", "voting_eligible": false },
+      { "name": "Victor Omondi (Demo)", "member_group": "Associate Observer", "voting_eligible": false }
+    ]
+  },
+  "demoVoters": [
+    { "token": "DEMO-VOTR-0001", "member_name": "Amina Ochieng (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0002", "member_name": "Brian Kamau (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0003", "member_name": "Catherine Wanjiku (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0004", "member_name": "Daniel Kiprop (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0005", "member_name": "Esther Muthoni (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0006", "member_name": "Felix Otieno (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0007", "member_name": "Grace Njoroge (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0008", "member_name": "Hassan Abdullahi (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0009", "member_name": "Irene Chebet (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0010", "member_name": "James Mutua (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0011", "member_name": "Kendi Mwiti (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0012", "member_name": "Lukas Barasa (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0013", "member_name": "Mercy Akinyi (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0014", "member_name": "Nathaniel Korir (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0015", "member_name": "Olivia Nyambura (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0016", "member_name": "Patrick Simiyu (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0017", "member_name": "Rachael Ndungu (Demo)", "member_group": "Full Member", "voting_eligible": 1 },
+    { "token": "DEMO-VOTR-0018", "member_name": "Samuel Kiptoo (Demo)", "member_group": "Full Member", "voting_eligible": 1 }
+  ]
+}

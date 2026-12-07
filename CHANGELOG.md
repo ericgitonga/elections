@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to the Societies Elections platform are documented in this file.
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- Bootstrapped independent multi-organization voting and AGM governance platform from `choir` v1.8.1 (closes #1, #2, #3, #4, #5, #6).
+- Config-driven per-tenant architecture (`TenantConfig`, `TenantManager`, `Database`, `VoteEngine`) with isolated SQLite WAL databases and dynamic brand theming.
+- Multi-position and multi-seat atomic ballot casting, per-position cutoff tie-break run-offs, constitutional fractional quorum tracking, and Opera Mini stateless fallback.
+- Bundled `Societies Elections Demo` presentation mode using the 8 neutral mock candidates with one-click demo reset at `/` and `/demo`.
+- Platform-admin-gated 4-step Setup & Instantiation Wizard (`/setup`) supporting live tenant creation (`/<org-slug>/`) and standalone deployment pack export (`.zip`).
+- Automated unit, HTTP security, cross-tenant isolation, and cross-browser Playwright E2E test suites plus Angry Hosting FTPS deployment workflows.

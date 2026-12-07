@@ -1,0 +1,114 @@
+<?php
+/**
+ * Verifiable Secret Ballot Receipt Page (Session + Stateless HMAC Proof).
+ * Expected variables from router.php:
+ *   \ElectionEngine\TenantConfig $tenant
+ *   bool $isPractice
+ */
+
+ee_start_session(false);
+
+$rawBallotId = (isset($_GET['id']) && is_string($_GET['id'])) ? trim($_GET['id']) : '';
+$ballotId = $tenant->isValidBallotId($rawBallotId) ? $rawBallotId : '';
+$receipt = ee_session_get($tenant->tenantId, 'last_receipt', null);
+$authorizedId = ee_session_get($tenant->tenantId, 'authorized_receipt_id', '');
+$authorizedId = is_string($authorizedId) ? $authorizedId : '';
+
+$isValidReceipt = $ballotId !== '' && $authorizedId !== '' && hash_equals($authorizedId, $ballotId) && is_array($receipt);
+$hasReceiptProof = false;
+
+if (!$isValidReceipt && $ballotId !== '' && isset($_GET['rp']) && is_string($_GET['rp'])) {
+    $rpData = ee_verify_stateless_proof($tenant->appSecret, $tenant->tenantId, $_GET['rp'], 'receipt_view');
+    if (is_array($rpData) && isset($rpData['id']) && is_string($rpData['id']) && hash_equals($rpData['id'], $ballotId)) {
+        $receipt = [
+            'ballot_id'    => $ballotId,
+            'timestamp'    => isset($rpData['ts']) && is_string($rpData['ts']) ? $rpData['ts'] : date('Y-m-d H:i:s'),
+            'is_test'      => !empty($rpData['test']),
+            'is_runoff'    => !empty($rpData['ro']),
+            'runoff_round' => (int)($rpData['rr'] ?? 0),
+        ];
+        $isValidReceipt = true;
+        $hasReceiptProof = true;
+    }
+}
+
+$pageTitle = 'Official Secret Ballot Receipt';
+$scrubUrlToken = $hasReceiptProof;
+$scrubUrlTarget = ($isPractice ? $tenant->url('practice/receipt') : $tenant->url('receipt')) . '?id=' . rawurlencode($ballotId);
+$extraHeadHtml = '<style>@media print { .site-header, .site-footer, .no-print, .demo-banner { display: none !important; } body { background: #ffffff; } .card { box-shadow: none; border: 1px solid #000000; } }</style>';
+require EE_ROOT . '/src/Views/layout_top.php';
+?>
+
+<nav class="breadcrumb-nav no-print" aria-label="Breadcrumb">
+    <ol class="breadcrumb-list">
+        <li><a href="<?= htmlspecialchars($tenant->url()) ?>">Home</a></li>
+        <?php if ($isPractice): ?>
+            <li><a href="<?= htmlspecialchars($tenant->url('practice')) ?>">Practice Sandbox</a></li>
+        <?php endif; ?>
+        <li aria-current="page">Ballot Receipt</li>
+    </ol>
+</nav>
+
+<?php if ($isValidReceipt): ?>
+    <div class="card card-gold" style="text-align: center;">
+        <div style="font-size: 3.5rem; color: var(--success); margin-bottom: 0.5rem;">&#10003;</div>
+        <h2 class="ballot-title" style="color: var(--success); margin-bottom: 0.5rem;">Official Secret Ballot Receipt</h2>
+        <p style="color: var(--text-secondary); margin-bottom: 1.5rem;">
+            Thank you for participating in <?= htmlspecialchars($tenant->orgName) ?>&rsquo;s elections. Your ballot has been cryptographically confirmed and sealed.
+        </p>
+
+        <?php if (!empty($receipt['is_test'])): ?>
+            <div class="alert" style="background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; margin-bottom: 1.25rem; text-align: left;">
+                <strong>&#129514; Simulation Ballot Notice:</strong> This was a practice/dry-run ballot. No official tally was modified, and the practice access code can be reused repeatedly.
+            </div>
+        <?php endif; ?>
+
+        <div style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-md); padding: 1.5rem; max-width: 480px; margin: 0 auto 1.75rem; text-align: left;">
+            <div style="margin-bottom: 0.75rem;">
+                <span style="font-size: 0.8rem; color: var(--text-muted); display: block; text-transform: uppercase;">Ballot Reference Code</span>
+                <strong style="font-size: 1.25rem; font-family: monospace; color: var(--brand-primary-dark); letter-spacing: 0.05em;">
+                    <?= htmlspecialchars($ballotId) ?>
+                </strong>
+            </div>
+            <div style="margin-bottom: 0.75rem;">
+                <span style="font-size: 0.8rem; color: var(--text-muted); display: block; text-transform: uppercase;">Recorded At</span>
+                <span style="font-weight: 600; color: var(--text-primary);">
+                    <?= htmlspecialchars((string)($receipt['timestamp'] ?? date('Y-m-d H:i:s'))) ?> <?= htmlspecialchars($tenant->timezoneAbbr) ?>
+                </span>
+            </div>
+            <div>
+                <span style="font-size: 0.8rem; color: var(--text-muted); display: block; text-transform: uppercase;">Election Slate</span>
+                <span style="font-weight: 600; color: var(--text-primary);">
+                    <?= !empty($receipt['is_runoff'])
+                        ? htmlspecialchars('Tie-Break Run-Off Round ' . (int)($receipt['runoff_round'] ?? 1) . ' — ' . $tenant->electionTitle)
+                        : htmlspecialchars($tenant->electionTitle) ?>
+                </span>
+            </div>
+        </div>
+
+        <div style="font-size: 0.85rem; color: var(--text-muted); max-width: 520px; margin: 0 auto 1.75rem; line-height: 1.6; border-top: 1px solid var(--border-color); padding-top: 1.1rem;">
+            <p><strong>Ballot Secrecy Guarantee:</strong> Under <?= htmlspecialchars($tenant->governingRule) ?>, cast ballots are physically isolated from the voter roll. Neither the Returning Officer nor any administrator can link your choices back to your identity.</p>
+        </div>
+
+        <div class="no-print" style="display: flex; gap: 0.75rem; justify-content: center; flex-wrap: wrap;">
+            <?php if (!empty($receipt['is_test'])): ?>
+                <a href="<?= htmlspecialchars(($isPractice ? $tenant->url('practice') : $tenant->url()) . '?token=' . urlencode($tenant->testVoterToken)) ?>" class="btn btn-secondary">
+                    &#8635; Cast Another Practice Ballot
+                </a>
+            <?php endif; ?>
+            <button type="button" class="btn btn-secondary" onclick="window.print()">&#128438; Print / Save Receipt</button>
+            <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="btn btn-primary">Returning Officer Portal &rarr;</a>
+        </div>
+    </div>
+<?php else: ?>
+    <div class="card" style="text-align: center; max-width: 520px; margin: 0 auto;">
+        <div style="font-size: 2.5rem; color: var(--error); margin-bottom: 0.75rem;">&#9888;</div>
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Receipt Verification Required</h2>
+        <p style="color: var(--text-secondary); margin-bottom: 1.5rem;">
+            No active ballot submission was recorded in your current session. If you have already cast your vote, refer to the receipt displayed immediately upon submission.
+        </p>
+        <a href="<?= htmlspecialchars($isPractice ? $tenant->url('practice') : $tenant->url()) ?>" class="btn btn-primary">Return to Ballot Portal &rarr;</a>
+    </div>
+<?php endif; ?>
+
+<?php require EE_ROOT . '/src/Views/layout_bottom.php'; ?>

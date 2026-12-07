@@ -134,14 +134,21 @@ def main() -> int:
             ctx = browser.new_context(viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
-            # Verify Show/Hide password toggle works under strict CSP
+            # Verify Show/Hide password toggle & Organizer/Request Account tabs work under strict CSP
             assert page.get_attribute("#platform-password", "type") == "password"
             page.click("button.password-toggle-btn[data-target='platform-password']")
             assert page.get_attribute("#platform-password", "type") == "text"
             page.click("button.password-toggle-btn[data-target='platform-password']")
             assert page.get_attribute("#platform-password", "type") == "password"
+
+            page.click("button.auth-tab-btn[data-auth-tab='client']")
+            assert page.is_visible("#client-email")
+            page.click("button.auth-tab-btn[data-auth-tab='register']")
+            assert page.is_visible("#reg-name")
+            page.click("button.auth-tab-btn[data-auth-tab='admin']")
+
             page.fill("#platform-password", admin_pass)
-            page.click("button[type='submit']")
+            page.click("div[data-auth-panel='admin'] button[type='submit']")
             page.wait_for_selector("#setup-wizard-form", timeout=5000)
 
             page.fill("#org-name", "Nairobi Book Club")
@@ -158,8 +165,8 @@ def main() -> int:
             page.fill("input[name='positions[0][candidates][0][name]']", "Wambui Njoroge")
             page.fill("input[name='positions[0][candidates][1][name]']", "Kiprono Sang")
             page.click("button.wizard-next-btn[data-next='4']")
-            page.click("button[type='submit']:has-text('Instantiate Live Election Portal')")
-            page.wait_for_selector("text=Organization Ready: Nairobi Book Club", timeout=8000)
+            page.click("button[type='submit']:has-text('Instantiate Election Portal')")
+            page.wait_for_selector("text=Live Election Ready: Nairobi Book Club", timeout=8000)
 
             # Verify new tenant portal renders with custom branding
             page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")

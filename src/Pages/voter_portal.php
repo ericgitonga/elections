@@ -275,6 +275,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <div style="margin-top: 1.5rem; padding: 1rem; background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-sm); font-size: 0.86rem;">
                 <strong>Presentation Demo Voter Codes:</strong> Use <code>DEMO-VOTR-0001</code> through <code>DEMO-VOTR-0018</code> to cast real demo ballots (each usable once to demonstrate anti-double-voting), or click <strong>Try Sample Voter</strong> in the top bar.
             </div>
+        <?php elseif ($tenant->isSandbox() && !$isPractice): ?>
+            <div style="margin-top: 1.5rem; padding: 1rem; background: #fffbeb; border: 1px solid #f59e0b; border-radius: var(--radius-sm); font-size: 0.86rem; color: #92400e;">
+                <strong>Unpaid Sandbox / Demo Mode:</strong> Official single-use voter codes remain locked until proof of payment is verified in <a href="/setup" style="color:#78350f;font-weight:700;">/setup</a>. To test your custom-branded ballot right now, use the simulation code <code><?= htmlspecialchars($tenant->testVoterToken) ?></code>.
+            </div>
         <?php elseif (!$isPractice): ?>
             <p style="text-align: center; font-size: 0.84rem; color: var(--text-muted); margin-top: 1.25rem;">
                 Need help locating your personal link? Contact <?= htmlspecialchars($tenant->contactLabel) ?>.

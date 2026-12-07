@@ -81,10 +81,10 @@ class TenantManager {
     }
 
     /**
-     * List all instantiated live tenants (excluding demo).
+     * List all instantiated live/sandbox tenants (excluding demo), optionally filtered to one client owner.
      * @return array<int, array<string, mixed>>
      */
-    public static function listTenants(): array {
+    public static function listTenants(?int $ownerUserId = null): array {
         if (!is_dir(EE_TENANTS_DIR)) {
             return [];
         }
@@ -106,24 +106,32 @@ class TenantManager {
                 if ($tenant === null) {
                     continue;
                 }
+                if ($ownerUserId !== null && $tenant->ownerUserId !== $ownerUserId) {
+                    continue;
+                }
                 $pdo = Database::forTenant($tenant);
                 $engine = new VoteEngine($tenant, $pdo);
                 $turnout = $engine->getAggregateTurnout();
                 $out[] = [
-                    'slug'            => $tenant->tenantId,
-                    'orgName'         => $tenant->orgName,
-                    'shortCode'       => $tenant->shortCode,
-                    'electionTitle'   => $tenant->electionTitle,
-                    'primaryColor'    => $tenant->primaryColor,
-                    'pollsOpenLabel'  => $tenant->electionDateLabel(),
-                    'positionsCount'  => count($tenant->positions),
-                    'candidatesCount' => count($tenant->getAllCandidates()),
-                    'votersCount'     => $turnout['total_voters'],
-                    'ballotsCast'     => $turnout['ballots_cast'],
-                    'pollsClosed'     => $engine->isPollsFormallyClosed(),
-                    'url'             => $tenant->url(),
-                    'resultsUrl'      => $tenant->url('results'),
-                    'practiceUrl'     => $tenant->url('practice'),
+                    'slug'             => $tenant->tenantId,
+                    'orgName'          => $tenant->orgName,
+                    'shortCode'        => $tenant->shortCode,
+                    'electionTitle'    => $tenant->electionTitle,
+                    'primaryColor'     => $tenant->primaryColor,
+                    'pollsOpenLabel'   => $tenant->electionDateLabel(),
+                    'positionsCount'   => count($tenant->positions),
+                    'candidatesCount'  => count($tenant->getAllCandidates()),
+                    'votersCount'      => $turnout['total_voters'],
+                    'ballotsCast'      => $turnout['ballots_cast'],
+                    'pollsClosed'      => $engine->isPollsFormallyClosed(),
+                    'billingStatus'    => $tenant->billingStatus,
+                    'isSandbox'        => $tenant->isSandbox(),
+                    'ownerUserId'      => $tenant->ownerUserId,
+                    'ownerEmail'       => $tenant->ownerEmail,
+                    'paymentReference' => $tenant->paymentReference,
+                    'url'              => $tenant->url(),
+                    'resultsUrl'       => $tenant->url('results'),
+                    'practiceUrl'      => $tenant->url('practice'),
                 ];
             } catch (\Throwable $e) {
                 error_log("Skipping corrupt tenant '{$entry}': " . $e->getMessage());
@@ -316,6 +324,7 @@ class TenantManager {
             $tokenHash = VoteEngine::hashTokenWithSecret($token, $appSecret);
 
             $seedRows[] = [
+                'row_num'         => $rowNum,
                 'token_hash'      => $tokenHash,
                 'member_name'     => $name,
                 'member_group'    => $group,
@@ -354,6 +363,97 @@ class TenantManager {
     }
 
     /**
+     * Deterministically recompute Voter Dispatch rows on demand for an ACTIVE (paid) tenant.
+     * Never stores plaintext voter tokens on disk and strictly refuses unpaid sandbox tenants.
+     */
+    public static function rebuildDispatchRows(TenantConfig $tenant, string $portalOrigin): array {
+        if ($tenant->isDemo || $tenant->isSandbox()) {
+            throw new InvalidArgumentException('Voter Dispatch CSV is locked until payment is verified and the organization is activated.');
+        }
+        $seedFile = $tenant->tenantDir . '/seed_voters.json';
+        if (!is_file($seedFile) || !is_readable($seedFile)) {
+            return [];
+        }
+        $seedRows = json_decode((string)file_get_contents($seedFile), true);
+        if (!is_array($seedRows)) {
+            return [];
+        }
+
+        $portalBaseUrl = rtrim($portalOrigin, '/') . '/' . $tenant->tenantId;
+        $dispatchRows = [];
+        foreach ($seedRows as $idx => $v) {
+            if (!is_array($v) || empty($v['member_name'])) {
+                continue;
+            }
+            $rowNum = isset($v['row_num']) ? (int)$v['row_num'] : ($idx + 1);
+            $name = (string)$v['member_name'];
+            $email = (string)($v['email'] ?? '');
+            $phone = (string)($v['telephone'] ?? '');
+            $group = (string)($v['member_group'] ?? 'Member');
+            $seedInput = sprintf('%d:%s:%s:%s', $rowNum, $name, $email !== '' ? $email : $phone, $tenant->appSecret);
+            $digest = strtoupper(hash('sha256', $seedInput));
+            $token = sprintf('%s-%s-%s', $tenant->shortCode, substr($digest, 0, 4), substr($digest, 4, 4));
+            $dispatchRows[] = [
+                'member_name'     => $name,
+                'email'           => $email,
+                'telephone'       => $phone,
+                'member_group'    => $group,
+                'voting_eligible' => 'Yes',
+                'access_code'     => $token,
+                'voting_link'     => $portalBaseUrl . '/?token=' . rawurlencode($token),
+            ];
+        }
+        return $dispatchRows;
+    }
+
+    public static function updateBillingStatus(string $slug, string $status, string $paymentRef = ''): TenantConfig {
+        $slug = strtolower(trim($slug));
+        if (!self::tenantExists($slug)) {
+            throw new InvalidArgumentException("Tenant '{$slug}' does not exist.");
+        }
+        if (!in_array($status, ['sandbox', 'pending_verification', 'active'], true)) {
+            throw new InvalidArgumentException('Invalid billing status.');
+        }
+        $cfgFile = self::tenantDir($slug) . '/config.json';
+        $data = json_decode((string)file_get_contents($cfgFile), true);
+        if (!is_array($data)) {
+            throw new RuntimeException('Corrupt tenant config.json.');
+        }
+        $billing = is_array($data['billing'] ?? null) ? $data['billing'] : [];
+        $billing['status'] = $status;
+        if ($paymentRef !== '') {
+            $billing['paymentReference'] = $paymentRef;
+        }
+        if ($status === 'active') {
+            $billing['verifiedAt'] = date('c');
+        }
+        $data['billing'] = $billing;
+        file_put_contents($cfgFile, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", LOCK_EX);
+        Database::resetConnections();
+        $loaded = self::loadTenant($slug);
+        if ($loaded === null) {
+            throw new RuntimeException('Failed to reload tenant after billing update.');
+        }
+        return $loaded;
+    }
+
+    /**
+     * Activate a sandbox organization into Live Production after Super-Admin confirms payment.
+     * Resets any rehearsal/sandbox state cleanly before marking billing.status = 'active'.
+     */
+    public static function activateTenantAfterPayment(string $slug, string $paymentRef): TenantConfig {
+        $existing = self::loadTenant($slug);
+        if ($existing === null) {
+            throw new InvalidArgumentException("Tenant '{$slug}' does not exist.");
+        }
+        if ($existing->isSandbox()) {
+            $engine = new VoteEngine($existing);
+            $engine->resetElectionState(true);
+        }
+        return self::updateBillingStatus($slug, 'active', $paymentRef);
+    }
+
+    /**
      * Instantiate a new tenant on disk with isolated secrets, config.json, seeded SQLite DB, and dispatch rows.
      */
     public static function instantiateTenant(
@@ -361,7 +461,10 @@ class TenantManager {
         string $registrarPin,
         string $voterCsv,
         string $portalOrigin,
-        bool $overwrite = false
+        bool $overwrite = false,
+        string $initialBillingStatus = 'active',
+        ?int $ownerUserId = null,
+        string $ownerEmail = ''
     ): array {
         $slug = strtolower(trim((string)($configPayload['tenantId'] ?? '')));
         if (!TenantConfig::isValidSlug($slug, false)) {
@@ -394,6 +497,14 @@ class TenantManager {
         $pinHash = password_hash($registrarPin, PASSWORD_DEFAULT);
         $configPayload['tenantId'] = $slug;
         $configPayload['isDemo'] = false;
+        $safeBillingStatus = in_array($initialBillingStatus, ['sandbox', 'pending_verification', 'active'], true) ? $initialBillingStatus : 'sandbox';
+        $configPayload['billing'] = [
+            'status'           => $safeBillingStatus,
+            'ownerUserId'      => $ownerUserId,
+            'ownerEmail'       => trim($ownerEmail),
+            'paymentReference' => '',
+            'verifiedAt'       => $safeBillingStatus === 'active' ? date('c') : '',
+        ];
 
         $shortCode = TenantConfig::sanitizeShortCode((string)($configPayload['organization']['shortCode'] ?? $slug), 'VOTE');
         $configPayload['organization']['shortCode'] = $shortCode;
@@ -498,12 +609,15 @@ class TenantManager {
 
     /**
      * Build a downloadable standalone deployment pack (.zip) for dedicated client-domain hosting.
-     * Excludes plaintext PINs (includes hashed PIN in secrets template) and runtime SQLite DB.
+     * Strictly blocked for unpaid sandbox tenants unless explicitly overridden by Super-Admin.
      */
-    public static function buildStandaloneExportZip(string $slug): string {
+    public static function buildStandaloneExportZip(string $slug, bool $allowSandbox = false): string {
         $tenant = self::loadTenant($slug);
         if ($tenant === null || $tenant->isDemo) {
             throw new InvalidArgumentException('Export is available only for instantiated organization tenants.');
+        }
+        if ($tenant->isSandbox() && !$allowSandbox) {
+            throw new InvalidArgumentException('Standalone deployment export is locked until payment is verified and the organization is activated.');
         }
         if (!class_exists(ZipArchive::class)) {
             throw new RuntimeException('PHP ZipArchive extension is required for standalone ZIP exports.');

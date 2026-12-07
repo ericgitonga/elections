@@ -1,5 +1,33 @@
 document.addEventListener('DOMContentLoaded', function () {
-    const tabs = Array.from(document.querySelectorAll('.wizard-step-tab'));
+    // 0. Unauthenticated /setup tab switching + JS human-interaction proof for self-registration
+    const authTabBtns = Array.from(document.querySelectorAll('.auth-tab-btn'));
+    const authPanels = Array.from(document.querySelectorAll('.auth-panel'));
+    authTabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            const target = btn.getAttribute('data-auth-tab');
+            authTabBtns.forEach(function (b) { b.classList.toggle('active', b === btn); });
+            authPanels.forEach(function (p) {
+                const match = p.getAttribute('data-auth-panel') === target;
+                p.classList.toggle('active', match);
+                p.style.display = match ? 'block' : 'none';
+            });
+        });
+    });
+
+    const selfRegForm = document.getElementById('self-register-form');
+    const regHumanInput = document.getElementById('reg-human-input');
+    if (selfRegForm && regHumanInput) {
+        const markHuman = function () {
+            if (!regHumanInput.value) {
+                regHumanInput.value = selfRegForm.getAttribute('data-human-proof') || '';
+            }
+        };
+        ['focusin', 'keydown', 'pointerdown', 'touchstart'].forEach(function (evt) {
+            selfRegForm.addEventListener(evt, markHuman, { once: true });
+        });
+    }
+
+    const tabs = Array.from(document.querySelectorAll('.wizard-step-tab:not(.auth-tab-btn)'));
     const panels = Array.from(document.querySelectorAll('.wizard-panel'));
     const orgNameInput = document.getElementById('org-name');
     const slugInput = document.getElementById('tenant-slug');

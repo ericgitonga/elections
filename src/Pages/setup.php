@@ -1,9 +1,15 @@
 <?php
 /**
- * Platform-Admin-Gated 4-Step Setup & Instantiation Wizard (/setup).
- * Creates isolated live organization tenants under /<org-slug>/ and exports standalone deployment packs.
+ * Platform & Client Organizer Portal (/setup).
+ *
+ * Roles:
+ *  - Super-Admin (elections_secrets.php PLATFORM_ADMIN_HASH): creates/approves client accounts,
+ *    reviews proof-of-payment submissions, activates orgs from Sandbox to Live, and manages all tenants.
+ *  - Client Organizer (approved platform_users row): builds custom-branded organizations in Sandbox/Demo
+ *    mode, plays around freely, submits proof of payment, and unlocks Live voting + Dispatch CSV + ZIP once verified.
  */
 
+use ElectionEngine\PlatformAuth;
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
 use ElectionEngine\VoteEngine;
@@ -23,79 +29,203 @@ $rl = VoteEngine::checkPlatformRateLimit('setup_login', $clientIp, $lockoutWindo
 $isLockedOut = !$rl['allowed'];
 $remainingLockout = (int)$rl['retry_after'];
 $authError = '';
+$authSuccess = '';
+$activeAuthTab = 'admin';
 
+// Enforce session idle & absolute timeouts
 if (ee_session_get('__platform__', 'setup_authenticated', false)) {
     $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
     $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
     if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
-        ee_session_unset('__platform__', 'setup_authenticated', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
-        $authError = 'Platform Admin session expired due to inactivity. Please sign in again.';
+        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        $authError = 'Your session expired due to inactivity. Please sign in again.';
     } else {
         ee_session_set('__platform__', 'setup_last_activity', $now);
     }
 }
 
-// POST-only Platform Admin Login
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('platform_password', $_POST)) {
+$establishSession = static function (string $role, ?int $userId, string $email, string $name) use ($now): void {
+    if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
+        session_regenerate_id(true);
+    }
+    ee_session_set('__platform__', 'setup_authenticated', true);
+    ee_session_set('__platform__', 'setup_role', $role);
+    ee_session_set('__platform__', 'setup_user_id', $userId);
+    ee_session_set('__platform__', 'setup_user_email', $email);
+    ee_session_set('__platform__', 'setup_user_name', $name);
+    ee_session_set('__platform__', 'setup_auth_at', $now);
+    ee_session_set('__platform__', 'setup_last_activity', $now);
+    ee_session_set('__platform__', 'setup_csrf', bin2hex(random_bytes(24)));
+    ee_session_set('__platform__', 'setup_login_csrf', bin2hex(random_bytes(24)));
+};
+
+// Handle Unauthenticated POST Actions (Super-Admin Sign-In, Client Sign-In, Self-Registration)
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform__', 'setup_authenticated', false)) {
+    $authAction = is_string($_POST['auth_action'] ?? null) ? $_POST['auth_action'] : '';
+    // Backward compatibility with v0.1.x POSTs submitting platform_password directly without auth_action
+    if ($authAction === '' && array_key_exists('platform_password', $_POST)) {
+        $authAction = 'super_admin_login';
+    }
+
     $postedCsrf = (isset($_POST['login_csrf_token']) && is_string($_POST['login_csrf_token'])) ? $_POST['login_csrf_token'] : '';
-    if (!$adminConfigured) {
-        http_response_code(503);
-        $authError = 'Platform Admin credentials are not configured on this server.';
-    } elseif ($postedCsrf === '' || !hash_equals($loginCsrf, $postedCsrf)) {
+    if ($postedCsrf === '' || !hash_equals($loginCsrf, $postedCsrf)) {
         http_response_code(403);
-        $authError = 'Security session expired. Please refresh and try again.';
-    } elseif (!is_string($_POST['platform_password'])) {
-        http_response_code(400);
-        $authError = 'Invalid password format.';
-    } else {
+        $authError = 'Security session expired. Please refresh the page and try again.';
+    } elseif ($authAction === 'super_admin_login') {
+        $activeAuthTab = 'admin';
+        if (!$adminConfigured) {
+            http_response_code(503);
+            $authError = 'Platform Admin credentials are not configured on this server.';
+        } elseif (!is_string($_POST['platform_password'] ?? null)) {
+            http_response_code(400);
+            $authError = 'Invalid password format.';
+        } else {
+            $res = VoteEngine::reservePlatformAuthAttempt('setup_login', $clientIp, $lockoutWindow, $maxAttempts);
+            if (!$res['allowed']) {
+                $isLockedOut = true;
+                $remainingLockout = (int)$res['retry_after'];
+                http_response_code(429);
+                $authError = sprintf('Too many failed sign-in attempts. Locked for %d minute(s).', max(1, (int)ceil($remainingLockout / 60)));
+            } elseif (ee_verify_platform_admin((string)$_POST['platform_password'])) {
+                VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
+                $establishSession('super_admin', null, 'super-admin', 'Platform Administrator');
+            } else {
+                $rem = (int)$res['remaining'];
+                if ($rem <= 0) {
+                    $isLockedOut = true;
+                    http_response_code(429);
+                    $authError = 'Too many failed sign-in attempts. Locked for 15 minutes.';
+                } else {
+                    $authError = sprintf('Invalid Platform Admin password. (%d attempt%s remaining)', $rem, $rem === 1 ? '' : 's');
+                }
+            }
+        }
+    } elseif ($authAction === 'client_login') {
+        $activeAuthTab = 'client';
+        $email = is_string($_POST['client_email'] ?? null) ? trim($_POST['client_email']) : '';
+        $pass = is_string($_POST['client_password'] ?? null) ? $_POST['client_password'] : '';
         $res = VoteEngine::reservePlatformAuthAttempt('setup_login', $clientIp, $lockoutWindow, $maxAttempts);
         if (!$res['allowed']) {
             $isLockedOut = true;
             $remainingLockout = (int)$res['retry_after'];
             http_response_code(429);
             $authError = sprintf('Too many failed sign-in attempts. Locked for %d minute(s).', max(1, (int)ceil($remainingLockout / 60)));
-        } elseif (ee_verify_platform_admin($_POST['platform_password'])) {
-            VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
-            if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
-                session_regenerate_id(true);
-            }
-            ee_session_set('__platform__', 'setup_authenticated', true);
-            ee_session_set('__platform__', 'setup_auth_at', $now);
-            ee_session_set('__platform__', 'setup_last_activity', $now);
-            ee_session_set('__platform__', 'setup_csrf', bin2hex(random_bytes(24)));
-            ee_session_set('__platform__', 'setup_login_csrf', bin2hex(random_bytes(24)));
         } else {
-            $rem = (int)$res['remaining'];
-            if ($rem <= 0) {
-                $isLockedOut = true;
-                http_response_code(429);
-                $authError = 'Too many failed sign-in attempts. Locked for 15 minutes.';
+            $check = PlatformAuth::authenticateClient($email, $pass);
+            if ($check['ok']) {
+                VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
+                $u = $check['user'];
+                $establishSession('client', (int)$u['id'], (string)$u['email'], (string)$u['full_name']);
+            } elseif ($check['reason'] === 'pending') {
+                VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
+                $authError = 'Your organizer account is pending administrator approval. You will be able to sign in once approved.';
+            } elseif ($check['reason'] === 'suspended') {
+                $authError = 'This organizer account is currently suspended. Please contact the platform administrator.';
             } else {
-                $authError = sprintf('Invalid Platform Admin password. (%d attempt%s remaining)', $rem, $rem === 1 ? '' : 's');
+                $rem = (int)$res['remaining'];
+                if ($rem <= 0) {
+                    $isLockedOut = true;
+                    http_response_code(429);
+                    $authError = 'Too many failed sign-in attempts. Locked for 15 minutes.';
+                } else {
+                    $authError = sprintf('Invalid email or password. (%d attempt%s remaining)', $rem, $rem === 1 ? '' : 's');
+                }
+            }
+        }
+    } elseif ($authAction === 'self_register') {
+        $activeAuthTab = 'register';
+        $enforceDelay = !defined('EE_TESTING') && ee_cfg('EE_SKIP_REG_DELAY') !== '1';
+        $spamReason = PlatformAuth::verifyRegistrationAntiSpam($_POST, $clientIp, $enforceDelay);
+        if ($spamReason === 'spam_honeypot') {
+            // Silently drop honeypot bots with generic confirmation
+            $authSuccess = 'Registration request received. Once reviewed and approved by the administrator, you will be able to sign in.';
+        } elseif ($spamReason !== null) {
+            http_response_code(400);
+            $authError = $spamReason;
+        } else {
+            try {
+                PlatformAuth::createUser(
+                    (string)($_POST['reg_email'] ?? ''),
+                    (string)($_POST['reg_name'] ?? ''),
+                    (string)($_POST['reg_org'] ?? ''),
+                    (string)($_POST['reg_password'] ?? ''),
+                    'self',
+                    false
+                );
+                $authSuccess = 'Account request submitted! Your account is now pending administrator approval. Once approved, sign in under Organizer Sign-In to configure your sandbox election.';
+            } catch (\Throwable $e) {
+                $authError = $e->getMessage();
             }
         }
     }
 }
 
 $isAuthenticated = (bool)ee_session_get('__platform__', 'setup_authenticated', false);
-$setupCsrf = ee_csrf_token('__platform__', 'setup_csrf');
+$currentRole = (string)ee_session_get('__platform__', 'setup_role', '');
+$isSuperAdmin = ($isAuthenticated && $currentRole === 'super_admin');
+$currentUserId = ee_session_get('__platform__', 'setup_user_id', null);
+$currentUserId = ($currentUserId !== null && $currentUserId !== '') ? (int)$currentUserId : null;
+$currentUserEmail = (string)ee_session_get('__platform__', 'setup_user_email', '');
+$currentUserName = (string)ee_session_get('__platform__', 'setup_user_name', '');
 
+// If a client user was suspended while signed in, immediately terminate their session
+if ($isAuthenticated && !$isSuperAdmin && $currentUserId !== null) {
+    $freshUser = PlatformAuth::getUserById($currentUserId);
+    if (!$freshUser || $freshUser['status'] !== 'approved') {
+        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        $isAuthenticated = false;
+        $authError = 'Your organizer account access is no longer active.';
+    }
+}
+
+$setupCsrf = ee_csrf_token('__platform__', 'setup_csrf');
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
 $lastCreated = ee_session_get('__platform__', 'last_created_tenant', null);
 ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err');
 
-// Authenticated GET Downloads (Dispatch CSV from session OR Standalone ZIP)
+$scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
+$host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
+    ? $_SERVER['HTTP_HOST']
+    : 'elections.ericgitonga.com';
+$portalOrigin = $scheme . '://' . $host;
+
+$canManageTenant = static function (TenantConfig $t) use ($isSuperAdmin, $currentUserId): bool {
+    if ($isSuperAdmin) {
+        return true;
+    }
+    return $currentUserId !== null && $t->ownerUserId === $currentUserId;
+};
+
+// Authenticated GET Downloads (Dispatch CSV, Standalone ZIP, Payment Receipt)
 if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])) {
     if ($_GET['download'] === 'dispatch_csv') {
-        $dispatchRows = ee_session_get('__platform__', 'last_dispatch_rows', []);
-        $dispatchSlug = (string)ee_session_get('__platform__', 'last_dispatch_slug', 'election');
-        if (!is_array($dispatchRows) || empty($dispatchRows)) {
-            http_response_code(404);
-            exit('No dispatch roster is available in the current admin session.');
+        $slug = strtolower(trim((string)($_GET['slug'] ?? ee_session_get('__platform__', 'last_dispatch_slug', ''))));
+        $tenantObj = $slug !== '' ? TenantManager::loadTenant($slug) : null;
+        if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+            http_response_code(403);
+            exit('Access denied for that organization.');
         }
+        if ($tenantObj->isSandbox()) {
+            http_response_code(403);
+            exit('Voter Dispatch CSV is locked while this organization is in Unpaid Sandbox mode. Submit proof of payment to activate.');
+        }
+
+        // Rebuild deterministically (or fall back to session cache if seed_voters absent)
+        $dispatchRows = TenantManager::rebuildDispatchRows($tenantObj, $portalOrigin);
+        if (empty($dispatchRows)) {
+            $sessRows = ee_session_get('__platform__', 'last_dispatch_rows', []);
+            if (is_array($sessRows) && ee_session_get('__platform__', 'last_dispatch_slug', '') === $slug) {
+                $dispatchRows = $sessRows;
+            }
+        }
+        if (empty($dispatchRows)) {
+            http_response_code(404);
+            exit('No voter dispatch roster found for this organization.');
+        }
+
         header('Content-Type: text/csv; charset=utf-8');
-        header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $dispatchSlug) . '_voter_dispatch_' . date('Ymd_His') . '.csv"');
+        header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $slug) . '_voter_dispatch_' . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
         $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c));
         $writeRow(['Member Name', 'Email', 'Telephone', 'Group', 'Voting Eligible', 'Access Code', 'Personal Voting Link']);
@@ -105,7 +235,7 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
                 $r['email'] ?? '',
                 $r['telephone'] ?? '',
                 $r['member_group'] ?? '',
-                $r['voting_eligible'] ?? '',
+                $r['voting_eligible'] ?? 'Yes',
                 $r['access_code'] ?? '',
                 $r['voting_link'] ?? '',
             ]);
@@ -116,8 +246,17 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
 
     if ($_GET['download'] === 'standalone_zip' && isset($_GET['slug']) && is_string($_GET['slug'])) {
         $slug = strtolower(trim($_GET['slug']));
+        $tenantObj = TenantManager::loadTenant($slug);
+        if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+            http_response_code(403);
+            exit('Access denied for that organization.');
+        }
+        if ($tenantObj->isSandbox() && !$isSuperAdmin) {
+            http_response_code(403);
+            exit('Standalone deployment ZIP is locked until payment is verified.');
+        }
         try {
-            $zipPath = TenantManager::buildStandaloneExportZip($slug);
+            $zipPath = TenantManager::buildStandaloneExportZip($slug, $isSuperAdmin);
             header('Content-Type: application/zip');
             header('Content-Disposition: attachment; filename="' . $slug . '-standalone-pack.zip"');
             header('Content-Length: ' . (string)filesize($zipPath));
@@ -128,6 +267,33 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
             http_response_code(400);
             exit('Unable to build standalone export: ' . $e->getMessage());
         }
+    }
+
+    if ($_GET['download'] === 'payment_receipt' && isset($_GET['id'])) {
+        if (!$isSuperAdmin) {
+            http_response_code(403);
+            exit('Forbidden.');
+        }
+        $sub = PlatformAuth::getPaymentSubmission((int)$_GET['id']);
+        $fname = is_array($sub) ? (string)($sub['receipt_filename'] ?? '') : '';
+        if ($fname === '' || !preg_match('/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf)$/i', $fname)) {
+            http_response_code(404);
+            exit('Receipt file not found.');
+        }
+        $dir = realpath(PlatformAuth::paymentProofsDir());
+        $full = $dir !== false ? realpath($dir . '/' . $fname) : false;
+        if ($dir === false || $full === false || !str_starts_with($full, $dir . DIRECTORY_SEPARATOR) || !is_file($full)) {
+            http_response_code(404);
+            exit('Receipt file not found.');
+        }
+        $ext = strtolower(pathinfo($full, PATHINFO_EXTENSION));
+        $mimeMap = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp', 'pdf' => 'application/pdf'];
+        header('Content-Type: ' . ($mimeMap[$ext] ?? 'application/octet-stream'));
+        header('Content-Length: ' . (string)filesize($full));
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Disposition: inline; filename="' . basename($full) . '"');
+        readfile($full);
+        exit;
     }
 }
 
@@ -143,7 +309,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
     try {
         if ($act === 'logout') {
-            ee_session_unset('__platform__', 'setup_authenticated', 'setup_auth_at', 'setup_last_activity', 'setup_csrf', 'last_dispatch_rows', 'last_dispatch_slug', 'last_created_tenant');
+            ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf', 'last_dispatch_rows', 'last_dispatch_slug', 'last_created_tenant');
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
@@ -151,16 +317,97 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             exit;
         }
 
-        if ($act === 'purge_tenant') {
-            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
-            if (!TenantManager::purgeTenant($slug)) {
-                throw new \RuntimeException("Tenant '{$slug}' could not be found or purged.");
+        // ---- Super-Admin Only Actions ----
+        if (in_array($act, ['purge_tenant', 'create_user', 'set_user_status', 'reset_user_password', 'review_payment', 'toggle_billing'], true)) {
+            if (!$isSuperAdmin) {
+                http_response_code(403);
+                throw new \RuntimeException('Administrator privilege required for this action.');
             }
-            ee_session_set('__platform__', 'setup_flash_ok', "Organization '{$slug}' and all of its election records have been permanently purged.");
+
+            if ($act === 'purge_tenant') {
+                $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+                if (!TenantManager::purgeTenant($slug)) {
+                    throw new \RuntimeException("Tenant '{$slug}' could not be found or purged.");
+                }
+                ee_session_set('__platform__', 'setup_flash_ok', "Organization '{$slug}' and all of its election records have been permanently purged.");
+            } elseif ($act === 'create_user') {
+                $created = PlatformAuth::createUser(
+                    (string)($_POST['new_user_email'] ?? ''),
+                    (string)($_POST['new_user_name'] ?? ''),
+                    (string)($_POST['new_user_org'] ?? ''),
+                    (string)($_POST['new_user_password'] ?? ''),
+                    'admin',
+                    true
+                );
+                ee_session_set('__platform__', 'setup_flash_ok', "Organizer account created and approved for {$created['full_name']} ({$created['email']}).");
+            } elseif ($act === 'set_user_status') {
+                $uid = (int)($_POST['user_id'] ?? 0);
+                $st = (string)($_POST['status'] ?? '');
+                PlatformAuth::setUserStatus($uid, $st);
+                ee_session_set('__platform__', 'setup_flash_ok', "Organizer account status updated to '{$st}'.");
+            } elseif ($act === 'reset_user_password') {
+                $uid = (int)($_POST['user_id'] ?? 0);
+                $newPw = (string)($_POST['new_password'] ?? '');
+                PlatformAuth::resetUserPassword($uid, $newPw);
+                ee_session_set('__platform__', 'setup_flash_ok', 'Organizer password updated successfully.');
+            } elseif ($act === 'review_payment') {
+                $pid = (int)($_POST['payment_id'] ?? 0);
+                $decision = (string)($_POST['decision'] ?? '');
+                $note = (string)($_POST['review_note'] ?? '');
+                $reviewed = PlatformAuth::reviewPaymentSubmission($pid, $decision, $note);
+                ee_session_set('__platform__', 'setup_flash_ok', $decision === 'approved'
+                    ? "Payment verified for /{$reviewed['tenant_slug']}/! Organization is now LIVE ACTIVE (sandbox data cleared; Voter Dispatch CSV and Standalone ZIP unlocked)."
+                    : "Payment submission marked rejected; /{$reviewed['tenant_slug']}/ remains in Sandbox mode.");
+            } elseif ($act === 'toggle_billing') {
+                $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+                $targetStatus = (string)($_POST['target_status'] ?? 'sandbox');
+                if ($targetStatus === 'active') {
+                    TenantManager::activateTenantAfterPayment($slug, 'ADMIN-MANUAL');
+                    ee_session_set('__platform__', 'setup_flash_ok', "Organization '/{$slug}/' manually activated to Live Production.");
+                } else {
+                    TenantManager::updateBillingStatus($slug, 'sandbox', '');
+                    ee_session_set('__platform__', 'setup_flash_ok', "Organization '/{$slug}/' moved back to Sandbox / Demo mode.");
+                }
+            }
+
             header('Location: /setup', true, 303);
             exit;
         }
 
+        // ---- Submit Proof of Payment (Client Owner or Super-Admin) ----
+        if ($act === 'submit_payment') {
+            $slug = strtolower(trim((string)($_POST['tenant_slug'] ?? '')));
+            $tenantObj = TenantManager::loadTenant($slug);
+            if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+                http_response_code(403);
+                throw new \RuntimeException('You do not have permission to submit payment for that organization.');
+            }
+            if (!$tenantObj->isSandbox()) {
+                throw new \InvalidArgumentException('This organization is already active for live elections.');
+            }
+
+            $receiptFile = null;
+            if (isset($_FILES['payment_receipt']) && is_array($_FILES['payment_receipt']) && ($_FILES['payment_receipt']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                $receiptFile = PlatformAuth::storePaymentProofFile((string)$_FILES['payment_receipt']['tmp_name'], $slug);
+            }
+
+            PlatformAuth::submitPaymentProof(
+                $slug,
+                $currentUserId,
+                $currentUserEmail ?: 'admin',
+                (string)($_POST['payment_method'] ?? 'M-Pesa'),
+                (string)($_POST['transaction_ref'] ?? ''),
+                (string)($_POST['amount_kes'] ?? ''),
+                (string)($_POST['payer_name'] ?? $currentUserName),
+                (string)($_POST['payment_notes'] ?? ''),
+                $receiptFile
+            );
+            ee_session_set('__platform__', 'setup_flash_ok', "Proof of payment submitted for {$tenantObj->orgName}. Your portal remains in Sandbox mode until the administrator verifies payment and activates live voting.");
+            header('Location: /setup', true, 303);
+            exit;
+        }
+
+        // ---- Instantiate Organization (Both Roles; Client Organizers ALWAYS Forced to 'sandbox') ----
         if ($act === 'instantiate_tenant') {
             $slug = strtolower(trim((string)($_POST['tenant_slug'] ?? '')));
             if (!TenantConfig::isValidSlug($slug, false)) {
@@ -181,13 +428,11 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $regNumber = trim((string)($_POST['registration_number'] ?? ''));
             $privacyLaw = trim((string)($_POST['privacy_law'] ?? 'Kenya Data Protection Act, 2019 (Sections 29 & 32)'));
 
-            // Optional Logo Upload
             $logoUrl = '';
             if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
                 $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
             }
 
-            // Schedule & Governance
             $pollsOpenRaw = trim((string)($_POST['polls_open_at'] ?? ''));
             $tzObj = new \DateTimeZone($timezone);
             if ($pollsOpenRaw !== '') {
@@ -210,7 +455,6 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             $registrarPin = trim((string)($_POST['registrar_pin'] ?? ''));
 
-            // Parse Ballot Builder Positions & Candidates
             $rawPositions = $_POST['positions'] ?? [];
             if (!is_array($rawPositions) || empty($rawPositions)) {
                 throw new \InvalidArgumentException('Add at least one election position with candidates.');
@@ -263,7 +507,6 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 ];
             }
 
-            // Voter Roster CSV (uploaded file takes precedence over pasted textarea)
             $voterCsv = trim((string)($_POST['voter_csv_text'] ?? ''));
             if (isset($_FILES['voter_csv_file']) && is_array($_FILES['voter_csv_file']) && ($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
                 $uploadedCsv = file_get_contents((string)$_FILES['voter_csv_file']['tmp_name']);
@@ -274,12 +517,6 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             if ($voterCsv === '') {
                 throw new \InvalidArgumentException('Please upload or paste at least one accredited voter row in Step 2.');
             }
-
-            $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
-            $host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
-                ? $_SERVER['HTTP_HOST']
-                : 'elections.ericgitonga.com';
-            $portalOrigin = $scheme . '://' . $host;
 
             $configPayload = [
                 'tenantId'     => $slug,
@@ -323,23 +560,44 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 'positions' => $positions,
             ];
 
-            $result = TenantManager::instantiateTenant($configPayload, $registrarPin, $voterCsv, $portalOrigin, false);
+            // Security Enforcement: Client Organizers ALWAYS start strictly in 'sandbox' (unpaid demo state)
+            $initialBilling = $isSuperAdmin
+                ? (($_POST['initial_billing_status'] ?? 'active') === 'sandbox' ? 'sandbox' : 'active')
+                : 'sandbox';
+
+            $result = TenantManager::instantiateTenant(
+                $configPayload,
+                $registrarPin,
+                $voterCsv,
+                $portalOrigin,
+                false,
+                $initialBilling,
+                $currentUserId,
+                $currentUserEmail
+            );
             $newTenant = $result['tenant'];
 
-            ee_session_set('__platform__', 'last_dispatch_rows', $result['dispatch_rows']);
-            ee_session_set('__platform__', 'last_dispatch_slug', $newTenant->tenantId);
+            if (!$newTenant->isSandbox()) {
+                ee_session_set('__platform__', 'last_dispatch_rows', $result['dispatch_rows']);
+                ee_session_set('__platform__', 'last_dispatch_slug', $newTenant->tenantId);
+            } else {
+                ee_session_unset('__platform__', 'last_dispatch_rows', 'last_dispatch_slug');
+            }
+
             ee_session_set('__platform__', 'last_created_tenant', [
                 'slug'          => $newTenant->tenantId,
                 'orgName'       => $newTenant->orgName,
                 'shortCode'     => $newTenant->shortCode,
+                'testToken'     => $newTenant->testVoterToken,
                 'votersSeeded'  => $result['voters_seeded'],
+                'isSandbox'     => $newTenant->isSandbox(),
                 'portalUrl'     => $newTenant->url(),
                 'practiceUrl'   => $newTenant->url('practice'),
                 'resultsUrl'    => $newTenant->url('results'),
-                'nomineesUrl'   => $newTenant->url('nominees'),
-                'registerUrl'   => $newTenant->url('register'),
             ]);
-            ee_session_set('__platform__', 'setup_flash_ok', "Organization '{$newTenant->orgName}' instantiated live at /{$newTenant->tenantId}/ with {$result['voters_seeded']} accredited voters.");
+            ee_session_set('__platform__', 'setup_flash_ok', $newTenant->isSandbox()
+                ? "Sandbox portal created for '{$newTenant->orgName}' at /{$newTenant->tenantId}/! Test freely using {$newTenant->testVoterToken}, then submit Proof of Payment below to unlock live voting and voter links."
+                : "Organization '{$newTenant->orgName}' instantiated LIVE at /{$newTenant->tenantId}/ with {$result['voters_seeded']} accredited voters.");
             header('Location: /setup', true, 303);
             exit;
         }
@@ -350,7 +608,12 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
     }
 }
 
-$existingTenants = $isAuthenticated ? TenantManager::listTenants() : [];
+$existingTenants = $isAuthenticated ? TenantManager::listTenants($isSuperAdmin ? null : $currentUserId) : [];
+$allUsers = $isSuperAdmin ? PlatformAuth::listUsers() : [];
+$allPayments = $isSuperAdmin ? PlatformAuth::listPaymentSubmissions() : [];
+$pendingUsersCount = count(array_filter($allUsers, static fn($u) => ($u['status'] ?? '') === 'pending'));
+$pendingPaymentsCount = count(array_filter($allPayments, static fn($p) => ($p['status'] ?? '') === 'pending'));
+$regTrap = !$isAuthenticated ? PlatformAuth::mintRegistrationTrap() : ['trap' => '', 'human' => ''];
 $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 ?>
 <!DOCTYPE html>
@@ -358,7 +621,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Setup &amp; Instantiation Wizard &mdash; Societies Elections Platform</title>
+    <title>Setup &amp; Instantiation Portal &mdash; Societies Elections Platform</title>
     <link rel="stylesheet" href="/assets/css/fonts.css">
     <link rel="stylesheet" href="/assets/css/style.css?v=<?= htmlspecialchars(EE_APP_VERSION) ?>">
 </head>
@@ -368,44 +631,57 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
     <div class="header-container">
         <div class="crest-icon">&#9881;</div>
         <h1 class="site-title">Societies Elections Platform</h1>
-        <p class="site-subtitle">Organization Configuration &amp; Instantiation Wizard</p>
+        <p class="site-subtitle">
+            <?= $isAuthenticated
+                ? ($isSuperAdmin ? 'Platform Super-Admin Console' : ('Organizer Workspace — ' . htmlspecialchars($currentUserName)))
+                : 'Organization Configuration &amp; Instantiation Portal' ?>
+        </p>
         <div class="header-badges">
             <a href="/" class="ro-badge-btn">&larr; Presentation Demo</a>
             <?php if ($isAuthenticated): ?>
                 <form method="POST" action="/setup" style="display:inline;margin:0;">
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
                     <input type="hidden" name="setup_action" value="logout">
-                    <button type="submit" class="ro-badge-btn" style="cursor:pointer;">Sign Out Admin</button>
+                    <button type="submit" class="ro-badge-btn" style="cursor:pointer;">Sign Out</button>
                 </form>
             <?php endif; ?>
         </div>
     </div>
 </header>
 
-<main class="main-content" style="max-width: 920px;">
+<main class="main-content" style="max-width: 960px;">
 
 <?php if (!$isAuthenticated): ?>
-    <div class="card card-gold" style="max-width: 500px; margin: 0 auto;">
-        <h2 class="ballot-title" style="text-align:center;margin-bottom:0.5rem;">Platform Administrator Sign-In</h2>
-        <p style="text-align:center;color:var(--text-secondary);font-size:0.9rem;margin-bottom:1.25rem;">
-            Sign in with your Platform Admin password to instantiate new organization voting portals or export standalone packages.
-        </p>
+    <div class="card card-gold" style="max-width: 560px; margin: 0 auto;">
+        <div class="auth-tabs-nav" style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.45rem;margin-bottom:1.25rem;" role="tablist">
+            <button type="button" class="wizard-step-tab auth-tab-btn <?= $activeAuthTab === 'admin' ? 'active' : '' ?>" data-auth-tab="admin" style="text-align:center;">Super-Admin</button>
+            <button type="button" class="wizard-step-tab auth-tab-btn <?= $activeAuthTab === 'client' ? 'active' : '' ?>" data-auth-tab="client" style="text-align:center;">Organizer Sign-In</button>
+            <button type="button" class="wizard-step-tab auth-tab-btn <?= $activeAuthTab === 'register' ? 'active' : '' ?>" data-auth-tab="register" style="text-align:center;">Request Account</button>
+        </div>
 
-        <?php if (!$adminConfigured): ?>
-            <div class="alert alert-error">
-                <strong>Setup Locked (Fail-Closed):</strong> Provision <code>PLATFORM_ADMIN_HASH</code> inside <code>../elections_secrets.php</code> or server environment variables before using <code>/setup</code>.
-            </div>
-        <?php else: ?>
-            <?php if ($authError !== ''): ?>
-                <div class="alert alert-error" role="alert" style="margin-bottom:1rem;"><?= htmlspecialchars($authError) ?></div>
-            <?php endif; ?>
-            <?php if ($isLockedOut): ?>
-                <div class="alert alert-error" role="alert">
-                    Lockout active. Try again in <?= max(1, (int)ceil($remainingLockout / 60)) ?> minute(s).
+        <?php if ($authSuccess !== ''): ?>
+            <div class="alert alert-success" role="status" style="margin-bottom:1rem;"><?= htmlspecialchars($authSuccess) ?></div>
+        <?php endif; ?>
+        <?php if ($authError !== ''): ?>
+            <div class="alert alert-error" role="alert" style="margin-bottom:1rem;"><?= htmlspecialchars($authError) ?></div>
+        <?php endif; ?>
+
+        <!-- TAB 1: Platform Super-Admin Sign-In -->
+        <div class="auth-panel <?= $activeAuthTab === 'admin' ? 'active' : '' ?>" data-auth-panel="admin" style="<?= $activeAuthTab === 'admin' ? '' : 'display:none;' ?>">
+            <h2 class="ballot-title" style="text-align:center;margin-bottom:0.4rem;">Platform Administrator Sign-In</h2>
+            <p style="text-align:center;color:var(--text-secondary);font-size:0.88rem;margin-bottom:1.15rem;">
+                Manage organizer accounts, verify proofs of payment, and activate live client elections.
+            </p>
+            <?php if (!$adminConfigured): ?>
+                <div class="alert alert-error">
+                    <strong>Setup Locked (Fail-Closed):</strong> Provision <code>PLATFORM_ADMIN_HASH</code> inside <code>../elections_secrets.php</code> before signing in as Super-Admin.
                 </div>
+            <?php elseif ($isLockedOut): ?>
+                <div class="alert alert-error">Lockout active. Try again in <?= max(1, (int)ceil($remainingLockout / 60)) ?> minute(s).</div>
             <?php else: ?>
                 <form method="POST" action="/setup">
                     <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($loginCsrf) ?>">
+                    <input type="hidden" name="auth_action" value="super_admin_login">
                     <div class="form-field">
                         <label for="platform-password">Platform Admin Password</label>
                         <div class="password-input-wrap">
@@ -416,7 +692,74 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <button type="submit" class="btn btn-primary" style="width:100%;">Unlock Setup Wizard &rarr;</button>
                 </form>
             <?php endif; ?>
-        <?php endif; ?>
+        </div>
+
+        <!-- TAB 2: Client Organizer Sign-In -->
+        <div class="auth-panel <?= $activeAuthTab === 'client' ? 'active' : '' ?>" data-auth-panel="client" style="<?= $activeAuthTab === 'client' ? '' : 'display:none;' ?>">
+            <h2 class="ballot-title" style="text-align:center;margin-bottom:0.4rem;">Organizer Sign-In</h2>
+            <p style="text-align:center;color:var(--text-secondary);font-size:0.88rem;margin-bottom:1.15rem;">
+                Configure your organization&rsquo;s sandbox election, preview it with your committee, and submit proof of payment when ready to go live.
+            </p>
+            <?php if ($isLockedOut): ?>
+                <div class="alert alert-error">Lockout active. Try again in <?= max(1, (int)ceil($remainingLockout / 60)) ?> minute(s).</div>
+            <?php else: ?>
+                <form method="POST" action="/setup">
+                    <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($loginCsrf) ?>">
+                    <input type="hidden" name="auth_action" value="client_login">
+                    <div class="form-field">
+                        <label for="client-email">Email Address</label>
+                        <input id="client-email" name="client_email" type="email" required autocomplete="email" placeholder="secretary@yourorganization.org">
+                    </div>
+                    <div class="form-field">
+                        <label for="client-password">Password</label>
+                        <div class="password-input-wrap">
+                            <input id="client-password" name="client_password" type="password" required autocomplete="current-password" placeholder="Enter your password">
+                            <button type="button" class="password-toggle-btn" data-target="client-password" aria-pressed="false" aria-label="Show password">Show</button>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary" style="width:100%;">Sign In to Organizer Workspace &rarr;</button>
+                </form>
+            <?php endif; ?>
+        </div>
+
+        <!-- TAB 3: Public Self-Registration (Requires Admin Approval + 7-Layer Anti-Spam) -->
+        <div class="auth-panel <?= $activeAuthTab === 'register' ? 'active' : '' ?>" data-auth-panel="register" style="<?= $activeAuthTab === 'register' ? '' : 'display:none;' ?>">
+            <h2 class="ballot-title" style="text-align:center;margin-bottom:0.4rem;">Request an Organizer Account</h2>
+            <p style="text-align:center;color:var(--text-secondary);font-size:0.88rem;margin-bottom:1.15rem;">
+                Create an account to test-drive your own organization&rsquo;s election in Sandbox mode. New accounts are reviewed and approved by the administrator before sign-in.
+            </p>
+            <form id="self-register-form" method="POST" action="/setup" data-human-proof="<?= htmlspecialchars($regTrap['human']) ?>">
+                <input type="hidden" name="login_csrf_token" value="<?= htmlspecialchars($loginCsrf) ?>">
+                <input type="hidden" name="auth_action" value="self_register">
+                <input type="hidden" name="reg_trap" value="<?= htmlspecialchars($regTrap['trap']) ?>">
+                <input type="hidden" id="reg-human-input" name="reg_human" value="">
+                <div style="position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;" aria-hidden="true">
+                    <label for="reg-website">Website</label>
+                    <input id="reg-website" name="website" type="text" tabindex="-1" autocomplete="nope" value="">
+                </div>
+
+                <div class="form-field">
+                    <label for="reg-name">Full Name *</label>
+                    <input id="reg-name" name="reg_name" type="text" required placeholder="e.g. Jane Wanjiku">
+                </div>
+                <div class="form-field">
+                    <label for="reg-org">Organization Name *</label>
+                    <input id="reg-org" name="reg_org" type="text" required placeholder="e.g. Kilimani Residents Association">
+                </div>
+                <div class="form-field">
+                    <label for="reg-email">Work / Committee Email *</label>
+                    <input id="reg-email" name="reg_email" type="email" required placeholder="jane@organization.org">
+                </div>
+                <div class="form-field">
+                    <label for="reg-password">Create Password * (min 8 characters)</label>
+                    <div class="password-input-wrap">
+                        <input id="reg-password" name="reg_password" type="password" required minlength="8" autocomplete="new-password" placeholder="Choose a strong password">
+                        <button type="button" class="password-toggle-btn" data-target="reg-password" aria-pressed="false" aria-label="Show password">Show</button>
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-primary" style="width:100%;">Submit Account Request &rarr;</button>
+            </form>
+        </div>
     </div>
 
 <?php else: ?>
@@ -429,52 +772,55 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
     <?php endif; ?>
 
     <?php if (is_array($lastCreated)): ?>
-        <div class="card card-gold" style="margin-bottom:1.5rem;background:var(--success-bg);border-color:#86efac;">
-            <h2 class="ballot-title" style="color:var(--success);margin-bottom:0.4rem;">&#10003; Organization Ready: <?= htmlspecialchars((string)$lastCreated['orgName']) ?></h2>
-            <p style="color:var(--text-secondary);margin-bottom:1rem;">
-                Instantiated at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> with <strong><?= (int)$lastCreated['votersSeeded'] ?></strong> accredited voter tokens (prefix <code><?= htmlspecialchars((string)$lastCreated['shortCode']) ?>-</code>). Download the Voter Dispatch CSV now—plaintext voter access codes are never persisted on disk.
-            </p>
-            <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
-                <a href="/setup?download=dispatch_csv" class="btn btn-primary">&#11015; Download Voter Dispatch CSV</a>
-                <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-secondary">&#128230; Export Standalone ZIP</a>
-                <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Open Voter Portal &rarr;</a>
-                <a href="<?= htmlspecialchars((string)$lastCreated['practiceUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Practice Sandbox &rarr;</a>
-                <a href="<?= htmlspecialchars((string)$lastCreated['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">RO Dashboard &rarr;</a>
-            </div>
+        <div class="card card-gold" style="margin-bottom:1.5rem;background:<?= !empty($lastCreated['isSandbox']) ? '#fffbeb;border-color:#f59e0b;' : 'var(--success-bg);border-color:#86efac;' ?>">
+            <h2 class="ballot-title" style="color:<?= !empty($lastCreated['isSandbox']) ? '#92400e' : 'var(--success)' ?>;margin-bottom:0.4rem;">
+                <?= !empty($lastCreated['isSandbox']) ? '&#129514; Sandbox Election Ready: ' : '&#10003; Live Election Ready: ' ?><?= htmlspecialchars((string)$lastCreated['orgName']) ?>
+            </h2>
+            <?php if (!empty($lastCreated['isSandbox'])): ?>
+                <p style="color:#92400e;margin-bottom:1rem;">
+                    Your portal at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> is currently in <strong>Unpaid Sandbox / Demo Mode</strong>. You can preview your branding, candidates, Returning Officer dashboard, and cast unlimited test ballots using code <code><?= htmlspecialchars((string)$lastCreated['testToken']) ?></code>. Submit proof of payment in the table below to unlock official voter codes, Dispatch CSV, and Standalone ZIP export.
+                </p>
+                <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+                    <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl'] . '?token=' . urlencode((string)$lastCreated['testToken'])) ?>" target="_blank" rel="noopener" class="btn btn-primary">Test Sandbox Ballot &rarr;</a>
+                    <a href="<?= htmlspecialchars((string)$lastCreated['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Open RO Dashboard &rarr;</a>
+                </div>
+            <?php else: ?>
+                <p style="color:var(--text-secondary);margin-bottom:1rem;">
+                    Instantiated LIVE at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> with <strong><?= (int)$lastCreated['votersSeeded'] ?></strong> accredited voter tokens (prefix <code><?= htmlspecialchars((string)$lastCreated['shortCode']) ?>-</code>).
+                </p>
+                <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+                    <a href="/setup?download=dispatch_csv&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-primary">&#11015; Download Voter Dispatch CSV</a>
+                    <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-secondary">&#128230; Export Standalone ZIP</a>
+                    <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Open Voter Portal &rarr;</a>
+                    <a href="<?= htmlspecialchars((string)$lastCreated['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">RO Dashboard &rarr;</a>
+                </div>
+            <?php endif; ?>
         </div>
     <?php endif; ?>
 
     <!-- 4-Step Instantiation Wizard -->
     <div class="card card-gold" style="margin-bottom: 1.75rem;">
-        <h2 class="ballot-title" style="margin-bottom: 0.35rem;">Instantiate a New Organization Election</h2>
+        <h2 class="ballot-title" style="margin-bottom: 0.35rem;">
+            <?= $isSuperAdmin ? 'Instantiate a New Organization Election' : 'Configure Your Organization Election (Sandbox Preview)' ?>
+        </h2>
         <p style="color: var(--text-secondary); margin-bottom: 1.25rem; font-size: 0.92rem;">
-            Complete all four steps to launch an isolated, custom-branded election portal with its own SQLite database, cryptographic signing key, and Returning Officer dashboard.
+            <?= $isSuperAdmin
+                ? 'Complete all four steps to launch an isolated, custom-branded election portal.'
+                : 'Build and test your complete organization portal freely in Sandbox mode. Once you submit proof of payment and it is confirmed, official voting and voter dispatch links unlock automatically.' ?>
         </p>
 
         <div class="wizard-steps-nav" role="tablist">
-            <button type="button" class="wizard-step-tab active" data-step="1">
-                <div class="wizard-step-num">Step 1</div>
-                <div>Organization Identity</div>
-            </button>
-            <button type="button" class="wizard-step-tab" data-step="2">
-                <div class="wizard-step-num">Step 2</div>
-                <div>Voter Rules &amp; Roster</div>
-            </button>
-            <button type="button" class="wizard-step-tab" data-step="3">
-                <div class="wizard-step-num">Step 3</div>
-                <div>Ballot Builder</div>
-            </button>
-            <button type="button" class="wizard-step-tab" data-step="4">
-                <div class="wizard-step-num">Step 4</div>
-                <div>Review &amp; Instantiate</div>
-            </button>
+            <button type="button" class="wizard-step-tab active" data-step="1"><div class="wizard-step-num">Step 1</div><div>Organization Identity</div></button>
+            <button type="button" class="wizard-step-tab" data-step="2"><div class="wizard-step-num">Step 2</div><div>Voter Rules &amp; Roster</div></button>
+            <button type="button" class="wizard-step-tab" data-step="3"><div class="wizard-step-num">Step 3</div><div>Ballot Builder</div></button>
+            <button type="button" class="wizard-step-tab" data-step="4"><div class="wizard-step-num">Step 4</div><div>Review &amp; Create</div></button>
         </div>
 
         <form id="setup-wizard-form" method="POST" action="/setup" enctype="multipart/form-data">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
             <input type="hidden" name="setup_action" value="instantiate_tenant">
 
-            <!-- STEP 1: Organization Identity & Branding -->
+            <!-- STEP 1 -->
             <div class="wizard-panel active" data-panel="1">
                 <div class="wizard-grid-2">
                     <div class="form-field">
@@ -484,12 +830,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <div class="form-field">
                         <label for="tenant-slug">URL Slug * (elections.ericgitonga.com/&lt;slug&gt;)</label>
                         <input id="tenant-slug" name="tenant_slug" type="text" required pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]" placeholder="e.g. agaa-2027">
-                        <div class="form-help">Lowercase letters, digits, hyphens (3–50 chars).</div>
                     </div>
                     <div class="form-field">
                         <label for="short-code">Token / Receipt Short Code *</label>
                         <input id="short-code" name="short_code" type="text" required maxlength="8" placeholder="e.g. AGAA">
-                        <div class="form-help">Used as prefix for voter codes (e.g. AGAA-XXXX-XXXX).</div>
                     </div>
                     <div class="form-field">
                         <label for="election-title">Election Title *</label>
@@ -546,7 +890,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 </div>
             </div>
 
-            <!-- STEP 2: Voter Rules, Schedule & Roster CSV -->
+            <!-- STEP 2 -->
             <div class="wizard-panel" data-panel="2">
                 <div class="wizard-grid-2">
                     <div class="form-field">
@@ -556,7 +900,6 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <div class="form-field">
                         <label for="tally-delay">Ballot Box Seal Delay After Opening (Minutes)</label>
                         <input id="tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="30">
-                        <div class="form-help">Keeps standings sealed for N minutes after polls open (0 = reveal immediately upon closure).</div>
                     </div>
                     <div class="form-field">
                         <label for="quorum-preset">Constitutional Quorum Threshold</label>
@@ -580,31 +923,39 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <label for="polls-status-override">Initial Poll Activation Mode</label>
                         <select id="polls-status-override" name="polls_status_override">
                             <option value="" selected>Automatic Time-Bar (Opens at Scheduled Time)</option>
-                            <option value="open">Open Immediately Upon Instantiation</option>
+                            <option value="open">Open Immediately Upon Activation</option>
                         </select>
                     </div>
+                    <?php if ($isSuperAdmin): ?>
                     <div class="form-field">
-                        <label>Enabled Governance &amp; Portal Modules</label>
-                        <div style="display:flex;flex-wrap:wrap;gap:0.75rem;padding-top:0.35rem;font-size:0.86rem;">
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_early_voting" value="1" checked> Early/Absentee Voting</label>
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1" checked> Safeguards Guide</label>
-                            <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1" checked> Practice Sandbox</label>
-                        </div>
+                        <label for="initial-billing-status">Initial Billing / Deployment State</label>
+                        <select id="initial-billing-status" name="initial_billing_status">
+                            <option value="active" selected>Live Active (Payment Confirmed / White-Glove)</option>
+                            <option value="sandbox">Unpaid Sandbox / Demo Mode (Requires Payment)</option>
+                        </select>
+                    </div>
+                    <?php endif; ?>
+                </div>
+
+                <div class="form-field">
+                    <label>Enabled Governance &amp; Portal Modules</label>
+                    <div style="display:flex;flex-wrap:wrap;gap:0.75rem;padding-top:0.25rem;font-size:0.86rem;">
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_early_voting" value="1" checked> Early/Absentee Voting</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1" checked> Safeguards Guide</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1" checked> Practice Sandbox</label>
                     </div>
                 </div>
 
                 <div class="form-field">
                     <label for="voter-csv-file">Upload Accredited Voter Roster CSV (Optional if pasting below)</label>
                     <input id="voter-csv-file" name="voter_csv_file" type="file" accept=".csv,text/csv">
-                    <div class="form-help">Columns: <code>Name, Email, Phone, Group, Eligible (Y/N)</code></div>
                 </div>
-
                 <div class="form-field">
                     <label for="voter-csv-text">Or Paste Voter Roster CSV *</label>
-                    <textarea id="voter-csv-text" name="voter_csv_text" rows="6" placeholder="Name,Email,Phone,Group,Eligible&#10;Jane Wanjiku,jane@example.org,+254700000001,Full Member,Y&#10;Peter Otieno,peter@example.org,+254700000002,Full Member,Y&#10;Grace Njeri,grace@example.org,+254700000003,Associate,N"></textarea>
+                    <textarea id="voter-csv-text" name="voter_csv_text" rows="5" placeholder="Name,Email,Phone,Group,Eligible&#10;Jane Wanjiku,jane@example.org,+254700000001,Full Member,Y&#10;Peter Otieno,peter@example.org,+254700000002,Full Member,Y"></textarea>
                     <div id="csv-preview-count" class="form-help">0 voter rows detected.</div>
                 </div>
 
@@ -614,79 +965,45 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 </div>
             </div>
 
-            <!-- STEP 3: Dynamic Ballot Builder -->
+            <!-- STEP 3 -->
             <div class="wizard-panel" data-panel="3">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;">
                     <div>
                         <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);">Positions &amp; Candidates</h3>
-                        <p style="font-size:0.84rem;color:var(--text-secondary);">Add single-seat offices (e.g. Chairperson) or multi-seat slates (e.g. General Committee, pick 1–5).</p>
+                        <p style="font-size:0.84rem;color:var(--text-secondary);">Add single-seat offices or multi-seat committee slates.</p>
                     </div>
                     <button type="button" id="add-position-btn" class="btn btn-secondary" style="padding:0.45rem 0.9rem;font-size:0.85rem;">+ Add Position</button>
                 </div>
 
                 <div id="positions-builder-container">
-                    <!-- Initial Position Card (index 0) -->
                     <div class="builder-position-card" data-pos-idx="0">
                         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
                             <strong style="color:var(--brand-primary-dark);">Position #1</strong>
                             <button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>
                         </div>
                         <div class="wizard-grid-2">
-                            <div class="form-field">
-                                <label>Position Title *</label>
-                                <input name="positions[0][title]" type="text" required value="Chairperson">
-                            </div>
-                            <div class="form-field">
-                                <label>Description</label>
-                                <input name="positions[0][description]" type="text" placeholder="Optional role guidance">
-                            </div>
+                            <div class="form-field"><label>Position Title *</label><input name="positions[0][title]" type="text" required value="Chairperson"></div>
+                            <div class="form-field"><label>Description</label><input name="positions[0][description]" type="text" placeholder="Optional role guidance"></div>
                         </div>
                         <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">
-                            <div class="form-field">
-                                <label>Seats to Fill</label>
-                                <input name="positions[0][seats]" type="number" min="1" value="1">
-                            </div>
-                            <div class="form-field">
-                                <label>Min Selections (0 = allow abstain)</label>
-                                <input name="positions[0][min]" type="number" min="0" value="1">
-                            </div>
-                            <div class="form-field">
-                                <label>Max Selections</label>
-                                <input name="positions[0][max]" type="number" min="1" value="1">
-                            </div>
+                            <div class="form-field"><label>Seats to Fill</label><input name="positions[0][seats]" type="number" min="1" value="1"></div>
+                            <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[0][min]" type="number" min="0" value="1"></div>
+                            <div class="form-field"><label>Max Selections</label><input name="positions[0][max]" type="number" min="1" value="1"></div>
                         </div>
                         <div class="candidates-list" data-pos-idx="0">
                             <div class="builder-candidate-row" data-cand-idx="0">
                                 <div class="wizard-grid-2">
-                                    <div class="form-field" style="margin-bottom:0.5rem;">
-                                        <label>Candidate Name *</label>
-                                        <input name="positions[0][candidates][0][name]" type="text" required placeholder="e.g. Jane Doe">
-                                    </div>
-                                    <div class="form-field" style="margin-bottom:0.5rem;">
-                                        <label>Portrait Photo (Optional)</label>
-                                        <input name="positions[0][candidates][0][photo]" type="file" accept="image/png,image/jpeg,image/webp">
-                                    </div>
+                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Candidate Name *</label><input name="positions[0][candidates][0][name]" type="text" required placeholder="e.g. Jane Doe"></div>
+                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Portrait Photo (Optional)</label><input name="positions[0][candidates][0][photo]" type="file" accept="image/png,image/jpeg,image/webp"></div>
                                 </div>
-                                <div class="form-field" style="margin-bottom:0;">
-                                    <label>Short Statement / Manifesto</label>
-                                    <textarea name="positions[0][candidates][0][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea>
-                                </div>
+                                <div class="form-field" style="margin-bottom:0;"><label>Short Statement / Manifesto</label><textarea name="positions[0][candidates][0][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea></div>
                             </div>
                             <div class="builder-candidate-row" data-cand-idx="1">
                                 <div class="wizard-grid-2">
-                                    <div class="form-field" style="margin-bottom:0.5rem;">
-                                        <label>Candidate Name *</label>
-                                        <input name="positions[0][candidates][1][name]" type="text" required placeholder="e.g. John Kamau">
-                                    </div>
-                                    <div class="form-field" style="margin-bottom:0.5rem;">
-                                        <label>Portrait Photo (Optional)</label>
-                                        <input name="positions[0][candidates][1][photo]" type="file" accept="image/png,image/jpeg,image/webp">
-                                    </div>
+                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Candidate Name *</label><input name="positions[0][candidates][1][name]" type="text" required placeholder="e.g. John Kamau"></div>
+                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Portrait Photo (Optional)</label><input name="positions[0][candidates][1][photo]" type="file" accept="image/png,image/jpeg,image/webp"></div>
                                 </div>
-                                <div class="form-field" style="margin-bottom:0;">
-                                    <label>Short Statement / Manifesto</label>
-                                    <textarea name="positions[0][candidates][1][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea>
-                                </div>
+                                <div class="form-field" style="margin-bottom:0;"><label>Short Statement / Manifesto</label><textarea name="positions[0][candidates][1][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea></div>
                             </div>
                         </div>
                         <button type="button" class="btn btn-secondary add-candidate-btn" data-pos-idx="0" style="margin-top:0.75rem;padding:0.35rem 0.75rem;font-size:0.8rem;">+ Add Candidate</button>
@@ -695,62 +1012,217 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 
                 <div style="display:flex;justify-content:space-between;margin-top:1.25rem;">
                     <button type="button" class="btn btn-secondary wizard-prev-btn" data-prev="2">&larr; Back</button>
-                    <button type="button" class="btn btn-primary wizard-next-btn" data-next="4">Next: Review &amp; Instantiate &rarr;</button>
+                    <button type="button" class="btn btn-primary wizard-next-btn" data-next="4">Next: Review &amp; Create &rarr;</button>
                 </div>
             </div>
 
-            <!-- STEP 4: Review & Instantiate -->
+            <!-- STEP 4 -->
             <div class="wizard-panel" data-panel="4">
-                <h3 style="font-family:var(--font-heading);font-size:1.15rem;color:var(--brand-primary-dark);margin-bottom:0.75rem;">Review Configuration Before Instantiating</h3>
+                <h3 style="font-family:var(--font-heading);font-size:1.15rem;color:var(--brand-primary-dark);margin-bottom:0.75rem;">Review Configuration</h3>
                 <div id="wizard-review-summary" style="background:var(--brand-accent-subtle);border:1px solid var(--brand-accent-border);border-radius:var(--radius-md);padding:1.25rem;margin-bottom:1.25rem;font-size:0.92rem;line-height:1.7;">
-                    Complete steps 1–3 to review your organization configuration.
+                    Complete steps 1–3 to review your configuration.
                 </div>
-
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
                     <button type="button" class="btn btn-secondary wizard-prev-btn" data-prev="3">&larr; Back</button>
-                    <button type="submit" class="btn btn-primary" style="min-width:240px;">&#128640; Instantiate Live Election Portal</button>
+                    <button type="submit" class="btn btn-primary" style="min-width:240px;">
+                        <?= $isSuperAdmin ? '&#128640; Instantiate Election Portal' : '&#129514; Create Sandbox Election Portal' ?>
+                    </button>
                 </div>
             </div>
         </form>
     </div>
 
-    <!-- Existing Instantiated Organizations -->
-    <div class="card">
-        <h3 class="ballot-title" style="margin-bottom:0.75rem;">Instantiated Organization Portals (<?= count($existingTenants) ?>)</h3>
+    <!-- Instantiated Organizations Table + Proof of Payment Submission -->
+    <div class="card" style="margin-bottom: 1.75rem;">
+        <h3 class="ballot-title" style="margin-bottom:0.75rem;">
+            <?= $isSuperAdmin ? 'All Organization Portals' : 'My Organization Portals' ?> (<?= count($existingTenants) ?>)
+        </h3>
         <?php if (empty($existingTenants)): ?>
-            <p style="color:var(--text-muted);font-size:0.9rem;">No live client organizations instantiated yet. Use the wizard above to create your first election portal.</p>
+            <p style="color:var(--text-muted);font-size:0.9rem;">No organizations configured yet. Use the 4-step wizard above to build your first portal.</p>
         <?php else: ?>
             <div style="overflow-x:auto;">
-                <table style="width:100%;border-collapse:collapse;font-size:0.88rem;">
+                <table style="width:100%;border-collapse:collapse;font-size:0.86rem;">
                     <thead>
                         <tr>
                             <th style="text-align:left;padding:0.55rem;">Organization</th>
-                            <th style="text-align:left;padding:0.55rem;">Slug</th>
-                            <th style="text-align:right;padding:0.55rem;">Positions</th>
+                            <th style="text-align:left;padding:0.55rem;">Status</th>
                             <th style="text-align:right;padding:0.55rem;">Voters / Cast</th>
                             <th style="text-align:left;padding:0.55rem;">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php foreach ($existingTenants as $t): ?>
+                            <?php
+                                $bStatus = (string)($t['billingStatus'] ?? 'sandbox');
+                                $bStyle = match ($bStatus) {
+                                    'active'               => 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;',
+                                    'pending_verification' => 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;',
+                                    default                => 'background:#fffbeb;color:#b45309;border:1px solid #fcd34d;',
+                                };
+                                $bLabel = match ($bStatus) {
+                                    'active'               => 'Live Active',
+                                    'pending_verification' => 'Payment Pending',
+                                    default                => 'Sandbox (Unpaid)',
+                                };
+                            ?>
                             <tr style="border-top:1px solid var(--border-color);">
-                                <td style="padding:0.55rem;font-weight:600;">
-                                    <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:<?= htmlspecialchars((string)$t['primaryColor']) ?>;margin-right:0.35rem;"></span>
-                                    <?= htmlspecialchars((string)$t['orgName']) ?>
+                                <td style="padding:0.55rem;">
+                                    <strong><?= htmlspecialchars((string)$t['orgName']) ?></strong>
+                                    <div style="font-size:0.78rem;color:var(--text-muted);font-family:monospace;">/<?= htmlspecialchars((string)$t['slug']) ?><?= $isSuperAdmin && !empty($t['ownerEmail']) ? (' &bull; ' . htmlspecialchars((string)$t['ownerEmail'])) : '' ?></div>
                                 </td>
-                                <td style="padding:0.55rem;font-family:monospace;">/<?= htmlspecialchars((string)$t['slug']) ?></td>
-                                <td style="padding:0.55rem;text-align:right;"><?= (int)$t['positionsCount'] ?> (<?= (int)$t['candidatesCount'] ?> cands)</td>
+                                <td style="padding:0.55rem;">
+                                    <span class="status-pill" style="font-size:0.74rem;padding:0.2rem 0.55rem;<?= $bStyle ?>"><?= $bLabel ?></span>
+                                </td>
                                 <td style="padding:0.55rem;text-align:right;"><?= (int)$t['votersCount'] ?> / <?= (int)$t['ballotsCast'] ?></td>
                                 <td style="padding:0.55rem;display:flex;flex-wrap:wrap;gap:0.35rem;">
-                                    <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.76rem;">Portal</a>
-                                    <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.76rem;">RO</a>
-                                    <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$t['slug']) ?>" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.76rem;">ZIP</a>
-                                    <form method="POST" action="/setup" data-confirm="Permanently purge all election records and media for <?= htmlspecialchars((string)$t['orgName']) ?>?" style="display:inline;margin:0;">
-                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                        <input type="hidden" name="setup_action" value="purge_tenant">
-                                        <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
-                                        <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.76rem;color:#b91c1c;border-color:#fca5a5;">Purge</button>
-                                    </form>
+                                    <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Portal</a>
+                                    <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">RO</a>
+                                    <?php if ($bStatus === 'active'): ?>
+                                        <a href="/setup?download=dispatch_csv&amp;slug=<?= urlencode((string)$t['slug']) ?>" class="btn btn-primary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Dispatch CSV</a>
+                                        <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$t['slug']) ?>" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">ZIP</a>
+                                    <?php else: ?>
+                                        <span style="font-size:0.74rem;color:var(--text-muted);align-self:center;">CSV/ZIP locked until paid</span>
+                                    <?php endif; ?>
+
+                                    <?php if ($isSuperAdmin): ?>
+                                        <form method="POST" action="/setup" style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="toggle_billing">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <input type="hidden" name="target_status" value="<?= $bStatus === 'active' ? 'sandbox' : 'active' ?>">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;"><?= $bStatus === 'active' ? 'Set Sandbox' : 'Activate Live' ?></button>
+                                        </form>
+                                        <form method="POST" action="/setup" data-confirm="Permanently purge all election records and media for <?= htmlspecialchars((string)$t['orgName']) ?>?" style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="purge_tenant">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;color:#b91c1c;border-color:#fca5a5;">Purge</button>
+                                        </form>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+
+            <?php $sandboxTenants = array_values(array_filter($existingTenants, static fn($t) => !empty($t['isSandbox']))); ?>
+            <?php if (!empty($sandboxTenants)): ?>
+                <div style="margin-top:1.5rem;padding-top:1.25rem;border-top:2px solid var(--brand-accent-subtle);">
+                    <h4 style="font-family:var(--font-heading);color:var(--brand-primary-dark);margin-bottom:0.4rem;">Submit Proof of Payment to Activate Live Election</h4>
+                    <p style="font-size:0.86rem;color:var(--text-secondary);margin-bottom:1rem;">
+                        Ready to graduate a Sandbox organization to Live Production? Submit your M-Pesa, Bank Transfer, or Pesalink payment reference (and optional receipt). Once verified by the administrator, official voting, Voter Dispatch CSV, and Standalone ZIP export unlock immediately.
+                    </p>
+                    <form method="POST" action="/setup" enctype="multipart/form-data">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                        <input type="hidden" name="setup_action" value="submit_payment">
+                        <div class="wizard-grid-2">
+                            <div class="form-field">
+                                <label for="pay-tenant">Organization to Activate *</label>
+                                <select id="pay-tenant" name="tenant_slug" required>
+                                    <?php foreach ($sandboxTenants as $st): ?>
+                                        <option value="<?= htmlspecialchars((string)$st['slug']) ?>"><?= htmlspecialchars((string)$st['orgName']) ?> (/<?= htmlspecialchars((string)$st['slug']) ?>)</option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="form-field">
+                                <label for="pay-method">Payment Method *</label>
+                                <select id="pay-method" name="payment_method" required>
+                                    <option value="M-Pesa">M-Pesa</option>
+                                    <option value="Bank Transfer / EFT">Bank Transfer / EFT</option>
+                                    <option value="Pesalink">Pesalink</option>
+                                    <option value="Cheque / Cash">Cheque / Cash</option>
+                                    <option value="Other">Other</option>
+                                </select>
+                            </div>
+                            <div class="form-field">
+                                <label for="pay-ref">Transaction / M-Pesa Reference Code *</label>
+                                <input id="pay-ref" name="transaction_ref" type="text" required placeholder="e.g. SJL8K4M2P9">
+                            </div>
+                            <div class="form-field">
+                                <label for="pay-amount">Amount Paid (KES) *</label>
+                                <input id="pay-amount" name="amount_kes" type="text" required placeholder="e.g. KES 35,000">
+                            </div>
+                            <div class="form-field">
+                                <label for="pay-payer">Payer Name / Phone *</label>
+                                <input id="pay-payer" name="payer_name" type="text" required value="<?= htmlspecialchars($currentUserName) ?>" placeholder="Name on M-Pesa / Bank receipt">
+                            </div>
+                            <div class="form-field">
+                                <label for="pay-receipt">Receipt Screenshot or PDF (Optional, max 5 MB)</label>
+                                <input id="pay-receipt" name="payment_receipt" type="file" accept="image/png,image/jpeg,image/webp,application/pdf">
+                            </div>
+                        </div>
+                        <div class="form-field">
+                            <label for="pay-notes">Additional Notes (Optional)</label>
+                            <input id="pay-notes" name="payment_notes" type="text" placeholder="Any invoice number or scheduling note">
+                        </div>
+                        <button type="submit" class="btn btn-primary">Submit Proof of Payment for Verification &rarr;</button>
+                    </form>
+                </div>
+            <?php endif; ?>
+        <?php endif; ?>
+    </div>
+
+    <?php if ($isSuperAdmin): ?>
+    <!-- Super-Admin Panel 1: Proof-of-Payment Review Queue -->
+    <div class="card card-gold" style="margin-bottom: 1.75rem;">
+        <h3 class="ballot-title" style="margin-bottom:0.75rem;">
+            Proof-of-Payment Verification Queue
+            <?php if ($pendingPaymentsCount > 0): ?>
+                <span class="status-pill" style="background:#fef2f2;color:#b91c1c;font-size:0.78rem;margin-left:0.5rem;"><?= $pendingPaymentsCount ?> Pending</span>
+            <?php endif; ?>
+        </h3>
+        <?php if (empty($allPayments)): ?>
+            <p style="color:var(--text-muted);font-size:0.9rem;">No payment proofs submitted yet.</p>
+        <?php else: ?>
+            <div style="overflow-x:auto;">
+                <table style="width:100%;border-collapse:collapse;font-size:0.85rem;">
+                    <thead>
+                        <tr>
+                            <th style="text-align:left;padding:0.5rem;">Org / Submitted By</th>
+                            <th style="text-align:left;padding:0.5rem;">Method &amp; Ref</th>
+                            <th style="text-align:left;padding:0.5rem;">Amount &amp; Payer</th>
+                            <th style="text-align:left;padding:0.5rem;">Status</th>
+                            <th style="text-align:left;padding:0.5rem;">Review</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($allPayments as $p): ?>
+                            <tr style="border-top:1px solid var(--border-color);">
+                                <td style="padding:0.5rem;">
+                                    <strong>/<?= htmlspecialchars((string)$p['tenant_slug']) ?></strong>
+                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$p['submitted_by_email']) ?></div>
+                                </td>
+                                <td style="padding:0.5rem;">
+                                    <?= htmlspecialchars((string)$p['payment_method']) ?>: <code><?= htmlspecialchars((string)$p['transaction_ref']) ?></code>
+                                    <?php if (!empty($p['receipt_filename'])): ?>
+                                        <div><a href="/setup?download=payment_receipt&amp;id=<?= (int)$p['id'] ?>" target="_blank" rel="noopener" style="font-size:0.76rem;color:var(--brand-primary);font-weight:600;">View Uploaded Receipt &rarr;</a></div>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="padding:0.5rem;">
+                                    <strong><?= htmlspecialchars((string)$p['amount_kes']) ?></strong>
+                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$p['payer_name']) ?></div>
+                                </td>
+                                <td style="padding:0.5rem;font-weight:600;"><?= htmlspecialchars(ucfirst((string)$p['status'])) ?></td>
+                                <td style="padding:0.5rem;">
+                                    <?php if ($p['status'] === 'pending'): ?>
+                                        <form method="POST" action="/setup" style="display:inline;margin-right:0.35rem;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="review_payment">
+                                            <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
+                                            <input type="hidden" name="decision" value="approved">
+                                            <button type="submit" class="btn btn-primary" style="padding:0.25rem 0.6rem;font-size:0.76rem;">&#10003; Confirm &amp; Activate</button>
+                                        </form>
+                                        <form method="POST" action="/setup" style="display:inline;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="review_payment">
+                                            <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
+                                            <input type="hidden" name="decision" value="rejected">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.76rem;color:#b91c1c;">Reject</button>
+                                        </form>
+                                    <?php else: ?>
+                                        <span style="font-size:0.78rem;color:var(--text-muted);">Reviewed <?= htmlspecialchars((string)($p['reviewed_at'] ?? '')) ?></span>
+                                    <?php endif; ?>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
@@ -760,10 +1232,96 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
         <?php endif; ?>
     </div>
 
-    <script src="/assets/js/setup.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
+    <!-- Super-Admin Panel 2: Client Organizer User Accounts (Create + Approve/Suspend + Reset Password) -->
+    <div class="card">
+        <h3 class="ballot-title" style="margin-bottom:0.75rem;">
+            Client Organizer Accounts (<?= count($allUsers) ?>)
+            <?php if ($pendingUsersCount > 0): ?>
+                <span class="status-pill" style="background:#fffbeb;color:#b45309;font-size:0.78rem;margin-left:0.5rem;"><?= $pendingUsersCount ?> Pending Approval</span>
+            <?php endif; ?>
+        </h3>
+
+        <form method="POST" action="/setup" style="background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-md);padding:1rem;margin-bottom:1.25rem;">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+            <input type="hidden" name="setup_action" value="create_user">
+            <strong style="display:block;margin-bottom:0.65rem;color:var(--brand-primary-dark);">Create New Organizer Account (Approved Immediately)</strong>
+            <div class="wizard-grid-2">
+                <div class="form-field"><label for="new-user-name">Full Name *</label><input id="new-user-name" name="new_user_name" type="text" required placeholder="e.g. Mary Wanjiku"></div>
+                <div class="form-field"><label for="new-user-email">Email Address *</label><input id="new-user-email" name="new_user_email" type="email" required placeholder="mary@society.org"></div>
+                <div class="form-field"><label for="new-user-org">Organization</label><input id="new-user-org" name="new_user_org" type="text" placeholder="e.g. AGAA"></div>
+                <div class="form-field">
+                    <label for="new-user-password">Initial Password * (min 8 chars)</label>
+                    <div class="password-input-wrap">
+                        <input id="new-user-password" name="new_user_password" type="password" required minlength="8" autocomplete="new-password" placeholder="Set initial password">
+                        <button type="button" class="password-toggle-btn" data-target="new-user-password" aria-pressed="false" aria-label="Show password">Show</button>
+                    </div>
+                </div>
+            </div>
+            <button type="submit" class="btn btn-primary" style="padding:0.45rem 1rem;font-size:0.86rem;">+ Create Organizer Account</button>
+        </form>
+
+        <?php if (!empty($allUsers)): ?>
+            <div style="overflow-x:auto;">
+                <table style="width:100%;border-collapse:collapse;font-size:0.85rem;">
+                    <thead>
+                        <tr>
+                            <th style="text-align:left;padding:0.5rem;">Organizer</th>
+                            <th style="text-align:left;padding:0.5rem;">Organization</th>
+                            <th style="text-align:left;padding:0.5rem;">Status</th>
+                            <th style="text-align:left;padding:0.5rem;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($allUsers as $u): ?>
+                            <tr style="border-top:1px solid var(--border-color);">
+                                <td style="padding:0.5rem;">
+                                    <strong><?= htmlspecialchars((string)$u['full_name']) ?></strong>
+                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$u['email']) ?> (<?= htmlspecialchars((string)$u['created_by']) ?>)</div>
+                                </td>
+                                <td style="padding:0.5rem;"><?= htmlspecialchars((string)$u['organization_hint']) ?></td>
+                                <td style="padding:0.5rem;font-weight:600;"><?= htmlspecialchars(ucfirst((string)$u['status'])) ?></td>
+                                <td style="padding:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center;">
+                                    <?php if ($u['status'] !== 'approved'): ?>
+                                        <form method="POST" action="/setup" style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="set_user_status">
+                                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                                            <input type="hidden" name="status" value="approved">
+                                            <button type="submit" class="btn btn-primary" style="padding:0.22rem 0.55rem;font-size:0.75rem;">Approve</button>
+                                        </form>
+                                    <?php else: ?>
+                                        <form method="POST" action="/setup" style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="set_user_status">
+                                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                                            <input type="hidden" name="status" value="suspended">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.55rem;font-size:0.75rem;color:#b91c1c;">Suspend</button>
+                                        </form>
+                                    <?php endif; ?>
+                                    <form method="POST" action="/setup" style="display:inline-flex;gap:0.25rem;align-items:center;margin:0;">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                        <input type="hidden" name="setup_action" value="reset_user_password">
+                                        <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                                        <div class="password-input-wrap">
+                                            <input id="reset-pw-<?= (int)$u['id'] ?>" name="new_password" type="password" minlength="8" required placeholder="New pass (8+)" style="width:165px;padding:0.22rem 0.4rem;font-size:0.75rem;border:1px solid var(--border-color);border-radius:4px;">
+                                            <button type="button" class="password-toggle-btn" data-target="reset-pw-<?= (int)$u['id'] ?>" aria-pressed="false" aria-label="Show password" style="font-size:0.68rem;padding:0.15rem 0.4rem;">Show</button>
+                                        </div>
+                                        <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.5rem;font-size:0.74rem;">Set Pass</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php endif; ?>
+    </div>
+    <?php endif; ?>
+
 <?php endif; ?>
 
 <script src="/assets/js/password-toggle.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
+<script src="/assets/js/setup.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 </main>
 </body>
 </html>

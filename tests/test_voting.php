@@ -20,9 +20,11 @@ require_once __DIR__ . '/../src/TenantConfig.php';
 require_once __DIR__ . '/../src/Database.php';
 require_once __DIR__ . '/../src/VoteEngine.php';
 require_once __DIR__ . '/../src/TenantManager.php';
+require_once __DIR__ . '/../src/PlatformAuth.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
+use ElectionEngine\PlatformAuth;
 use ElectionEngine\Database;
 use ElectionEngine\VoteEngine;
 use ElectionEngine\ElectionRuleException;
@@ -301,7 +303,7 @@ try {
         $fakeHtml = $fakeSite . '/html';
         mkdir($fakeHtml, 0755, true);
         copy(__DIR__ . '/../bootstrap.php', $fakeHtml . '/bootstrap.php');
-        file_put_contents($fakeHtml . '/VERSION', "0.1.1\n");
+        file_put_contents($fakeHtml . '/VERSION', "0.2.0\n");
         $cmd = sprintf(
             'php -r %s',
             escapeshellarg('putenv("EE_TENANTS_DIR="); putenv("EE_DATA_DIR="); require ' . var_export($fakeHtml . '/bootstrap.php', true) . '; echo EE_TENANTS_DIR . "|" . EE_DATA_DIR;')
@@ -310,6 +312,144 @@ try {
         [$tDir, $dDir] = explode('|', $out, 2);
         assert_eq($fakeSite . '/tenants', $tDir, 'EE_TENANTS_DIR resolves one level above html/');
         assert_eq($fakeSite . '/data', $dDir, 'EE_DATA_DIR resolves one level above html/');
+    });
+
+    // 10. Client Organizer accounts, approval workflow, password reset & anti-spam gate
+    test_case('PlatformAuth accounts, approval workflow & 7-layer anti-spam', function () {
+        $pending = PlatformAuth::createUser('client1@org.ke', 'Mary Wanjiku', 'Runda Estate', 'StrongPass123!', 'self', false);
+        assert_eq('pending', $pending['status'], 'Self-registered account starts pending');
+
+        $authPending = PlatformAuth::authenticateClient('client1@org.ke', 'StrongPass123!');
+        assert_true(!$authPending['ok'] && $authPending['reason'] === 'pending', 'Pending user blocked with pending reason');
+
+        $authWrong = PlatformAuth::authenticateClient('client1@org.ke', 'WrongPass');
+        assert_true(!$authWrong['ok'] && $authWrong['reason'] === 'invalid', 'Wrong password returns invalid (no enumeration)');
+
+        assert_true(PlatformAuth::setUserStatus((int)$pending['id'], 'approved'), 'Super-Admin approves user');
+        $authOk = PlatformAuth::authenticateClient('client1@org.ke', 'StrongPass123!');
+        assert_true($authOk['ok'], 'Approved user authenticates cleanly');
+
+        assert_true(PlatformAuth::resetUserPassword((int)$pending['id'], 'RotatedPass99!'), 'Password reset works');
+        assert_true(PlatformAuth::authenticateClient('client1@org.ke', 'RotatedPass99!')['ok'], 'New password accepted');
+
+        // Anti-spam checks
+        $trap = PlatformAuth::mintRegistrationTrap();
+        $honeypotHit = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => 'https://spam.ru',
+            'reg_trap' => $trap['trap'],
+            'reg_human' => $trap['human'],
+            'reg_name' => 'Test User',
+            'reg_org' => 'Test Org',
+        ], '10.0.0.1', false);
+        assert_eq('spam_honeypot', $honeypotHit, 'Honeypot catches bot');
+
+        $noJsHit = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '',
+            'reg_trap' => $trap['trap'],
+            'reg_human' => '',
+            'reg_name' => 'Test User',
+            'reg_org' => 'Test Org',
+        ], '10.0.0.2', false);
+        assert_true($noJsHit !== null, 'Missing JS human proof rejected');
+
+        $urlHit = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '',
+            'reg_trap' => $trap['trap'],
+            'reg_human' => $trap['human'],
+            'reg_name' => 'Visit https://evil.xyz now',
+            'reg_org' => 'Test Org',
+        ], '10.0.0.3', false);
+        assert_true($urlHit !== null, 'URL in name rejected');
+    });
+
+    // 11. Unpaid Sandbox billing lock -> Proof of Payment -> Super-Admin activation unlocks live voting, CSV & ZIP
+    test_case('Sandbox billing lock -> Proof of Payment -> Live activation & deterministic CSV', function () {
+        $csv = "Name,Email,Phone,Group,Eligible\nGrace Achieng,g@runda.ke,+254700222111,Homeowner,Y\nJames Mwangi,j@runda.ke,+254700222112,Homeowner,Y\n";
+        $payload = [
+            'tenantId' => 'runda-hoa',
+            'organization' => [
+                'name' => 'Runda Homeowners Association',
+                'shortCode' => 'RHA',
+                'tagline' => '2027 AGM',
+                'electionTitle' => 'Estate Board Election',
+                'primaryColor' => '#1b4332',
+                'accentColor' => '#d4a017',
+            ],
+            'schedule' => ['pollsOpenAt' => date('c', time() - 3600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'governance' => ['quorumEnabled' => false],
+            'positions' => [[
+                'id' => 'chair',
+                'title' => 'Chairperson',
+                'seats' => 1,
+                'minSelections' => 1,
+                'maxSelections' => 1,
+                'candidates' => [['name' => 'Candidate One'], ['name' => 'Candidate Two']],
+            ]],
+        ];
+
+        $created = TenantManager::instantiateTenant($payload, 'RhaPin123', $csv, 'https://elections.ericgitonga.com', false, 'sandbox', 1, 'client1@org.ke');
+        $realCode = $created['dispatch_rows'][0]['access_code'];
+        $tenant = $created['tenant'];
+        assert_true($tenant->isSandbox(), 'Tenant starts in sandbox mode');
+
+        $engine = new VoteEngine($tenant);
+        // Official token MUST be blocked in sandbox mode
+        assert_true($engine->verifyToken($realCode) === null, 'Real voter token blocked while unpaid sandbox');
+        $blockedOfficial = false;
+        try {
+            $engine->castBallot($realCode, ['chair' => ['Candidate One']]);
+        } catch (ElectionRuleException $e) {
+            $blockedOfficial = true;
+        }
+        assert_true($blockedOfficial, 'Official castBallot rejected while sandbox');
+
+        // Simulation token works freely so client can play around
+        $sim = $engine->castBallot($tenant->testVoterToken, ['chair' => ['Candidate One']]);
+        assert_true(!empty($sim['is_test']), 'Simulation test ballot works in sandbox');
+
+        // Dispatch CSV and Standalone ZIP strictly blocked while sandbox
+        $csvBlocked = false;
+        try {
+            TenantManager::rebuildDispatchRows($tenant, 'https://elections.ericgitonga.com');
+        } catch (\InvalidArgumentException $e) {
+            $csvBlocked = true;
+        }
+        assert_true($csvBlocked, 'Deterministic Dispatch CSV locked while unpaid');
+
+        $zipBlocked = false;
+        try {
+            TenantManager::buildStandaloneExportZip('runda-hoa', false);
+        } catch (\InvalidArgumentException $e) {
+            $zipBlocked = true;
+        }
+        assert_true($zipBlocked, 'Standalone ZIP locked while unpaid');
+
+        // Client submits Proof of Payment -> Super-Admin verifies & activates
+        $pop = PlatformAuth::submitPaymentProof('runda-hoa', 1, 'client1@org.ke', 'M-Pesa', 'SJL8K4M2P9', 'KES 35,000', 'Mary Wanjiku');
+        assert_eq('pending', $pop['status'], 'Payment submission pending');
+        $pendingTenant = TenantManager::loadTenant('runda-hoa');
+        assert_eq('pending_verification', $pendingTenant->billingStatus, 'Tenant moves to pending_verification');
+        assert_true($pendingTenant->isSandbox(), 'Tenant remains sandbox until admin approves');
+
+        PlatformAuth::reviewPaymentSubmission((int)$pop['id'], 'approved', 'Verified on M-Pesa statement');
+        $liveTenant = TenantManager::loadTenant('runda-hoa');
+        assert_true($liveTenant->isLiveProduction() && !$liveTenant->isSandbox(), 'Tenant activated to Live Production');
+
+        // Deterministic Dispatch CSV now unlocks and reproduces exact token!
+        $rebuilt = TenantManager::rebuildDispatchRows($liveTenant, 'https://elections.ericgitonga.com');
+        assert_eq(2, count($rebuilt), '2 dispatch rows rebuilt');
+        assert_eq($realCode, $rebuilt[0]['access_code'], 'Rebuilt token deterministically matches original hash');
+
+        // Official voting now works cleanly!
+        $liveEngine = new VoteEngine($liveTenant);
+        $ballot = $liveEngine->castBallot($realCode, ['chair' => ['Candidate One']]);
+        assert_true($ballot['success'] && empty($ballot['is_test']), 'Official live ballot succeeds after payment activation');
+
+        // Standalone ZIP now unlocks!
+        $zipPath = TenantManager::buildStandaloneExportZip('runda-hoa', false);
+        assert_true(is_file($zipPath), 'Standalone ZIP unlocked after payment');
+        @unlink($zipPath);
+        TenantManager::purgeTenant('runda-hoa');
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

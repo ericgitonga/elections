@@ -20,6 +20,13 @@ class TenantConfig {
     public bool $isDemo;
     public string $baseUrlPath;
 
+    // Billing / Activation Lifecycle ('demo' | 'sandbox' | 'pending_verification' | 'active')
+    public string $billingStatus;
+    public ?int $ownerUserId;
+    public string $ownerEmail;
+    public string $paymentReference;
+    public string $paymentVerifiedAt;
+
     // Organization identity & branding
     public string $orgName;
     public string $shortCode;
@@ -135,6 +142,19 @@ class TenantConfig {
         $cfg->isDemo = $isDemo;
         $cfg->baseUrlPath = rtrim($baseUrlPath, '/');
         $cfg->tenantDir = $tenantDir !== '' ? rtrim($tenantDir, '/') : (EE_TENANTS_DIR . '/' . $slug);
+
+        // Billing & ownership state (backward compatible: legacy non-demo configs without billing block default to 'active')
+        $billing = is_array($data['billing'] ?? null) ? $data['billing'] : [];
+        if ($isDemo) {
+            $cfg->billingStatus = 'demo';
+        } else {
+            $rawStatus = strtolower(trim((string)($billing['status'] ?? 'active')));
+            $cfg->billingStatus = in_array($rawStatus, ['sandbox', 'pending_verification', 'active'], true) ? $rawStatus : 'sandbox';
+        }
+        $cfg->ownerUserId = isset($billing['ownerUserId']) && $billing['ownerUserId'] !== null && $billing['ownerUserId'] !== '' ? (int)$billing['ownerUserId'] : null;
+        $cfg->ownerEmail = trim((string)($billing['ownerEmail'] ?? ''));
+        $cfg->paymentReference = trim((string)($billing['paymentReference'] ?? ''));
+        $cfg->paymentVerifiedAt = trim((string)($billing['verifiedAt'] ?? ''));
 
         $org = is_array($data['organization'] ?? null) ? $data['organization'] : [];
         $cfg->orgName = trim((string)($org['name'] ?? 'Societies Elections Demo')) ?: 'Societies Elections Demo';
@@ -325,8 +345,16 @@ class TenantConfig {
         return $this->formatTimestamp($this->tallyRevealTimestamp);
     }
 
+    public function isSandbox(): bool {
+        return !$this->isDemo && $this->billingStatus !== 'active';
+    }
+
+    public function isLiveProduction(): bool {
+        return !$this->isDemo && $this->billingStatus === 'active';
+    }
+
     public function isPollsOpenBySchedule(bool $isPractice = false): bool {
-        if ($isPractice || $this->isDemo || EE_APP_ENV === 'preview') {
+        if ($isPractice || $this->isDemo || $this->isSandbox() || EE_APP_ENV === 'preview') {
             return true;
         }
         if ($this->pollsStatusOverride === 'open') {

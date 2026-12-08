@@ -19,6 +19,21 @@ $csrfToken = ee_csrf_token($tenant->tenantId, 'csrf_token');
 
 $incomingGetToken = (isset($_GET['token']) && is_string($_GET['token'])) ? trim($_GET['token']) : '';
 $incomingPostToken = (isset($_POST['token']) && is_string($_POST['token'])) ? trim($_POST['token']) : '';
+$incomingPostPart1 = (isset($_POST['token_part1']) && is_string($_POST['token_part1'])) ? trim($_POST['token_part1']) : '';
+$incomingPostPart2 = (isset($_POST['token_part2']) && is_string($_POST['token_part2'])) ? trim($_POST['token_part2']) : '';
+if ($incomingPostPart1 !== '' || $incomingPostPart2 !== '') {
+    $prefixClean = VoteEngine::cleanToken($tenant->shortCode);
+    $p1Clean = VoteEngine::cleanToken($incomingPostPart1);
+    $p2Clean = VoteEngine::cleanToken($incomingPostPart2);
+    $combinedParts = $p1Clean . $p2Clean;
+    if ($combinedParts !== '') {
+        if ($prefixClean !== '' && str_starts_with($combinedParts, $prefixClean) && strlen($combinedParts) > 8 && $combinedParts !== 'TESTPREVIEW') {
+            $incomingPostToken = $combinedParts;
+        } else {
+            $incomingPostToken = $tenant->shortCode . '-' . $p1Clean . '-' . $p2Clean;
+        }
+    }
+}
 $sessionToken = ee_session_get($tenant->tenantId, $tokenSessionKey, '');
 $sessionToken = is_string($sessionToken) ? trim($sessionToken) : '';
 $isOperaMini = ee_is_opera_mini_ua();
@@ -250,26 +265,74 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         <?php endif; ?>
 
-        <form method="POST" action="<?= htmlspecialchars($selfCleanUrl) ?>" class="token-form" style="max-width: 440px; margin: 0 auto;">
+        <?php
+            $prefillPart1 = '';
+            $prefillPart2 = '';
+            if ($isPractice) {
+                $prefillPart1 = 'TEST';
+                $prefillPart2 = 'PREVIEW';
+            } elseif ($tokenInvalid && ($incomingPostPart1 !== '' || $incomingPostPart2 !== '')) {
+                $prefillPart1 = substr(VoteEngine::cleanToken($incomingPostPart1), 0, 4);
+                $prefillPart2 = substr(VoteEngine::cleanToken($incomingPostPart2), 0, 8);
+            }
+            $prefillFullToken = ($prefillPart1 !== '' || $prefillPart2 !== '')
+                ? ($tenant->shortCode . '-' . $prefillPart1 . '-' . $prefillPart2)
+                : '';
+        ?>
+        <form method="POST" action="<?= htmlspecialchars($selfCleanUrl) ?>" class="token-form" style="max-width: 460px; margin: 0 auto;">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
             <input type="hidden" name="form_proof" value="<?= htmlspecialchars($entryFormProof) ?>">
+            <input type="hidden" id="token-input" name="token" value="<?= htmlspecialchars($prefillFullToken) ?>">
             <div class="form-field">
-                <label for="token-input">Personal Voter Access Code</label>
-                <input
-                    id="token-input"
-                    name="token"
-                    type="text"
-                    required
-                    autocomplete="off"
-                    placeholder="e.g. <?= htmlspecialchars($tenant->shortCode) ?>-XXXX-XXXX"
-                    value="<?= $isPractice ? htmlspecialchars($tenant->testVoterToken) : '' ?>"
-                    style="text-transform: uppercase; letter-spacing: 0.08em; font-family: monospace; font-size: 1.05rem; text-align: center;"
+                <label for="token-part-1">Personal Voter Access Code</label>
+                <div
+                    class="token-code-group"
+                    data-token-prefix="<?= htmlspecialchars($tenant->shortCode) ?>"
+                    data-allow-long-second="<?= ($isPractice || $tenant->isSandbox()) ? '1' : '0' ?>"
                 >
+                    <span class="token-code-prefix" aria-hidden="true"><?= htmlspecialchars($tenant->shortCode) ?></span>
+                    <span class="token-code-dash" aria-hidden="true">-</span>
+                    <input
+                        id="token-part-1"
+                        name="token_part1"
+                        type="text"
+                        required
+                        autocomplete="off"
+                        autocapitalize="characters"
+                        spellcheck="false"
+                        inputmode="text"
+                        maxlength="24"
+                        placeholder="XXXX"
+                        aria-label="Access code first block (after <?= htmlspecialchars($tenant->shortCode) ?>-)"
+                        value="<?= htmlspecialchars($prefillPart1) ?>"
+                        class="token-code-segment"
+                    >
+                    <span class="token-code-dash" aria-hidden="true">-</span>
+                    <input
+                        id="token-part-2"
+                        name="token_part2"
+                        type="text"
+                        required
+                        autocomplete="off"
+                        autocapitalize="characters"
+                        spellcheck="false"
+                        inputmode="text"
+                        maxlength="24"
+                        placeholder="XXXX"
+                        aria-label="Access code second block"
+                        value="<?= htmlspecialchars($prefillPart2) ?>"
+                        class="token-code-segment"
+                    >
+                </div>
+                <p class="form-help token-code-hint">
+                    <code><?= htmlspecialchars($tenant->shortCode) ?>-</code> and the dashes are already in place &mdash; just enter your unique code (or paste the full code).
+                </p>
             </div>
             <button type="submit" class="btn btn-primary" style="width: 100%;">
                 <?= $isPractice ? 'Open Practice Ballot &rarr;' : 'Verify Access Code & Open Ballot &rarr;' ?>
             </button>
         </form>
+        <script src="/assets/js/token-input.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 
         <?php if ($tenant->isDemo && !$isPractice): ?>
             <div style="margin-top: 1.5rem; padding: 1rem; background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-sm); font-size: 0.86rem;">

@@ -324,9 +324,6 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         class="token-code-segment"
                     >
                 </div>
-                <p class="form-help token-code-hint">
-                    <code><?= htmlspecialchars($tenant->shortCode) ?>-</code> and the dashes are already in place &mdash; just enter your unique code (or paste the full code).
-                </p>
             </div>
             <button type="submit" class="btn btn-primary" style="width: 100%;">
                 <?= $isPractice ? 'Open Practice Ballot &rarr;' : 'Verify Access Code & Open Ballot &rarr;' ?>

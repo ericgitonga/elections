@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.3.2] - 2026-12-08
+
+### Changed
+- Removed the helper hint line below the segmented voter access code input in `src/Pages/voter_portal.php` and its unused `.token-code-hint` CSS rule in `assets/css/style.css`.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added

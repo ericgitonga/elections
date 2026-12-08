@@ -32,12 +32,20 @@ document.addEventListener('DOMContentLoaded', function () {
     const orgNameInput = document.getElementById('org-name');
     const slugInput = document.getElementById('tenant-slug');
     const shortCodeInput = document.getElementById('short-code');
+    const electionTitleInput = document.getElementById('election-title');
     const taglineInput = document.getElementById('tagline');
     const primaryColorInput = document.getElementById('primary-color');
     const accentColorInput = document.getElementById('accent-color');
     const brandPreview = document.getElementById('brand-preview');
     const previewOrgTitle = document.getElementById('preview-org-title');
     const previewOrgTagline = document.getElementById('preview-org-tagline');
+    const electionModeRadios = Array.from(document.querySelectorAll('input[name="election_mode"]'));
+    const electionModeCards = Array.from(document.querySelectorAll('.election-mode-option'));
+    const step2ModeNote = document.getElementById('election-mode-step2-note');
+    const quorumPresetSelect = document.getElementById('quorum-preset');
+    const quorumPresetLabel = document.getElementById('quorum-preset-label');
+    const allowEarlyVotingCheckbox = document.getElementById('allow-early-voting');
+    const allowEarlyVotingLabel = document.getElementById('allow-early-voting-label');
     const csvTextarea = document.getElementById('voter-csv-text');
     const csvPreviewCount = document.getElementById('csv-preview-count');
     const positionsContainer = document.getElementById('positions-builder-container');
@@ -47,6 +55,63 @@ document.addEventListener('DOMContentLoaded', function () {
     let nextPosIdx = 1;
     let slugTouched = false;
     let shortCodeTouched = false;
+    let titleTouched = false;
+    let quorumTouched = false;
+    let earlyVoteTouched = false;
+
+    function getSelectedElectionMode() {
+        const checked = electionModeRadios.find(function (r) { return r.checked; });
+        return checked ? checked.value : 'agm';
+    }
+
+    function applyElectionModeDefaults(mode, isInitial) {
+        const isStandalone = mode === 'standalone';
+        electionModeCards.forEach(function (card) {
+            card.classList.toggle('selected', card.getAttribute('data-mode') === mode);
+        });
+        if (!isInitial) {
+            if (electionTitleInput && !titleTouched) {
+                electionTitleInput.value = isStandalone ? 'Executive & Committee Elections' : 'Annual General Meeting Elections';
+            }
+            if (quorumPresetSelect && !quorumTouched) {
+                quorumPresetSelect.value = isStandalone ? 'none' : '2/3';
+            }
+            if (allowEarlyVotingCheckbox && !earlyVoteTouched) {
+                allowEarlyVotingCheckbox.checked = !isStandalone;
+            }
+        }
+        if (quorumPresetLabel) {
+            quorumPresetLabel.textContent = isStandalone
+                ? 'Voter Turnout Quorum Threshold (Optional)'
+                : 'Constitutional Quorum Threshold';
+        }
+        if (allowEarlyVotingLabel) {
+            allowEarlyVotingLabel.textContent = isStandalone
+                ? 'Allow Early Voting (Before Opening)'
+                : 'Early/Absentee Voting';
+        }
+        if (step2ModeNote) {
+            step2ModeNote.innerHTML = isStandalone
+                ? '<strong>Standalone Election Mode:</strong> Meeting attendance, proxy tracking, and automatic AGM check-in are omitted. Your Returning Officer dashboard will focus strictly on voter turnout, ballot status, and results.'
+                : '<strong>AGM Mode Active:</strong> Live meeting attendance (Present, Proxy, Apology), automatic voter check-in, and deliberative quorum gating will be enabled for this instance.';
+        }
+    }
+
+    if (electionTitleInput) {
+        electionTitleInput.addEventListener('input', function () { titleTouched = true; });
+    }
+    if (quorumPresetSelect) {
+        quorumPresetSelect.addEventListener('change', function () { quorumTouched = true; });
+    }
+    if (allowEarlyVotingCheckbox) {
+        allowEarlyVotingCheckbox.addEventListener('change', function () { earlyVoteTouched = true; });
+    }
+    electionModeRadios.forEach(function (radio) {
+        radio.addEventListener('change', function () {
+            applyElectionModeDefaults(getSelectedElectionMode(), false);
+        });
+    });
+    applyElectionModeDefaults(getSelectedElectionMode(), true);
 
     function goToStep(stepNum) {
         tabs.forEach(function (t) {
@@ -211,9 +276,14 @@ document.addEventListener('DOMContentLoaded', function () {
         const org = orgNameInput ? orgNameInput.value.trim() : '';
         const slug = slugInput ? slugInput.value.trim() : '';
         const sc = shortCodeInput ? shortCodeInput.value.trim() : '';
+        const mode = getSelectedElectionMode();
+        const modeLabel = mode === 'standalone'
+            ? 'Standalone Election (No AGM / Attendance Register)'
+            : 'Part of an AGM / General Meeting (Attendance, Proxies & Quorum)';
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
         const lines = [];
         lines.push('<strong>Organization:</strong> ' + (org || '(not set)'));
+        lines.push('<strong>Election Format:</strong> ' + modeLabel);
         lines.push('<strong>Portal URL:</strong> /' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
         lines.push('<strong>Positions Configured:</strong> ' + posCards.length);
         posCards.forEach(function (card, idx) {

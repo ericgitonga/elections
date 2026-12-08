@@ -417,8 +417,11 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             if ($orgName === '') {
                 throw new \InvalidArgumentException('Organization Name is required.');
             }
+            $rawElectionMode = strtolower(trim((string)($_POST['election_mode'] ?? 'agm')));
+            $electionMode = in_array($rawElectionMode, TenantConfig::ELECTION_MODES, true) ? $rawElectionMode : 'agm';
+            $defaultTagline = $electionMode === 'standalone' ? 'Official Electronic Voting Portal' : 'Annual General Meeting & Elections';
             $shortCode = TenantConfig::sanitizeShortCode((string)($_POST['short_code'] ?? $slug), 'VOTE');
-            $tagline = trim((string)($_POST['tagline'] ?? 'Annual General Meeting & Elections')) ?: 'Annual General Meeting & Elections';
+            $tagline = trim((string)($_POST['tagline'] ?? $defaultTagline)) ?: $defaultTagline;
             $electionTitle = trim((string)($_POST['election_title'] ?? 'Executive & Committee Elections')) ?: 'Executive & Committee Elections';
             $primaryColor = TenantConfig::sanitizeHexColor($_POST['primary_color'] ?? null, '#1a2b4c');
             $accentColor = TenantConfig::sanitizeHexColor($_POST['accent_color'] ?? null, '#c59b27');
@@ -543,10 +546,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'statusOverride'          => $statusOverride,
                 ],
                 'governance' => [
+                    'electionMode'      => $electionMode,
                     'quorumEnabled'     => $quorumEnabled,
                     'quorumNumerator'   => $qNum,
                     'quorumDenominator' => $qDen,
-                    'quorumRuleLabel'   => $quorumEnabled ? "{$qNum}/{$qDen} of accredited voting members" : 'Disabled',
+                    'quorumRuleLabel'   => $quorumEnabled
+                        ? ($electionMode === 'standalone' ? "{$qNum}/{$qDen} minimum voter turnout" : "{$qNum}/{$qDen} of accredited voting members")
+                        : 'Disabled',
                     'allowEarlyVoting'  => !empty($_POST['allow_early_voting']),
                     'enableRunoffs'     => !empty($_POST['enable_runoffs']),
                 ],
@@ -822,6 +828,26 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 
             <!-- STEP 1 -->
             <div class="wizard-panel active" data-panel="1">
+                <div class="form-field" style="margin-bottom: 1.25rem;">
+                    <label style="margin-bottom: 0.5rem;">How will this election be conducted? *</label>
+                    <div class="election-mode-picker" role="radiogroup" aria-label="Election conduct format">
+                        <label class="election-mode-option" data-mode="standalone">
+                            <input type="radio" name="election_mode" id="election-mode-standalone" value="standalone">
+                            <div class="election-mode-copy">
+                                <strong>Standalone Election</strong>
+                                <span>Voting happens on its own (online window, board, or club election). No AGM attendance roll, proxy tracking, or meeting check-in.</span>
+                            </div>
+                        </label>
+                        <label class="election-mode-option selected" data-mode="agm">
+                            <input type="radio" name="election_mode" id="election-mode-agm" value="agm" checked>
+                            <div class="election-mode-copy">
+                                <strong>Part of an AGM / General Meeting</strong>
+                                <span>Voting occurs during an AGM or SGM. Includes live attendance tracking (Present / Proxy / Apology), auto check-in, and meeting quorum enforcement.</span>
+                            </div>
+                        </label>
+                    </div>
+                </div>
+
                 <div class="wizard-grid-2">
                     <div class="form-field">
                         <label for="org-name">Organization Name *</label>
@@ -892,6 +918,9 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 
             <!-- STEP 2 -->
             <div class="wizard-panel" data-panel="2">
+                <div id="election-mode-step2-note" class="alert" style="background:var(--brand-accent-subtle);border:1px solid var(--brand-accent-border);color:var(--brand-primary-dark);margin-bottom:1rem;font-size:0.86rem;">
+                    <strong>AGM Mode Active:</strong> Live meeting attendance (Present, Proxy, Apology), automatic voter check-in, and deliberative quorum gating will be enabled for this instance.
+                </div>
                 <div class="wizard-grid-2">
                     <div class="form-field">
                         <label for="polls-open-at">Polls Opening Date &amp; Time *</label>
@@ -902,7 +931,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <input id="tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="30">
                     </div>
                     <div class="form-field">
-                        <label for="quorum-preset">Constitutional Quorum Threshold</label>
+                        <label id="quorum-preset-label" for="quorum-preset">Constitutional Quorum Threshold</label>
                         <select id="quorum-preset" name="quorum_preset">
                             <option value="2/3" selected>Two-Thirds (2/3 &mdash; 66.7%)</option>
                             <option value="1/2">Simple Majority (1/2 &mdash; 50%)</option>
@@ -940,7 +969,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="form-field">
                     <label>Enabled Governance &amp; Portal Modules</label>
                     <div style="display:flex;flex-wrap:wrap;gap:0.75rem;padding-top:0.25rem;font-size:0.86rem;">
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_early_voting" value="1" checked> Early/Absentee Voting</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" id="allow-early-voting" name="allow_early_voting" value="1" checked> <span id="allow-early-voting-label">Early/Absentee Voting</span></label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
@@ -1072,11 +1101,16 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                 </td>
                                 <td style="padding:0.55rem;">
                                     <span class="status-pill" style="font-size:0.74rem;padding:0.2rem 0.55rem;<?= $bStyle ?>"><?= $bLabel ?></span>
+                                    <?php $tMode = (string)($t['electionMode'] ?? 'agm'); ?>
+                                    <span class="status-pill" style="font-size:0.72rem;padding:0.18rem 0.5rem;margin-left:0.25rem;background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;"><?= $tMode === 'standalone' ? 'Standalone' : 'AGM' ?></span>
                                 </td>
                                 <td style="padding:0.55rem;text-align:right;"><?= (int)$t['votersCount'] ?> / <?= (int)$t['ballotsCast'] ?></td>
                                 <td style="padding:0.55rem;display:flex;flex-wrap:wrap;gap:0.35rem;">
                                     <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Portal</a>
                                     <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">RO</a>
+                                    <?php if ($isSuperAdmin): ?>
+                                        <a href="<?= htmlspecialchars((string)($t['telemetryUrl'] ?? ('/' . $t['slug'] . '/telemetry'))) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Telemetry</a>
+                                    <?php endif; ?>
                                     <?php if ($bStatus === 'active'): ?>
                                         <a href="/setup?download=dispatch_csv&amp;slug=<?= urlencode((string)$t['slug']) ?>" class="btn btn-primary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Dispatch CSV</a>
                                         <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$t['slug']) ?>" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">ZIP</a>

@@ -1,6 +1,6 @@
 <?php
 /**
- * Privacy-Preserving Portal Telemetry Dashboard (Returning Officer Authenticated).
+ * Privacy-Preserving Portal Telemetry Dashboard (Platform Super-Admin Only).
  * Expected variable from router.php:
  *   \ElectionEngine\TenantConfig $tenant
  */
@@ -12,8 +12,28 @@ ee_start_session(true);
 $resultsUrl = $tenant->url('results');
 $telemetryUrl = $tenant->url('telemetry');
 
-if (!ee_session_get($tenant->tenantId, 'registrar_authenticated', false)) {
-    header('Location: ' . $resultsUrl, true, 303);
+if (!ee_is_super_admin_session()) {
+    http_response_code(403);
+    if (($_GET['export'] ?? '') === 'traffic') {
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Forbidden: Portal telemetry is restricted to the Platform Super-Admin.');
+    }
+    $pageTitle = 'Access Restricted';
+    $pageSubtitle = 'Super-Admin Authorization Required';
+    require EE_ROOT . '/src/Views/layout_top.php';
+    ?>
+    <div class="card card-gold" style="max-width: 540px; margin: 1.5rem auto; text-align: center;">
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Portal Telemetry Restricted</h2>
+        <p style="color: var(--text-secondary); margin-bottom: 1.25rem;">
+            Portal traffic telemetry is currently restricted to the Platform Super-Admin. Organization administrators and Returning Officers do not have access to this view.
+        </p>
+        <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
+            <a href="<?= htmlspecialchars($resultsUrl) ?>" class="btn btn-secondary">&larr; Returning Officer Dashboard</a>
+            <a href="/setup" class="btn btn-primary">Super-Admin Sign-In</a>
+        </div>
+    </div>
+    <?php
+    require EE_ROOT . '/src/Views/layout_bottom.php';
     exit;
 }
 
@@ -55,9 +75,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <h2 class="ballot-title">Portal Access Telemetry</h2>
         <p style="font-size:0.86rem;color:var(--text-secondary);">Zero third-party trackers, masked IP storage, physically decoupled from ballot votes.</p>
     </div>
-    <div style="display:flex;gap:0.5rem;">
+    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
         <a href="<?= htmlspecialchars($telemetryUrl . '?export=traffic') ?>" class="btn btn-primary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&#11015; Export Traffic CSV</a>
-        <a href="<?= htmlspecialchars($resultsUrl) ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; Back to Dashboard</a>
+        <a href="<?= htmlspecialchars($resultsUrl) ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; RO Dashboard</a>
+        <a href="/setup" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; Setup Portal</a>
     </div>
 </div>
 

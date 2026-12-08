@@ -766,7 +766,7 @@ class VoteEngine {
     }
 
     public function recordCheckIn(int $voterId): bool {
-        if ($voterId <= 0) {
+        if ($voterId <= 0 || $this->tenant->isStandaloneMode()) {
             return false;
         }
         try {
@@ -786,6 +786,9 @@ class VoteEngine {
     }
 
     public function setAttendanceStatus(int $voterId, string $status, ?string $proxyHolder = null): bool {
+        if ($this->tenant->isStandaloneMode()) {
+            throw new ElectionRuleException('Meeting attendance tracking is disabled for standalone elections.');
+        }
         $allowed = ['Present', 'Apology', 'Proxy', 'Pending'];
         if (!in_array($status, $allowed, true)) {
             throw new \InvalidArgumentException("Invalid attendance status: {$status}");
@@ -826,10 +829,15 @@ class VoteEngine {
 
         $deliberativeCount = $presentCount + $proxyCount;
         $deliberativePct = $totalVoters > 0 ? round(($deliberativeCount / $totalVoters) * 100, 1) : 0.0;
-        $isQuorumMet = !$this->tenant->quorumEnabled || ($totalVoters > 0 && $deliberativeCount >= $requiredCount);
 
         $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
         $turnoutPct = $totalVoters > 0 ? round(($ballotsCast / $totalVoters) * 100, 1) : 0.0;
+
+        $isAgm = $this->tenant->isAgmMode();
+        $quorumCount = $isAgm ? $deliberativeCount : $ballotsCast;
+        $isQuorumMet = !$this->tenant->quorumEnabled || ($totalVoters > 0 && (
+            $isAgm ? ($deliberativeCount >= $requiredCount || $ballotsCast >= $requiredCount) : ($ballotsCast >= $requiredCount)
+        ));
 
         $roster = $this->db->query('
             SELECT id, member_name, member_group, attendance_status, proxy_holder, checked_in, checked_in_at, consumed, consumed_at, early_vote_allowed
@@ -839,10 +847,13 @@ class VoteEngine {
         ')->fetchAll(PDO::FETCH_ASSOC);
 
         return [
+            'election_mode'      => $this->tenant->electionMode,
+            'is_agm_mode'        => $isAgm,
             'total_voters'       => $totalVoters,
             'quorum_enabled'     => $this->tenant->quorumEnabled,
             'threshold_pct'      => $this->tenant->quorumThresholdPercent,
             'required_count'     => $requiredCount,
+            'quorum_count'       => $quorumCount,
             'present_live_count' => $presentCount,
             'proxy_count'        => $proxyCount,
             'deliberative_count' => $deliberativeCount,
@@ -986,12 +997,16 @@ class VoteEngine {
                 return false;
             }
             if ($allowed) {
-                $stmt = $this->db->prepare("
-                    UPDATE voters
-                    SET early_vote_allowed = 1,
-                        attendance_status = CASE WHEN attendance_status IS NULL OR attendance_status = '' OR attendance_status = 'Pending' THEN 'Apology' ELSE attendance_status END
-                    WHERE id = :id AND consumed = 0
-                ");
+                if ($this->tenant->isAgmMode()) {
+                    $stmt = $this->db->prepare("
+                        UPDATE voters
+                        SET early_vote_allowed = 1,
+                            attendance_status = CASE WHEN attendance_status IS NULL OR attendance_status = '' OR attendance_status = 'Pending' THEN 'Apology' ELSE attendance_status END
+                        WHERE id = :id AND consumed = 0
+                    ");
+                } else {
+                    $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 1 WHERE id = :id AND consumed = 0');
+                }
             } else {
                 $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 0 WHERE id = :id AND consumed = 0');
             }
@@ -1064,21 +1079,32 @@ class VoteEngine {
                     $totalVoters = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
                     $requiredCount = $this->tenant->quorumRequired($totalVoters);
                     $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
-                    $deliberativeCount = (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND attendance_status IN ('Present', 'Proxy')")->fetchColumn();
-                    $verifiedQuorum = $this->getVerifiedMeetingQuorum($requiredCount);
-                    $quorumSatisfied = ($requiredCount > 0) && (
-                        $ballotsCast >= $requiredCount ||
-                        $deliberativeCount >= $requiredCount ||
-                        $verifiedQuorum !== null
-                    );
-                    if (!$quorumSatisfied) {
-                        throw new ElectionRuleException(sprintf(
-                            'Polls cannot be closed until quorum is met (%d of %d ballots cast; %d of %d deliberative attendance).',
-                            $ballotsCast,
-                            $requiredCount,
-                            $deliberativeCount,
-                            $requiredCount
-                        ));
+                    if ($this->tenant->isStandaloneMode()) {
+                        $quorumSatisfied = ($requiredCount > 0) && ($ballotsCast >= $requiredCount);
+                        if (!$quorumSatisfied) {
+                            throw new ElectionRuleException(sprintf(
+                                'Polls cannot be closed until turnout quorum is met (%d of %d ballots cast).',
+                                $ballotsCast,
+                                $requiredCount
+                            ));
+                        }
+                    } else {
+                        $deliberativeCount = (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND attendance_status IN ('Present', 'Proxy')")->fetchColumn();
+                        $verifiedQuorum = $this->getVerifiedMeetingQuorum($requiredCount);
+                        $quorumSatisfied = ($requiredCount > 0) && (
+                            $ballotsCast >= $requiredCount ||
+                            $deliberativeCount >= $requiredCount ||
+                            $verifiedQuorum !== null
+                        );
+                        if (!$quorumSatisfied) {
+                            throw new ElectionRuleException(sprintf(
+                                'Polls cannot be closed until quorum is met (%d of %d ballots cast; %d of %d deliberative attendance).',
+                                $ballotsCast,
+                                $requiredCount,
+                                $deliberativeCount,
+                                $requiredCount
+                            ));
+                        }
                     }
                 }
             }

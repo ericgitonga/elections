@@ -438,6 +438,140 @@ try {
         assert_ok($unlockedZip['status'] === 200 && str_starts_with($unlockedZip['body'], 'PK'), 'Client downloads Standalone ZIP after payment');
     });
 
+    // 6. AJAX in-place RO roster updates (attendance, proxy, early voting) & Super-Admin-only Telemetry RBAC
+    http_test('AJAX in-place RO roster updates & Super-Admin-only Telemetry RBAC', function () use ($baseUrl, $adminPass) {
+        // 6a. Sign in as Demo RO only (not Super-Admin)
+        $roC = [];
+        $roGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $roLoginCsrf = extract_input($roGet['body'], 'login_csrf_token');
+        $roLogin = http_req('POST', "{$baseUrl}/results", ['login_csrf_token' => $roLoginCsrf, 'pin' => '246810'], $roC);
+        assert_ok($roLogin['status'] === 200 && str_contains($roLogin['body'], 'Accredited Voters'), 'Demo RO authenticated');
+        assert_ok(!str_contains($roLogin['body'], '/telemetry'), 'Telemetry button hidden from non-super-admin RO');
+
+        // Direct Telemetry & CSV export must return 403 for RO-only session
+        $telForbidden = http_req('GET', "{$baseUrl}/telemetry", [], $roC);
+        assert_ok($telForbidden['status'] === 403 && str_contains($telForbidden['body'], 'Portal Telemetry Restricted'), 'RO blocked from /telemetry with HTTP 403');
+        $telCsvForbidden = http_req('GET', "{$baseUrl}/telemetry?export=traffic", [], $roC);
+        assert_ok($telCsvForbidden['status'] === 403, 'RO blocked from /telemetry?export=traffic with HTTP 403');
+
+        // AJAX set_attendance (Proxy) returns JSON 200 without redirect (pick an unvoted member with early-vote form)
+        $roCsrf = extract_input($roLogin['body'], 'csrf_token');
+        preg_match('/name="action" value="toggle_early_vote">\s*<input type="hidden" name="voter_id" value="(\d+)"/', $roLogin['body'], $vm);
+        $voterId = (int)($vm[1] ?? 0);
+        assert_ok($voterId > 0, 'Extracted unvoted voter row ID from roster');
+
+        $ajaxHeaders = ['X-Requested-With: XMLHttpRequest', 'Accept: application/json'];
+        $attResp = http_req('POST', "{$baseUrl}/results", [
+            'csrf_token'   => $roCsrf,
+            'action'       => 'set_attendance',
+            'voter_id'     => (string)$voterId,
+            'status'       => 'Proxy',
+            'proxy_holder' => 'Mary Njeri',
+        ], $roC, $ajaxHeaders);
+        assert_ok($attResp['status'] === 200, 'AJAX set_attendance returned HTTP 200 (no redirect)');
+        $attJson = json_decode($attResp['body'], true);
+        assert_ok(is_array($attJson) && !empty($attJson['ok']), 'AJAX set_attendance returned ok=true');
+        assert_ok(($attJson['voter']['attendance_status'] ?? '') === 'Proxy' && ($attJson['voter']['proxy_holder'] ?? '') === 'Mary Njeri', 'AJAX response includes updated Proxy status and holder');
+        assert_ok(((int)($attJson['quorum']['deliberative_count'] ?? 0)) >= 1, 'AJAX response returns updated live quorum count');
+
+        // AJAX toggle_early_vote returns JSON 200 without redirect
+        $evResp = http_req('POST', "{$baseUrl}/results", [
+            'csrf_token' => $roCsrf,
+            'action'     => 'toggle_early_vote',
+            'voter_id'   => (string)$voterId,
+            'allow'      => '1',
+        ], $roC, $ajaxHeaders);
+        assert_ok($evResp['status'] === 200, 'AJAX toggle_early_vote returned HTTP 200');
+        $evJson = json_decode($evResp['body'], true);
+        assert_ok(is_array($evJson) && !empty($evJson['ok']) && ($evJson['voter']['early_vote_allowed'] ?? false) === true, 'AJAX toggle_early_vote unlocked early voting');
+
+        // 6b. Sign in as Platform Super-Admin -> Telemetry becomes accessible (200) and button appears on /results
+        $saC = $roC;
+        $saGet = http_req('GET', "{$baseUrl}/setup", [], $saC);
+        $saLoginCsrf = extract_input($saGet['body'], 'login_csrf_token');
+        $saLogin = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $saLoginCsrf, 'platform_password' => $adminPass], $saC);
+        assert_ok($saLogin['status'] === 200 && str_contains($saLogin['body'], 'Instantiate a New Organization Election'), 'Super-Admin authenticated');
+
+        $telAllowed = http_req('GET', "{$baseUrl}/telemetry", [], $saC);
+        assert_ok($telAllowed['status'] === 200 && str_contains($telAllowed['body'], 'Portal Access Telemetry'), 'Super-Admin can view /telemetry');
+        $telCsvAllowed = http_req('GET', "{$baseUrl}/telemetry?export=traffic", [], $saC);
+        assert_ok($telCsvAllowed['status'] === 200 && str_contains($telCsvAllowed['body'], 'Masked IP'), 'Super-Admin can export telemetry CSV');
+
+        $roAsSuper = http_req('GET', "{$baseUrl}/results", [], $saC);
+        assert_ok(str_contains($roAsSuper['body'], '/telemetry'), 'Super-Admin sees Telemetry button on /results');
+    });
+
+    // 7. Standalone election instantiation via /setup (decoupled from AGM)
+    http_test('Standalone election instantiation via /setup omits AGM attendance & exports turnout CSV', function () use ($baseUrl, $adminPass) {
+        $ac = [];
+        $get = http_req('GET', "{$baseUrl}/setup", [], $ac);
+        $lCsrf = extract_input($get['body'], 'login_csrf_token');
+        $login = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $lCsrf, 'platform_password' => $adminPass], $ac);
+        $sCsrf = extract_input($login['body'], 'csrf_token');
+
+        $create = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token' => $sCsrf,
+            'setup_action' => 'instantiate_tenant',
+            'election_mode' => 'standalone',
+            'org_name' => 'Nakuru Golf Club',
+            'tenant_slug' => 'nakuru-golf',
+            'short_code' => 'NGC',
+            'election_title' => 'Club Captain Election',
+            'tagline' => 'Official Electronic Voting Portal',
+            'primary_color' => '#14532d',
+            'accent_color' => '#ca8a04',
+            'timezone' => 'Africa/Nairobi',
+            'polls_open_at' => '2026-01-01T08:00',
+            'tally_reveal_delay_min' => '0',
+            'polls_status_override' => 'open',
+            'quorum_preset' => 'none',
+            'registrar_pin' => 'NGC-PIN-888',
+            'enable_runoffs' => '1',
+            'mod_nominees' => '1',
+            'mod_register' => '1',
+            'mod_safeguards' => '1',
+            'mod_practice' => '1',
+            'voter_csv_text' => "Name,Email,Phone,Group,Eligible\nDaniel Kip,d@ngc.org,+254700201,Member,Y\nLucy Wairimu,l@ngc.org,+254700202,Member,Y",
+            'positions' => [
+                0 => [
+                    'title' => 'Club Captain',
+                    'seats' => '1',
+                    'min' => '1',
+                    'max' => '1',
+                    'candidates' => [
+                        0 => ['name' => 'George Mburu'],
+                        1 => ['name' => 'Mercy Chebet'],
+                    ],
+                ],
+            ],
+        ], $ac);
+        assert_ok($create['status'] === 303 && $create['location'] === '/setup', 'Standalone org instantiated cleanly');
+
+        // Sign into /nakuru-golf/results as RO (clean cookie jar)
+        $roC = [];
+        $rGet = http_req('GET', "{$baseUrl}/nakuru-golf/results", [], $roC);
+        $rLoginCsrf = extract_input($rGet['body'], 'login_csrf_token');
+        $rDash = http_req('POST', "{$baseUrl}/nakuru-golf/results", ['login_csrf_token' => $rLoginCsrf, 'pin' => 'NGC-PIN-888'], $roC);
+        assert_ok($rDash['status'] === 200 && str_contains($rDash['body'], 'Standalone Election'), 'Standalone badge displayed on RO dashboard');
+        assert_ok(str_contains($rDash['body'], 'Remaining Voters'), 'Remaining Voters KPI card shown when quorum disabled in standalone mode');
+        assert_ok(!str_contains($rDash['body'], 'attendance-status-select'), 'Attendance dropdown omitted in standalone mode');
+
+        // Turnout CSV omits Attendance Status / Proxy Holder columns
+        $csv = http_req('GET', "{$baseUrl}/nakuru-golf/results?export=quorum", [], $roC);
+        assert_ok($csv['status'] === 200 && str_contains($csv['body'], 'Accredited Voter Turnout Register'), 'Standalone Turnout CSV downloaded');
+        assert_ok(!str_contains($csv['body'], 'Attendance Status') && !str_contains($csv['body'], 'Proxy Holder'), 'Standalone Turnout CSV omits AGM attendance columns');
+
+        // Direct set_attendance POST rejected with 422 JSON in standalone mode
+        $rCsrf = extract_input($rDash['body'], 'csrf_token');
+        $badAtt = http_req('POST', "{$baseUrl}/nakuru-golf/results", [
+            'csrf_token' => $rCsrf,
+            'action' => 'set_attendance',
+            'voter_id' => '1',
+            'status' => 'Present',
+        ], $roC, ['X-Requested-With: XMLHttpRequest', 'Accept: application/json']);
+        assert_ok($badAtt['status'] === 422, 'set_attendance rejected with 422 in standalone mode');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

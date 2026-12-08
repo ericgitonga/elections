@@ -2,6 +2,17 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Standalone vs. AGM Election Decoupling** (#24, #26, #27): Added a top-of-wizard election conduct selector in `/setup` Step 1 (`Standalone Election` vs. `Part of an AGM / General Meeting`), persisted as `governance.electionMode` (`standalone` | `agm`, defaulting to `agm` for backward compatibility). Standalone instances omit AGM attendance/proxy columns, skip automatic portal check-in, keep optional early voting decoupled from `Apology` status, evaluate optional quorum strictly by ballots cast (or show `Remaining Voters` when no quorum gate is configured), and export a clean `Voter Turnout CSV`.
+- **In-Place RO Roster Updates Without Scroll Jump** (#22): Updated `src/Pages/results.php` and `assets/js/results.js` so changing a member's attendance status (`Present` / `Proxy` / `Apology` / `Pending`) or toggling `Allow Early` / `Revoke Early` saves asynchronously via strict-CSP `fetch()`, updating the voter row, live quorum KPI card, and Close Polls button in place with a fixed bottom-right toast while keeping `window.scrollY` at the exact spot (with `#voter-row-<id>` anchor fallback when JS is unavailable).
+- **Mobile-Responsive Zero-Horizontal-Scroll Voter Roster** (#23): Replaced horizontal table overflow on `/results` below `700px` with a compact CSS Grid voter card layout displaying Member, Group, Ballot Status, Attendance (+ Proxy holder in AGM mode), and Early Vote controls simultaneously within the viewport width.
+
+### Security
+- **Super-Admin-Only Portal Telemetry** (#25): Added `ee_is_super_admin_session()` in `bootstrap.php`, restricted `src/Pages/telemetry.php` (HTML dashboard and `?export=traffic` CSV) exclusively to Platform Super-Admin sessions (returning HTTP `403 Forbidden` to Returning Officers, Client Organizers, and anonymous visitors), hid the `Telemetry` toolbar button on `/results` for non-super-admins, and added a Super-Admin-only `Telemetry` link per tenant in `/setup`.
+- Expanded unit (`tests/test_voting.php`), HTTP security (`tests/test_http_security.php`), and Playwright mobile/desktop E2E (`tests/test_browsers.py`) coverage across all new features.
+
 ## [0.2.2] - 2026-12-07
 
 ### Fixed

@@ -490,6 +490,92 @@ PHP;
         assert_eq('PROD_OK', $out, 'Both sandbox and open-immediately orgs instantiate cleanly under APP_ENV=production');
     });
 
+    // 13. Standalone vs AGM election mode decoupling
+    test_case('Standalone vs AGM election mode decoupling (attendance, early voting & turnout quorum)', function () {
+        $csv = "Name,Email,Phone,Group,Eligible\nVoter A,a@standalone.org,+254700101,Member,Y\nVoter B,b@standalone.org,+254700102,Member,Y\n";
+        $standalonePayload = [
+            'tenantId' => 'standalone-guild',
+            'organization' => [
+                'name' => 'Standalone Guild',
+                'shortCode' => 'STG',
+                'electionTitle' => 'Board Election',
+            ],
+            'schedule' => [
+                'pollsOpenAt' => date('c', time() - 3600),
+                'tallyRevealDelaySeconds' => 0,
+                'statusOverride' => 'open',
+            ],
+            'governance' => [
+                'electionMode' => 'standalone',
+                'quorumEnabled' => true,
+                'quorumNumerator' => 1,
+                'quorumDenominator' => 2,
+                'allowEarlyVoting' => true,
+                'enableRunoffs' => true,
+            ],
+            'positions' => [
+                [
+                    'id' => 'president',
+                    'title' => 'President',
+                    'seats' => 1,
+                    'minSelections' => 1,
+                    'maxSelections' => 1,
+                    'candidates' => [
+                        ['name' => 'Alice M'],
+                        ['name' => 'Brian K'],
+                    ],
+                ],
+            ],
+        ];
+
+        $created = TenantManager::instantiateTenant($standalonePayload, 'STG-PIN-1234', $csv, 'https://elections.test');
+        $tenant = $created['tenant'];
+        assert_true($tenant->isStandaloneMode() && !$tenant->isAgmMode(), 'Tenant configured in standalone mode');
+        assert_eq('Official Electronic Voting Portal', $tenant->tagline, 'Standalone mode defaults to non-AGM tagline');
+
+        $engine = new VoteEngine($tenant);
+        $quorum = $engine->getQuorumStats();
+        assert_eq('standalone', $quorum['election_mode'], 'Quorum stats reports standalone mode');
+        $firstVoterId = (int)$quorum['roster'][0]['id'];
+
+        // recordCheckIn is a no-op in standalone mode
+        assert_true($engine->recordCheckIn($firstVoterId) === false, 'recordCheckIn skipped in standalone mode');
+        $afterCheckIn = $engine->getQuorumStats();
+        assert_eq(0, $afterCheckIn['present_live_count'], 'Standalone check-in does not mark voter Present');
+
+        // setAttendanceStatus throws ElectionRuleException in standalone mode
+        $attendanceBlocked = false;
+        try {
+            $engine->setAttendanceStatus($firstVoterId, 'Present');
+        } catch (ElectionRuleException $e) {
+            $attendanceBlocked = str_contains($e->getMessage(), 'standalone');
+        }
+        assert_true($attendanceBlocked, 'setAttendanceStatus rejected in standalone mode');
+
+        // Early voting in standalone mode does NOT alter attendance_status to Apology
+        assert_true($engine->setEarlyVoteAllowed($firstVoterId, true) === true, 'Early vote allowed in standalone mode');
+        $afterEarly = $engine->getQuorumStats();
+        assert_eq('Pending', (string)$afterEarly['roster'][0]['attendance_status'], 'Standalone early voting does not mark Apology');
+        assert_eq(1, (int)$afterEarly['roster'][0]['early_vote_allowed'], 'Standalone early_vote_allowed persisted');
+
+        // Poll closure enforces turnout quorum strictly by ballots_cast
+        $turnoutBlocked = false;
+        try {
+            $engine->setPollsClosed(true, true, false);
+        } catch (ElectionRuleException $e) {
+            $turnoutBlocked = str_contains($e->getMessage(), 'turnout quorum');
+        }
+        assert_true($turnoutBlocked, 'Standalone quorum gate blocks closure until ballots cast meet threshold');
+
+        // Cast 1 of 2 ballots (50% >= 1/2) -> closure succeeds
+        $token1 = $created['dispatch_rows'][0]['access_code'];
+        $cast = $engine->castBallot($token1, ['president' => ['Alice M']], false);
+        assert_true(!empty($cast['success']), 'Standalone voter cast ballot');
+        assert_true($engine->setPollsClosed(true, true, false) === true, 'Standalone polls close once turnout quorum met');
+
+        TenantManager::purgeTenant('standalone-guild');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

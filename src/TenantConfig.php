@@ -53,6 +53,9 @@ class TenantConfig {
     public string $pollsStatusOverride;
 
     // Governance & quorum
+    public const ELECTION_MODES = ['agm', 'standalone'];
+
+    public string $electionMode;
     public bool $quorumEnabled;
     public int $quorumNumerator;
     public int $quorumDenominator;
@@ -156,10 +159,15 @@ class TenantConfig {
         $cfg->paymentReference = trim((string)($billing['paymentReference'] ?? ''));
         $cfg->paymentVerifiedAt = trim((string)($billing['verifiedAt'] ?? ''));
 
+        $gov = is_array($data['governance'] ?? null) ? $data['governance'] : [];
+        $rawMode = strtolower(trim((string)($gov['electionMode'] ?? 'agm')));
+        $cfg->electionMode = in_array($rawMode, self::ELECTION_MODES, true) ? $rawMode : 'agm';
+
         $org = is_array($data['organization'] ?? null) ? $data['organization'] : [];
         $cfg->orgName = trim((string)($org['name'] ?? 'Societies Elections Demo')) ?: 'Societies Elections Demo';
         $cfg->shortCode = self::sanitizeShortCode((string)($org['shortCode'] ?? ($isDemo ? 'DEMO' : 'VOTE')), $isDemo ? 'DEMO' : 'VOTE');
-        $cfg->tagline = trim((string)($org['tagline'] ?? 'Annual General Meeting & Elections')) ?: 'Annual General Meeting & Elections';
+        $defaultTagline = $cfg->electionMode === 'standalone' ? 'Official Electronic Voting Portal' : 'Annual General Meeting & Elections';
+        $cfg->tagline = trim((string)($org['tagline'] ?? $defaultTagline)) ?: $defaultTagline;
         $cfg->electionTitle = trim((string)($org['electionTitle'] ?? 'Executive & Committee Elections')) ?: 'Executive & Committee Elections';
         $cfg->logoUrl = trim((string)($org['logoUrl'] ?? ''));
         $cfg->crestIcon = trim((string)($org['crestIcon'] ?? '&#9878;')) ?: '&#9878;';
@@ -204,7 +212,6 @@ class TenantConfig {
         $cfg->pollsStatusOverride = trim((string)($sched['statusOverride'] ?? ''));
 
         // Governance
-        $gov = is_array($data['governance'] ?? null) ? $data['governance'] : [];
         $cfg->quorumEnabled = array_key_exists('quorumEnabled', $gov) ? (bool)$gov['quorumEnabled'] : true;
         $num = max(1, (int)($gov['quorumNumerator'] ?? 2));
         $den = max(1, (int)($gov['quorumDenominator'] ?? 3));
@@ -215,10 +222,13 @@ class TenantConfig {
         $cfg->quorumNumerator = $num;
         $cfg->quorumDenominator = $den;
         $cfg->quorumThresholdPercent = round(($num / $den) * 100, 1);
-        $cfg->quorumRuleLabel = trim((string)($gov['quorumRuleLabel'] ?? sprintf('%d/%d of registered voting members', $num, $den)));
-        $cfg->allowEarlyVoting = array_key_exists('allowEarlyVoting', $gov) ? (bool)$gov['allowEarlyVoting'] : true;
+        $defaultQuorumLabel = $cfg->electionMode === 'standalone'
+            ? sprintf('%d/%d minimum voter turnout', $num, $den)
+            : sprintf('%d/%d of registered voting members', $num, $den);
+        $cfg->quorumRuleLabel = trim((string)($gov['quorumRuleLabel'] ?? $defaultQuorumLabel));
+        $cfg->allowEarlyVoting = array_key_exists('allowEarlyVoting', $gov) ? (bool)$gov['allowEarlyVoting'] : ($cfg->electionMode === 'agm');
         $cfg->enableRunoffs = array_key_exists('enableRunoffs', $gov) ? (bool)$gov['enableRunoffs'] : true;
-        $cfg->verifiedMeetingQuorum = is_array($gov['verifiedMeetingQuorum'] ?? null) ? $gov['verifiedMeetingQuorum'] : null;
+        $cfg->verifiedMeetingQuorum = ($cfg->electionMode === 'agm' && is_array($gov['verifiedMeetingQuorum'] ?? null)) ? $gov['verifiedMeetingQuorum'] : null;
 
         // Modules
         $mods = is_array($data['modules'] ?? null) ? $data['modules'] : [];
@@ -351,6 +361,14 @@ class TenantConfig {
 
     public function isLiveProduction(): bool {
         return !$this->isDemo && $this->billingStatus === 'active';
+    }
+
+    public function isAgmMode(): bool {
+        return $this->electionMode === 'agm';
+    }
+
+    public function isStandaloneMode(): bool {
+        return $this->electionMode === 'standalone';
     }
 
     public function isPollsOpenBySchedule(bool $isPractice = false): bool {

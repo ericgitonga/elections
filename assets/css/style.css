@@ -1732,3 +1732,309 @@ body {
 .password-toggle-btn:hover {
     background: #e2e8f0;
 }
+
+/* Setup Wizard: Election Conduct Format Picker (Standalone vs AGM) */
+.election-mode-picker {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+}
+.election-mode-option {
+    display: flex !important;
+    align-items: flex-start;
+    gap: 0.65rem;
+    padding: 0.85rem 0.95rem;
+    border: 2px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: #ffffff;
+    cursor: pointer;
+    margin-bottom: 0 !important;
+    transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+.election-mode-option:hover {
+    border-color: var(--brand-primary-light);
+}
+.election-mode-option.selected,
+.election-mode-option:has(input:checked) {
+    border-color: var(--brand-primary);
+    background: var(--brand-accent-subtle);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.election-mode-option input[type="radio"] {
+    margin-top: 0.2rem;
+    flex-shrink: 0;
+    accent-color: var(--brand-primary);
+}
+.election-mode-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+}
+.election-mode-copy strong {
+    font-size: 0.92rem;
+    color: var(--brand-primary-dark);
+}
+.election-mode-copy span {
+    font-size: 0.8rem;
+    font-weight: 400;
+    color: var(--text-secondary);
+    line-height: 1.4;
+}
+@media (max-width: 640px) {
+    .election-mode-picker {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Returning Officer Electorate & Attendance Roster (Desktop Table + Zero-Horizontal-Scroll Mobile Cards) */
+.roster-table-wrap {
+    overflow-x: auto;
+}
+.roster-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+}
+.roster-table th {
+    text-align: left;
+    padding: 0.55rem;
+    font-weight: 700;
+    color: var(--brand-primary-dark);
+    border-bottom: 1px solid var(--border-color);
+}
+.roster-table td.roster-cell {
+    padding: 0.55rem;
+    vertical-align: middle;
+}
+.roster-row {
+    border-top: 1px solid var(--border-color);
+    transition: background-color 0.25s ease, opacity 0.15s ease;
+}
+.roster-row.roster-row-saving {
+    opacity: 0.65;
+}
+.roster-row.roster-row-saved {
+    animation: rosterRowFlash 1.1s ease-out;
+}
+@keyframes rosterRowFlash {
+    0% { background-color: #dcfce7; }
+    100% { background-color: transparent; }
+}
+.roster-member-name {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+.roster-cell-group {
+    color: var(--text-secondary);
+}
+.roster-attendance-form,
+.roster-early-form {
+    display: inline-block;
+    margin: 0;
+}
+.attendance-status-select {
+    padding: 0.28rem 0.5rem;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: #ffffff;
+    font-size: 0.84rem;
+    color: var(--text-primary);
+}
+.roster-proxy-note {
+    display: inline-block;
+    margin-left: 0.35rem;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    word-break: break-word;
+}
+.roster-ballot-voted {
+    color: var(--success);
+    font-weight: 600;
+    white-space: nowrap;
+}
+.roster-ballot-pending {
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.roster-early-btn {
+    padding: 0.26rem 0.6rem;
+    font-size: 0.78rem;
+    white-space: nowrap;
+}
+.roster-early-btn.is-early-allowed {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: #f59e0b;
+}
+.roster-early-na {
+    color: var(--text-muted);
+}
+
+@media (max-width: 700px) {
+    .roster-card {
+        padding: 1rem;
+    }
+    .roster-table-wrap {
+        overflow-x: visible;
+    }
+    .roster-table,
+    .roster-table tbody {
+        display: block;
+        width: 100%;
+    }
+    .roster-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+    }
+    .roster-table tr.roster-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            "member ballot"
+            "group ballot"
+            "attendance early";
+        gap: 0.35rem 0.6rem;
+        align-items: center;
+        padding: 0.7rem 0.75rem;
+        margin-bottom: 0.6rem;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-sm);
+        background: #ffffff;
+    }
+    .roster-table.mode-standalone tr.roster-row {
+        grid-template-areas:
+            "member ballot"
+            "group ballot"
+            "early early";
+    }
+    .roster-table.no-early-col tr.roster-row {
+        grid-template-areas:
+            "member ballot"
+            "group ballot"
+            "attendance attendance";
+    }
+    .roster-table.mode-standalone.no-early-col tr.roster-row {
+        grid-template-areas:
+            "member ballot"
+            "group ballot";
+    }
+    .roster-table td.roster-cell {
+        display: block;
+        padding: 0;
+        min-width: 0;
+    }
+    .roster-cell-member {
+        grid-area: member;
+        font-size: 0.94rem;
+        line-height: 1.25;
+        word-break: break-word;
+    }
+    .roster-cell-group {
+        grid-area: group;
+        font-size: 0.78rem;
+        line-height: 1.25;
+    }
+    .roster-cell-ballot {
+        grid-area: ballot;
+        justify-self: end;
+        align-self: start;
+        font-size: 0.78rem;
+    }
+    .roster-cell-attendance {
+        grid-area: attendance;
+        align-self: start;
+        margin-top: 0.25rem;
+        padding-top: 0.45rem !important;
+        border-top: 1px dashed var(--border-color);
+    }
+    .roster-cell-attendance::before {
+        content: attr(data-label);
+        display: block;
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        margin-bottom: 0.2rem;
+    }
+    .roster-cell-attendance .roster-attendance-form {
+        display: block;
+    }
+    .roster-cell-attendance .attendance-status-select {
+        width: 100%;
+        max-width: 100%;
+        min-height: 36px;
+        font-size: 0.85rem;
+    }
+    .roster-cell-attendance .roster-proxy-note {
+        display: block;
+        margin-left: 0;
+        margin-top: 0.25rem;
+    }
+    .roster-cell-early {
+        grid-area: early;
+        justify-self: end;
+        align-self: start;
+        margin-top: 0.25rem;
+        padding-top: 0.45rem !important;
+        border-top: 1px dashed var(--border-color);
+    }
+    .roster-table.mode-standalone .roster-cell-early {
+        justify-self: start;
+        width: 100%;
+    }
+    .roster-cell-early::before {
+        content: attr(data-label);
+        display: block;
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        margin-bottom: 0.2rem;
+        text-align: right;
+    }
+    .roster-table.mode-standalone .roster-cell-early::before {
+        text-align: left;
+    }
+    .roster-cell-early .roster-early-btn {
+        min-height: 36px;
+        padding: 0.35rem 0.7rem;
+        font-size: 0.8rem;
+    }
+}
+
+/* Fixed non-intrusive toast for in-place RO roster updates (zero layout/scroll shift) */
+.ro-toast {
+    position: fixed;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 1200;
+    max-width: calc(100vw - 2rem);
+    padding: 0.65rem 1rem;
+    border-radius: var(--radius-sm);
+    background: #14532d;
+    color: #ffffff;
+    font-size: 0.86rem;
+    font-weight: 600;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.22);
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    pointer-events: none;
+}
+.ro-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+}
+.ro-toast.ro-toast-error {
+    background: #991b1b;
+}

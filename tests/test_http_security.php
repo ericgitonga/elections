@@ -572,6 +572,40 @@ try {
         assert_ok($badAtt['status'] === 422, 'set_attendance rejected with 422 in standalone mode');
     });
 
+    // 8. Pre-filled prefix & segmented access code POST (with & without JS)
+    http_test('Pre-filled prefix access code form & server-side segment assembly', function () use ($baseUrl) {
+        $c = [];
+        $portal = http_req('GET', "{$baseUrl}/", [], $c);
+        assert_ok($portal['status'] === 200, 'Voter portal loads 200');
+        assert_ok(str_contains($portal['body'], 'data-token-prefix="DEMO"'), 'Demo portal pre-fills DEMO prefix');
+        assert_ok(str_contains($portal['body'], 'name="token_part1"') && str_contains($portal['body'], 'name="token_part2"'), 'Segmented code inputs rendered');
+        $csrf = extract_input($portal['body'], 'csrf_token');
+        assert_ok($csrf !== '', 'Entry CSRF token present');
+
+        // Simulate no-JS submit where hidden token is blank and only part1/part2 are posted
+        $unlock = http_req('POST', "{$baseUrl}/", [
+            'csrf_token'  => $csrf,
+            'token'       => '',
+            'token_part1' => 'votr',
+            'token_part2' => '0006',
+        ], $c);
+        assert_ok($unlock['status'] === 200 && str_contains($unlock['body'], 'Secret Ballot Active'), 'Server-side segment assembly unlocks ballot without JS');
+
+        // Backward compatibility: direct full token POST without part1/part2 still works
+        $c2 = [];
+        $portal2 = http_req('GET', "{$baseUrl}/", [], $c2);
+        $csrf2 = extract_input($portal2['body'], 'csrf_token');
+        $unlockLegacy = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => $csrf2,
+            'token'      => 'DEMO-VOTR-0007',
+        ], $c2);
+        assert_ok($unlockLegacy['status'] === 200 && str_contains($unlockLegacy['body'], 'Secret Ballot Active'), 'Direct full token POST remains supported');
+
+        // Custom org tenant pre-fills its own shortCode prefix (NGC for Nakuru Golf Club)
+        $ngcPortal = http_req('GET', "{$baseUrl}/nakuru-golf/", [], $c2);
+        assert_ok($ngcPortal['status'] === 200 && str_contains($ngcPortal['body'], 'data-token-prefix="NGC"'), 'Custom tenant portal pre-fills its own shortCode prefix');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

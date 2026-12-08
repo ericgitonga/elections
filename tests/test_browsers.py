@@ -46,7 +46,14 @@ def wait_for_server(port: int, timeout: float = 10.0) -> None:
 def cast_demo_ballot(page, base_url: str, token: str, chair_name: str, comm_names: list[str], manual_entry: bool = False) -> str:
     if manual_entry:
         page.goto(f"{base_url}/", wait_until="domcontentloaded")
-        page.fill("#token-input", token)
+        assert page.inner_text(".token-code-prefix").strip() == "DEMO", "Expected DEMO prefix pre-filled"
+        assert page.locator(".token-code-dash").count() == 2, "Expected two pre-filled dashes"
+        short_code = token[len("DEMO-"):].replace("-", "") if token.startswith("DEMO-") else token.replace("-", "")
+        page.click("#token-part-1")
+        page.keyboard.type(short_code.lower())
+        assert page.input_value("#token-part-1") == short_code[:4].upper(), "Part 1 should auto-uppercase first 4 chars"
+        assert page.input_value("#token-part-2") == short_code[4:].upper(), "Auto-advance should populate Part 2"
+        assert page.input_value("#token-input") == f"DEMO-{short_code[:4].upper()}-{short_code[4:].upper()}"
         page.click("form.token-form button[type='submit']")
     else:
         page.goto(f"{base_url}/?token={token}", wait_until="domcontentloaded")
@@ -103,10 +110,33 @@ def main() -> int:
             ctx.close()
             print("PASSED")
 
-            # 2. Chromium Mobile (390x844): Manual code entry + double-vote block
-            print("[E2E 2] Chromium Mobile (390x844) — Manual entry & double-vote block... ", end="", flush=True)
+            # 2. Chromium Mobile (390x844): Pre-filled prefix UX, paste/backspace, manual code entry & double-vote block
+            print("[E2E 2] Chromium Mobile (390x844) — Pre-filled code UX, manual entry & double-vote block... ", end="", flush=True)
             ctx = browser.new_context(viewport={"width": 390, "height": 844})
             page = ctx.new_page()
+            page.goto(f"{base_url}/", wait_until="domcontentloaded")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "Voter portal access-code form overflows horizontally on 390px mobile"
+            # Verify pasting a full code strips the pre-filled DEMO- prefix and splits across both blocks
+            page.evaluate("""() => {
+                const p1 = document.getElementById('token-part-1');
+                const dt = new DataTransfer();
+                dt.setData('text/plain', 'DEMO-VOTR-0002');
+                p1.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+            }""")
+            assert page.input_value("#token-part-1") == "VOTR"
+            assert page.input_value("#token-part-2") == "0002"
+            assert page.input_value("#token-input") == "DEMO-VOTR-0002"
+            # Verify Backspace crosses the dash cleanly back into part 1
+            page.fill("#token-part-2", "")
+            page.focus("#token-part-2")
+            page.keyboard.press("Backspace")
+            assert page.input_value("#token-part-1") == "VOT"
+            # Verify Practice Sandbox pre-fills DEMO - TEST - PREVIEW
+            page.goto(f"{base_url}/practice", wait_until="domcontentloaded")
+            assert page.inner_text(".token-code-prefix").strip() == "DEMO"
+            assert page.input_value("#token-part-1") == "TEST"
+            assert page.input_value("#token-part-2") == "PREVIEW"
+
             cast_demo_ballot(page, base_url, "DEMO-VOTR-0002", "Halima Duchamps", ["Diego Haaland"], manual_entry=True)
             page.goto(f"{base_url}/?token=DEMO-VOTR-0002", wait_until="domcontentloaded")
             assert "Ballot Already Recorded" in page.inner_text("body")
@@ -168,9 +198,10 @@ def main() -> int:
             page.click("button[type='submit']:has-text('Instantiate Election Portal')")
             page.wait_for_selector("text=Live Election Ready: Nairobi Book Club", timeout=8000)
 
-            # Verify new tenant portal renders with custom branding
+            # Verify new tenant portal renders with custom branding and pre-filled NBC prefix
             page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")
             assert "Nairobi Book Club" in page.inner_text("body")
+            assert page.inner_text(".token-code-prefix").strip() == "NBC"
             ctx.close()
             print("PASSED")
 

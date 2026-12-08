@@ -2,6 +2,12 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.3.1] - 2026-12-08
+
+### Added
+- **Pre-Filled Organization Prefix & Dashes on Voter Access Code Input** (#29): Replaced the raw single-box access code input in `src/Pages/voter_portal.php` with a segmented code field (`[ <SHORTCODE> ] - [ XXXX ] - [ XXXX ]`) styled in `assets/css/style.css` and powered by strict-CSP `assets/js/token-input.js`. Voters now see the organization prefix and both dashes already in place and only need to type their unique 8-character code, with automatic focus advancement across the dash, seamless Backspace/arrow navigation, smart paste handling (stripping an already-prefixed code if pasted), Practice/Sandbox `TEST-PREVIEW` support, and full no-JS server-side segment assembly fallback.
+- Expanded HTTP security (`tests/test_http_security.php`) and mobile/desktop Playwright E2E (`tests/test_browsers.py`) coverage for the pre-filled access code UX.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

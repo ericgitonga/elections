@@ -60,9 +60,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </section>
 
     <section style="margin-bottom: 1.25rem;">
-        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">3. Sealed Ballot Box, Quorum Enforcement &amp; Tie-Break Run-Offs</h3>
+        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">3. <?= $tenant->quorumEnabled ? 'Sealed Ballot Box, Quorum Enforcement &amp; Tie-Break Run-Offs' : 'Sealed Ballot Box &amp; Tie-Break Run-Offs' ?></h3>
         <p style="color: var(--text-secondary); line-height: 1.65;">
-            While voting is in progress, the Returning Officer can monitor live turnout and <?= $tenant->quorumEnabled ? ('constitutional quorum (' . htmlspecialchars($tenant->quorumRuleLabel) . ')') : 'participation' ?>, while candidate standings stay locked until formal poll closure. If a tie occurs across any seat cutoff, the Returning Officer can open a dedicated tie-break run-off round reusing accredited member keys without exposing primary ballots.
+            While voting is in progress, the Returning Officer can monitor live turnout<?= $tenant->quorumEnabled ? (' and ' . ($tenant->isAgmMode() ? 'constitutional quorum' : 'turnout quorum') . ' (' . htmlspecialchars($tenant->quorumRuleLabel) . ')') : ' and participation' ?>, while candidate standings stay locked until formal poll closure. If a tie occurs across any seat cutoff, the Returning Officer can open a dedicated tie-break run-off round reusing accredited member keys without exposing primary ballots.
         </p>
     </section>
 

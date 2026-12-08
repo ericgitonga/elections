@@ -126,11 +126,13 @@ class TenantManager {
                     'pollsClosed'      => $engine->isPollsFormallyClosed(),
                     'billingStatus'    => $tenant->billingStatus,
                     'isSandbox'        => $tenant->isSandbox(),
+                    'electionMode'     => $tenant->electionMode,
                     'ownerUserId'      => $tenant->ownerUserId,
                     'ownerEmail'       => $tenant->ownerEmail,
                     'paymentReference' => $tenant->paymentReference,
                     'url'              => $tenant->url(),
                     'resultsUrl'       => $tenant->url('results'),
+                    'telemetryUrl'     => $tenant->url('telemetry'),
                     'practiceUrl'      => $tenant->url('practice'),
                 ];
             } catch (\Throwable $e) {

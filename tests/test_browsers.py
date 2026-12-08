@@ -172,6 +172,126 @@ def main() -> int:
             page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")
             assert "Nairobi Book Club" in page.inner_text("body")
             ctx.close()
+            print("PASSED")
+
+            # 4b. Mobile RO Roster: zero horizontal scroll + in-place AJAX attendance/proxy/early-vote updates preserve scrollY
+            print("[E2E 4b] Chromium Mobile (390x844) — RO zero-horizontal-scroll roster & exact scroll preservation... ", end="", flush=True)
+            ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            page = ctx.new_page()
+            page.goto(f"{base_url}/results", wait_until="domcontentloaded")
+            page.fill("#ro-pin-input", "246810")
+            page.click("button:has-text('Unlock Scrutineer Dashboard')")
+            page.wait_for_selector("table.roster-table", timeout=8000)
+
+            # Telemetry link must NOT be visible to RO-only session
+            assert page.locator("a[href*='telemetry']").count() == 0, "Telemetry link leaked to RO-only session"
+
+            # Zero horizontal scroll on mobile (390px) and all pertinent cells visible inside viewport width
+            overflow_info = page.evaluate("""() => {
+                const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+                const wrap = document.querySelector('.roster-table-wrap');
+                const wrapOverflow = wrap ? (wrap.scrollWidth - wrap.clientWidth) : 0;
+                const firstRow = document.querySelector('tr.roster-row');
+                const cells = firstRow ? Array.from(firstRow.querySelectorAll('td.roster-cell')).map(td => {
+                    const r = td.getBoundingClientRect();
+                    return { label: td.getAttribute('data-label'), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) };
+                }) : [];
+                return { docOverflow, wrapOverflow, innerWidth: window.innerWidth, cells };
+            }""")
+            assert overflow_info["docOverflow"] <= 1, f"Document horizontally overflows on mobile: {overflow_info}"
+            assert overflow_info["wrapOverflow"] <= 1, f"Roster table wrapper overflows horizontally: {overflow_info}"
+            assert len(overflow_info["cells"]) == 5, f"Expected 5 pertinent cells on AGM demo row: {overflow_info['cells']}"
+            for cell in overflow_info["cells"]:
+                assert cell["left"] >= 0 and cell["right"] <= overflow_info["innerWidth"] + 1, f"Cell clips off-screen horizontally: {cell}"
+
+            # Scroll down to the bottom of the roster and update attendance + Proxy + Early Vote in place
+            target_row = page.locator("tr.roster-row").last
+            target_row.scroll_into_view_if_needed()
+            page.wait_for_timeout(150)
+            scroll_before = page.evaluate("window.scrollY")
+            assert scroll_before > 150, f"Expected scrolled position > 150px before update, got {scroll_before}"
+
+            # 1) Update attendance to Apology -> scrollY stays put & value persists
+            target_row.locator(".attendance-status-select").select_option("Apology")
+            page.wait_for_selector("#ro-toast.visible", timeout=5000)
+            assert not page.locator("#ro-toast").evaluate("el => el.classList.contains('ro-toast-error')"), "Unexpected error toast on Apology update"
+            assert target_row.locator(".attendance-status-select").input_value() == "Apology"
+            scroll_after_apology = page.evaluate("window.scrollY")
+            assert abs(scroll_after_apology - scroll_before) <= 2, f"Screen jumped after Apology update: {scroll_before} -> {scroll_after_apology}"
+
+            # 2) Update attendance to Proxy (accept prompt dialog) -> proxy badge appears & scrollY stays put
+            def accept_proxy_prompt(dialog):
+                dialog.accept("Grace Wambui")
+
+            page.once("dialog", accept_proxy_prompt)
+            target_row.locator(".attendance-status-select").select_option("Proxy")
+            page.wait_for_function(
+                "(row) => row.querySelector('.roster-proxy-note') && row.querySelector('.roster-proxy-note').textContent.includes('Grace Wambui')",
+                arg=target_row.element_handle(),
+                timeout=5000,
+            )
+            scroll_after_proxy = page.evaluate("window.scrollY")
+            assert abs(scroll_after_proxy - scroll_before) <= 2, f"Screen jumped after Proxy update: {scroll_before} -> {scroll_after_proxy}"
+
+            # 3) Approve Early Vote -> button toggles to Revoke Early & scrollY stays put
+            target_row.locator(".roster-early-btn").click()
+            page.wait_for_function(
+                "(row) => row.querySelector('.roster-early-btn') && row.querySelector('.roster-early-btn').textContent.trim() === 'Revoke Early'",
+                arg=target_row.element_handle(),
+                timeout=5000,
+            )
+            scroll_after_early = page.evaluate("window.scrollY")
+            assert abs(scroll_after_early - scroll_before) <= 2, f"Screen jumped after Early Vote toggle: {scroll_before} -> {scroll_after_early}"
+
+            ctx.close()
+            print("PASSED")
+
+            # 4c. Setup Wizard Standalone Election Mode -> decoupled RO dashboard without attendance column
+            print("[E2E 4c] /setup Standalone Election mode -> decoupled RO dashboard... ", end="", flush=True)
+            ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            page = ctx.new_page()
+            page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            page.fill("#platform-password", admin_pass)
+            page.click("div[data-auth-panel='admin'] button[type='submit']")
+            page.wait_for_selector("#setup-wizard-form", timeout=5000)
+
+            page.click("label.election-mode-option[data-mode='standalone']")
+            assert page.input_value("#election-title") == "Executive & Committee Elections"
+            page.fill("#org-name", "Kisumu Tennis Club")
+            page.fill("#tenant-slug", "kisumu-tennis")
+            page.fill("#short-code", "KTC")
+            page.click("button.wizard-next-btn[data-next='2']")
+
+            assert page.input_value("#quorum-preset") == "none", "Standalone mode should default quorum preset to none"
+            assert not page.is_checked("#allow-early-voting"), "Standalone mode should default early voting unchecked"
+            page.select_option("#polls-status-override", "open")
+            page.fill("#tally-delay", "0")
+            page.fill("#registrar-pin", "KTC-PIN-555")
+            page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nOtieno A,a@ktc.org,+254700301,Member,Y\nAchieng B,b@ktc.org,+254700302,Member,Y")
+            page.click("button.wizard-next-btn[data-next='3']")
+
+            page.fill("input[name='positions[0][candidates][0][name]']", "Victor Odhiambo")
+            page.fill("input[name='positions[0][candidates][1][name]']", "Beatrice Akinyi")
+            page.click("button.wizard-next-btn[data-next='4']")
+            assert "Standalone Election" in page.inner_text("#wizard-review-summary")
+            page.click("button[type='submit']:has-text('Instantiate Election Portal')")
+            page.wait_for_selector("text=Live Election Ready: Kisumu Tennis Club", timeout=8000)
+
+            # Super-Admin sees Telemetry action in All Organization Portals
+            assert page.locator("a[href='/kisumu-tennis/telemetry']").count() >= 1
+
+            # Open standalone RO dashboard in a fresh non-super-admin context
+            ctx.close()
+            ro_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            ro_page = ro_ctx.new_page()
+            ro_page.goto(f"{base_url}/kisumu-tennis/results", wait_until="domcontentloaded")
+            ro_page.fill("#ro-pin-input", "KTC-PIN-555")
+            ro_page.click("button:has-text('Unlock Scrutineer Dashboard')")
+            ro_page.wait_for_selector("table.roster-table.mode-standalone", timeout=8000)
+            assert ro_page.locator(".attendance-status-select").count() == 0, "Standalone RO must not render attendance dropdowns"
+            assert ro_page.locator("a[href*='telemetry']").count() == 0, "RO must not see Telemetry link"
+            assert ro_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "Standalone mobile RO overflows horizontally"
+            ro_ctx.close()
             browser.close()
             print("PASSED")
 

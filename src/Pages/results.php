@@ -83,8 +83,30 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
 }
 
 $isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false);
+$isSuperAdmin = ee_is_super_admin_session();
+$isAgmMode = $tenant->isAgmMode();
 $roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
 $canResetElection = ($tenant->isDemo || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
+
+$isAjaxRequest = (
+    strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
+    || str_contains(strtolower((string)($_SERVER['HTTP_ACCEPT'] ?? '')), 'application/json')
+);
+
+$sendJson = static function (int $statusCode, array $payload): void {
+    http_response_code($statusCode);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+};
+
+if (!$isAuthenticated && $isAjaxRequest && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['action'])) {
+    $sendJson(401, [
+        'ok'              => false,
+        'error'           => 'Your Returning Officer session expired. Please sign in again.',
+        'session_expired' => true,
+    ]);
+}
 
 $flashMsg = (string)ee_session_get($tenant->tenantId, 'ro_flash_msg', '');
 $flashErr = (string)ee_session_get($tenant->tenantId, 'ro_flash_err', '');
@@ -95,10 +117,18 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
     $action = is_string($_POST['action']) ? $_POST['action'] : '';
     $postedCsrf = (isset($_POST['csrf_token']) && is_string($_POST['csrf_token'])) ? $_POST['csrf_token'] : '';
     if ($postedCsrf === '' || !hash_equals($roCsrfToken, $postedCsrf)) {
+        if ($isAjaxRequest) {
+            $sendJson(403, ['ok' => false, 'error' => 'Security token expired. Please refresh and try again.']);
+        }
         ee_session_set($tenant->tenantId, 'ro_flash_err', 'Security token expired. Please try that action again.');
         header('Location: ' . $resultsUrl, true, 303);
         exit;
     }
+
+    $redirectAnchor = '';
+    $ajaxSuccessMsg = '';
+    $ajaxErrorMsg = '';
+    $ajaxVoterId = 0;
 
     try {
         switch ($action) {
@@ -122,24 +152,45 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             case 'reset_election':
                 $engine->resetElectionState($tenant->isDemo);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.');
+                ee_session_set(
+                    $tenant->tenantId,
+                    'ro_flash_msg',
+                    $isAgmMode
+                        ? 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.'
+                        : 'All test votes, turnout, and run-offs have been reset cleanly.'
+                );
                 break;
 
             case 'set_attendance':
                 $voterId = (int)($_POST['voter_id'] ?? 0);
+                $ajaxVoterId = $voterId;
+                $redirectAnchor = $voterId > 0 ? ('#voter-row-' . $voterId) : '';
                 $status = is_string($_POST['status'] ?? null) ? $_POST['status'] : '';
                 $proxyHolder = is_string($_POST['proxy_holder'] ?? null) ? $_POST['proxy_holder'] : null;
                 $engine->setAttendanceStatus($voterId, $status, $proxyHolder);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Member attendance updated.');
+                $ajaxSuccessMsg = 'Member attendance updated.';
+                if (!$isAjaxRequest) {
+                    ee_session_set($tenant->tenantId, 'ro_flash_msg', $ajaxSuccessMsg);
+                }
                 break;
 
             case 'toggle_early_vote':
                 $voterId = (int)($_POST['voter_id'] ?? 0);
+                $ajaxVoterId = $voterId;
+                $redirectAnchor = $voterId > 0 ? ('#voter-row-' . $voterId) : '';
                 $allow = (($_POST['allow'] ?? '0') === '1');
                 if ($engine->setEarlyVoteAllowed($voterId, $allow)) {
-                    ee_session_set($tenant->tenantId, 'ro_flash_msg', $allow ? 'Early / absentee voting unlocked for member.' : 'Early voting access revoked.');
+                    $ajaxSuccessMsg = $allow
+                        ? ($isAgmMode ? 'Early / absentee voting unlocked for member.' : 'Early voting unlocked for member.')
+                        : 'Early voting access revoked.';
+                    if (!$isAjaxRequest) {
+                        ee_session_set($tenant->tenantId, 'ro_flash_msg', $ajaxSuccessMsg);
+                    }
                 } else {
-                    ee_session_set($tenant->tenantId, 'ro_flash_err', 'Unable to update early voting permission (member may have already voted or polls are closed).');
+                    $ajaxErrorMsg = 'Unable to update early voting permission (member may have already voted or polls are closed).';
+                    if (!$isAjaxRequest) {
+                        ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+                    }
                 }
                 break;
 
@@ -162,25 +213,79 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 break;
         }
     } catch (ElectionRuleException $e) {
-        ee_session_set($tenant->tenantId, 'ro_flash_err', $e->getMessage());
+        $ajaxErrorMsg = $e->getMessage();
+        if (!$isAjaxRequest) {
+            ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+        }
     } catch (\Throwable $e) {
         error_log('RO action error: ' . $e->getMessage());
-        ee_session_set($tenant->tenantId, 'ro_flash_err', 'Action failed. Please try again.');
+        $ajaxErrorMsg = 'Action failed. Please try again.';
+        if (!$isAjaxRequest) {
+            ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+        }
     }
 
-    header('Location: ' . $resultsUrl, true, 303);
+    if ($isAjaxRequest) {
+        if ($ajaxErrorMsg !== '') {
+            $sendJson(422, ['ok' => false, 'error' => $ajaxErrorMsg]);
+        }
+        $freshQuorum = $engine->getQuorumStats();
+        $freshVerified = $isAgmMode ? $engine->getVerifiedMeetingQuorum((int)$freshQuorum['required_count']) : null;
+        $freshQuorumSatisfied = !$tenant->quorumEnabled || (
+            $freshQuorum['required_count'] <= 0
+            || $freshQuorum['ballots_cast'] >= $freshQuorum['required_count']
+            || ($isAgmMode && ($freshQuorum['deliberative_count'] >= $freshQuorum['required_count'] || $freshVerified !== null))
+        );
+        $freshPollsFormallyClosed = $engine->isPollsFormallyClosed();
+        $freshBeforeTallyReveal = (!$tenant->isDemo && EE_APP_ENV !== 'preview' && $tenant->tallyRevealDelaySeconds > 0 && time() < $tenant->tallyRevealTimestamp);
+        $freshCanClosePolls = !$freshPollsFormallyClosed && ($tenant->isDemo || EE_APP_ENV === 'preview' || (!$freshBeforeTallyReveal && $freshQuorumSatisfied));
+
+        $updatedVoter = null;
+        foreach ($freshQuorum['roster'] as $row) {
+            if ((int)$row['id'] === $ajaxVoterId) {
+                $updatedVoter = [
+                    'id'                 => (int)$row['id'],
+                    'member_name'        => (string)$row['member_name'],
+                    'attendance_status'  => (string)($row['attendance_status'] ?? 'Pending'),
+                    'proxy_holder'       => (string)($row['proxy_holder'] ?? ''),
+                    'early_vote_allowed' => !empty($row['early_vote_allowed']),
+                    'consumed'           => !empty($row['consumed']),
+                ];
+                break;
+            }
+        }
+
+        $sendJson(200, [
+            'ok'      => true,
+            'message' => $ajaxSuccessMsg !== '' ? $ajaxSuccessMsg : 'Updated.',
+            'voter'   => $updatedVoter,
+            'quorum'  => [
+                'is_agm_mode'        => $isAgmMode,
+                'quorum_enabled'     => $tenant->quorumEnabled,
+                'quorum_rule_label'  => $tenant->quorumRuleLabel,
+                'quorum_count'       => (int)$freshQuorum['quorum_count'],
+                'deliberative_count' => (int)$freshQuorum['deliberative_count'],
+                'required_count'     => (int)$freshQuorum['required_count'],
+                'ballots_cast'       => (int)$freshQuorum['ballots_cast'],
+                'total_voters'       => (int)$freshQuorum['total_voters'],
+                'quorum_satisfied'   => $freshQuorumSatisfied,
+                'can_close_polls'    => $freshCanClosePolls,
+            ],
+        ]);
+    }
+
+    header('Location: ' . $resultsUrl . $redirectAnchor, true, 303);
     exit;
 }
 
 $pollsClosed = $engine->isPollsClosed();
 $pollsFormallyClosed = $engine->isPollsFormallyClosed();
 $quorum = $isAuthenticated ? $engine->getQuorumStats() : null;
-$verifiedQuorum = $quorum ? $engine->getVerifiedMeetingQuorum((int)$quorum['required_count']) : null;
+$verifiedQuorum = ($quorum && $isAgmMode) ? $engine->getVerifiedMeetingQuorum((int)$quorum['required_count']) : null;
 $quorumSatisfied = !$tenant->quorumEnabled || ($quorum !== null && (
     $quorum['required_count'] <= 0
     || $quorum['ballots_cast'] >= $quorum['required_count']
-    || $quorum['deliberative_count'] >= $quorum['required_count']
-    || $verifiedQuorum !== null
+    || ($isAgmMode && ($quorum['deliberative_count'] >= $quorum['required_count'] || $verifiedQuorum !== null))
 ));
 
 $isBeforeTallyReveal = (!$tenant->isDemo && EE_APP_ENV !== 'preview' && $tenant->tallyRevealDelaySeconds > 0 && time() < $tenant->tallyRevealTimestamp);
@@ -227,14 +332,22 @@ if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
     if ($exportType === 'quorum') {
         $rows = $engine->getAllQuorumForExport();
         header('Content-Type: text/csv; charset=utf-8');
-        header('Content-Disposition: attachment; filename="' . $slugPrefix . '_Quorum_Register_' . date('Ymd_His') . '.csv"');
+        $fileBase = $isAgmMode ? '_Quorum_Register_' : '_Voter_Turnout_';
+        header('Content-Disposition: attachment; filename="' . $slugPrefix . $fileBase . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
-        $writeRow($out, [$tenant->orgName . ' — Quorum & Attendance Register']);
+        $writeRow($out, [$tenant->orgName . ($isAgmMode ? ' — Quorum & Attendance Register' : ' — Accredited Voter Turnout Register')]);
         $writeRow($out, ['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
         fputcsv($out, []);
-        $writeRow($out, ['ID', 'Member Name', 'Group', 'Attendance Status', 'Proxy Holder', 'Checked In At', 'Ballot Cast', 'Consumed Hour']);
-        foreach ($rows as $r) {
-            $writeRow($out, [$r['id'], $r['member_name'], $r['member_group'], $r['attendance_status'], $r['proxy_holder'] ?? '', $r['checked_in_at'] ?? '', !empty($r['consumed']) ? 'Yes' : 'No', $r['consumed_at'] ?? '']);
+        if ($isAgmMode) {
+            $writeRow($out, ['ID', 'Member Name', 'Group', 'Attendance Status', 'Proxy Holder', 'Checked In At', 'Ballot Cast', 'Consumed Hour']);
+            foreach ($rows as $r) {
+                $writeRow($out, [$r['id'], $r['member_name'], $r['member_group'], $r['attendance_status'], $r['proxy_holder'] ?? '', $r['checked_in_at'] ?? '', !empty($r['consumed']) ? 'Yes' : 'No', $r['consumed_at'] ?? '']);
+            }
+        } else {
+            $writeRow($out, ['ID', 'Member Name', 'Group', 'Ballot Cast', 'Consumed Hour']);
+            foreach ($rows as $r) {
+                $writeRow($out, [$r['id'], $r['member_name'], $r['member_group'], !empty($r['consumed']) ? 'Yes' : 'No', $r['consumed_at'] ?? '']);
+            }
         }
         fclose($out);
         exit;
@@ -332,8 +445,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <?= $pollsFormallyClosed ? '&#128274; Polls Formally Closed' : '&#128994; Polls Open' ?>
             </span>
             <button type="button" id="ro-refresh-btn" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#8635; Refresh</button>
-            <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
-            <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Quorum CSV</a>
+            <?php if ($isSuperAdmin): ?>
+                <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
+            <?php endif; ?>
+            <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; <?= $isAgmMode ? 'Quorum CSV' : 'Turnout CSV' ?></a>
             <?php if (!$isTallySealed): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Certified Results CSV</a>
             <?php endif; ?>
@@ -353,7 +468,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <?php endif; ?>
 
             <?php if ($canResetElection): ?>
-                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" data-confirm="Reset all ballots, turnout, attendance, and run-offs back to zero?" style="display:inline;">
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" data-confirm="<?= $isAgmMode ? 'Reset all ballots, turnout, attendance, and run-offs back to zero?' : 'Reset all ballots, turnout, and run-offs back to zero?' ?>" style="display:inline;">
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                     <input type="hidden" name="action" value="reset_election">
                     <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#8635; Reset Counts</button>
@@ -382,14 +497,28 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <div class="metric-value"><?= htmlspecialchars((string)$results['turnout_pct']) ?>%</div>
             <div class="metric-label">Voter Turnout</div>
         </div>
-        <div class="metric-card" style="border-left: 4px solid <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
-            <div class="metric-value" style="color: <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
-                <?= $tenant->quorumEnabled ? ((int)$quorum['deliberative_count'] . ' / ' . (int)$quorum['required_count']) : 'N/A' ?>
+        <?php if ($tenant->quorumEnabled): ?>
+            <div id="ro-quorum-card" class="metric-card" style="border-left: 4px solid <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
+                <div id="ro-quorum-value" class="metric-value" style="color: <?= $quorumSatisfied ? 'var(--success)' : 'var(--error)' ?>;">
+                    <?= (int)$quorum['quorum_count'] . ' / ' . (int)$quorum['required_count'] ?>
+                </div>
+                <div id="ro-quorum-label" class="metric-label">
+                    <?= ($isAgmMode ? ($quorumSatisfied ? 'Quorum Met' : 'Quorum Pending') : ($quorumSatisfied ? 'Turnout Quorum Met' : 'Turnout Quorum Pending')) . ' (' . htmlspecialchars($tenant->quorumRuleLabel) . ')' ?>
+                </div>
             </div>
-            <div class="metric-label">
-                <?= $tenant->quorumEnabled ? ($quorumSatisfied ? 'Quorum Met' : 'Quorum Pending') . ' (' . htmlspecialchars($tenant->quorumRuleLabel) . ')' : 'Quorum Gate Disabled' ?>
+        <?php elseif (!$isAgmMode): ?>
+            <div id="ro-quorum-card" class="metric-card">
+                <div id="ro-quorum-value" class="metric-value">
+                    <?= max(0, (int)$results['total_voters'] - (int)$results['ballots_cast']) ?>
+                </div>
+                <div id="ro-quorum-label" class="metric-label">Remaining Voters</div>
             </div>
-        </div>
+        <?php else: ?>
+            <div id="ro-quorum-card" class="metric-card" style="border-left: 4px solid var(--success);">
+                <div id="ro-quorum-value" class="metric-value" style="color: var(--success);">N/A</div>
+                <div id="ro-quorum-label" class="metric-label">Quorum Gate Disabled</div>
+            </div>
+        <?php endif; ?>
     </div>
 
     <!-- Candidate Standings (Sealed vs Revealed) -->
@@ -512,60 +641,78 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </div>
     <?php endif; ?>
 
-    <!-- Quorum, Attendance & Early Voting Roster -->
-    <div class="card" style="margin-bottom: 1.5rem;">
-        <h3 class="ballot-title" style="margin-bottom: 0.75rem;">Accredited Electorate, Attendance &amp; Early Voting</h3>
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.88rem;">
+    <!-- Electorate Roster (AGM Attendance & Early Voting, or Standalone Turnout) -->
+    <?php
+        $showEarlyVoteCol = ($tenant->allowEarlyVoting && !$pollsFormallyClosed);
+        $rosterHeading = $isAgmMode
+            ? ($showEarlyVoteCol ? 'Accredited Electorate, Attendance &amp; Early Voting' : 'Accredited Electorate &amp; Attendance')
+            : ($showEarlyVoteCol ? 'Accredited Voters &amp; Early Voting' : 'Accredited Voters &amp; Ballot Status');
+        $rosterTableClasses = 'roster-table ' . ($isAgmMode ? 'mode-agm' : 'mode-standalone') . ($showEarlyVoteCol ? ' has-early-col' : ' no-early-col');
+    ?>
+    <div class="card roster-card" style="margin-bottom: 1.5rem;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:0.5rem;margin-bottom:0.75rem;">
+            <h3 class="ballot-title" style="margin:0;"><?= $rosterHeading ?></h3>
+            <span class="status-pill" style="font-size:0.74rem;padding:0.18rem 0.55rem;background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;">
+                <?= $isAgmMode ? 'AGM / Meeting Election' : 'Standalone Election' ?>
+            </span>
+        </div>
+        <div class="roster-table-wrap">
+            <table class="<?= $rosterTableClasses ?>">
                 <thead>
                     <tr>
-                        <th style="text-align:left;padding:0.55rem;">Member</th>
-                        <th style="text-align:left;padding:0.55rem;">Group</th>
-                        <th style="text-align:left;padding:0.55rem;">Attendance</th>
-                        <th style="text-align:left;padding:0.55rem;">Ballot Status</th>
-                        <?php if ($tenant->allowEarlyVoting && !$pollsFormallyClosed): ?>
-                            <th style="text-align:left;padding:0.55rem;">Early Vote</th>
+                        <th>Member</th>
+                        <th>Group</th>
+                        <?php if ($isAgmMode): ?>
+                            <th>Attendance</th>
+                        <?php endif; ?>
+                        <th>Ballot Status</th>
+                        <?php if ($showEarlyVoteCol): ?>
+                            <th>Early Vote</th>
                         <?php endif; ?>
                     </tr>
                 </thead>
                 <tbody>
                     <?php foreach ($quorum['roster'] as $m): ?>
-                        <tr style="border-top: 1px solid var(--border-color);">
-                            <td style="padding:0.55rem;font-weight:600;"><?= htmlspecialchars($m['member_name']) ?></td>
-                            <td style="padding:0.55rem;color:var(--text-secondary);"><?= htmlspecialchars((string)$m['member_group']) ?></td>
-                            <td style="padding:0.55rem;">
-                                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
-                                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
-                                    <input type="hidden" name="action" value="set_attendance">
-                                    <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
-                                    <input type="hidden" name="proxy_holder" value="<?= htmlspecialchars((string)($m['proxy_holder'] ?? '')) ?>">
-                                    <select name="status" class="attendance-status-select" data-member-name="<?= htmlspecialchars($m['member_name']) ?>" data-current-status="<?= htmlspecialchars((string)$m['attendance_status']) ?>" style="padding:0.25rem 0.45rem;border:1px solid var(--border-color);border-radius:4px;">
-                                        <?php foreach (['Pending', 'Present', 'Proxy', 'Apology'] as $st): ?>
-                                            <option value="<?= $st ?>" <?= ($m['attendance_status'] === $st) ? 'selected' : '' ?>><?= $st ?></option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </form>
-                                <?php if (!empty($m['proxy_holder'])): ?>
-                                    <span style="font-size:0.78rem;color:var(--text-muted);">(Proxy: <?= htmlspecialchars($m['proxy_holder']) ?>)</span>
-                                <?php endif; ?>
+                        <tr id="voter-row-<?= (int)$m['id'] ?>" class="roster-row" data-voter-id="<?= (int)$m['id'] ?>">
+                            <td class="roster-cell roster-cell-member" data-label="Member">
+                                <span class="roster-member-name"><?= htmlspecialchars($m['member_name']) ?></span>
                             </td>
-                            <td style="padding:0.55rem;">
-                                <?= !empty($m['consumed']) ? '<span style="color:var(--success);font-weight:600;">&#10003; Voted</span>' : '<span style="color:var(--text-muted);">Not Yet Voted</span>' ?>
+                            <td class="roster-cell roster-cell-group" data-label="Group">
+                                <?= htmlspecialchars((string)$m['member_group']) ?>
                             </td>
-                            <?php if ($tenant->allowEarlyVoting && !$pollsFormallyClosed): ?>
-                                <td style="padding:0.55rem;">
+                            <?php if ($isAgmMode): ?>
+                                <td class="roster-cell roster-cell-attendance" data-label="Attendance">
+                                    <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" class="roster-attendance-form">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                        <input type="hidden" name="action" value="set_attendance">
+                                        <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
+                                        <input type="hidden" name="proxy_holder" value="<?= htmlspecialchars((string)($m['proxy_holder'] ?? '')) ?>">
+                                        <select name="status" class="attendance-status-select" aria-label="Attendance for <?= htmlspecialchars($m['member_name']) ?>" data-member-name="<?= htmlspecialchars($m['member_name']) ?>" data-current-status="<?= htmlspecialchars((string)$m['attendance_status']) ?>">
+                                            <?php foreach (['Pending', 'Present', 'Proxy', 'Apology'] as $st): ?>
+                                                <option value="<?= $st ?>" <?= ($m['attendance_status'] === $st) ? 'selected' : '' ?>><?= $st ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </form>
+                                    <span class="roster-proxy-note"<?= empty($m['proxy_holder']) ? ' hidden' : '' ?>><?= !empty($m['proxy_holder']) ? '(Proxy: ' . htmlspecialchars((string)$m['proxy_holder']) . ')' : '' ?></span>
+                                </td>
+                            <?php endif; ?>
+                            <td class="roster-cell roster-cell-ballot" data-label="Ballot">
+                                <?= !empty($m['consumed']) ? '<span class="roster-ballot-voted">&#10003; Voted</span>' : '<span class="roster-ballot-pending">Not Yet Voted</span>' ?>
+                            </td>
+                            <?php if ($showEarlyVoteCol): ?>
+                                <td class="roster-cell roster-cell-early" data-label="Early Vote">
                                     <?php if (empty($m['consumed'])): ?>
-                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
+                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" class="roster-early-form">
                                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                                             <input type="hidden" name="action" value="toggle_early_vote">
                                             <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
                                             <input type="hidden" name="allow" value="<?= !empty($m['early_vote_allowed']) ? '0' : '1' ?>">
-                                            <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.55rem;font-size:0.76rem;">
+                                            <button type="submit" class="btn btn-secondary roster-early-btn<?= !empty($m['early_vote_allowed']) ? ' is-early-allowed' : '' ?>">
                                                 <?= !empty($m['early_vote_allowed']) ? 'Revoke Early' : 'Allow Early' ?>
                                             </button>
                                         </form>
                                     <?php else: ?>
-                                        &mdash;
+                                        <span class="roster-early-na">&mdash;</span>
                                     <?php endif; ?>
                                 </td>
                             <?php endif; ?>
@@ -575,6 +722,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </table>
         </div>
     </div>
+
+    <div id="ro-toast" class="ro-toast" role="status" aria-live="polite" hidden></div>
 
     <!-- Close Polls Confirmation Modal -->
     <div id="close-polls-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="close-polls-title">

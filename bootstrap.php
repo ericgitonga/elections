@@ -131,6 +131,27 @@ function ee_verify_platform_admin(string $submitted): bool {
 }
 
 /**
+ * Check whether the current session belongs to an active, non-expired Platform Super-Admin.
+ */
+function ee_is_super_admin_session(int $idleTimeout = 1800, int $absTimeout = 14400): bool {
+    if (!ee_session_get('__platform__', 'setup_authenticated', false)) {
+        return false;
+    }
+    if ((string)ee_session_get('__platform__', 'setup_role', '') !== 'super_admin') {
+        return false;
+    }
+    $now = time();
+    $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
+    $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
+    if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
+        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        return false;
+    }
+    ee_session_set('__platform__', 'setup_last_activity', $now);
+    return true;
+}
+
+/**
  * Dispatch security and privacy headers across all HTML/JSON responses.
  */
 function ee_send_security_headers(bool $strictScriptCsp = false): void {

@@ -120,7 +120,7 @@ if ($token !== '' && !$tokenInvalid && !$tokenRateLimited) {
     if ($voter) {
         $ua = (isset($_SERVER['HTTP_USER_AGENT']) && is_string($_SERVER['HTTP_USER_AGENT'])) ? $_SERVER['HTTP_USER_AGENT'] : '';
         $isBot = (bool)preg_match('/(WhatsApp|facebookexternalhit|Facebot|Twitterbot|Slackbot|TelegramBot|LinkedInBot|Discordbot|Googlebot|bingbot|Applebot|Preview)/i', $ua);
-        if ($scheduleOpen && !$pollsClosed && !empty($voter['id']) && !$isBot) {
+        if ($tenant->isAgmMode() && $scheduleOpen && !$pollsClosed && !empty($voter['id']) && !$isBot) {
             $engine->recordCheckIn((int)$voter['id']);
         }
     } else {
@@ -323,7 +323,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <?php if (!empty($voter['is_test'])): ?>
                 <span class="status-pill" style="background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe;">&#129514; Simulation / Practice Mode</span>
             <?php elseif ($isApprovedEarlyVoter && !$scheduleOpen): ?>
-                <span class="status-pill status-pill-gold">&#9992; Approved Early / Absentee Ballot</span>
+                <span class="status-pill status-pill-gold">&#9992; <?= $tenant->isAgmMode() ? 'Approved Early / Absentee Ballot' : 'Approved Early Ballot' ?></span>
             <?php else: ?>
                 <span class="status-pill" style="background: var(--success-bg); color: var(--success); border: 1px solid #86efac;">&#128274; Secret Ballot Active</span>
             <?php endif; ?>

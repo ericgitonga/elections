@@ -71,7 +71,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <?php if ($tenant->quorumEnabled): ?>
         <div class="metric-card">
             <div class="metric-value"><?= (int)$quorumRequired ?></div>
-            <div class="metric-label">Quorum Target (<?= htmlspecialchars($tenant->quorumRuleLabel) ?>)</div>
+            <div class="metric-label"><?= $tenant->isAgmMode() ? 'Quorum Target' : 'Turnout Quorum Target' ?> (<?= htmlspecialchars($tenant->quorumRuleLabel) ?>)</div>
         </div>
         <?php endif; ?>
     </div>

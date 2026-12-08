@@ -2109,10 +2109,6 @@ body {
     font-weight: 400;
     letter-spacing: 0.1em;
 }
-.token-code-hint {
-    text-align: center;
-    margin-top: 0.45rem;
-}
 @media (max-width: 420px) {
     .token-code-group {
         gap: 0.3rem;

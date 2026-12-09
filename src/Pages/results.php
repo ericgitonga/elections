@@ -795,12 +795,23 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <button type="button" class="btn btn-secondary review-panel-toggle-btn" data-review-target="review-candidates-panel" style="padding:0.4rem 0.78rem;font-size:0.82rem;">&#128101; Edit Candidates</button>
                 <?php endif; ?>
                 <?php if ($tenant->isInReviewMode() && !$pollsFormallyClosed): ?>
-                    <button type="button" id="open-finalize-design-modal-btn" class="btn btn-primary" style="padding:0.42rem 0.88rem;font-size:0.82rem;background:#15803d;border-color:#15803d;">
+                    <?php $hasAllCands = $tenant->hasPopulatedCandidates(); ?>
+                    <button type="button" id="open-finalize-design-modal-btn" class="btn btn-primary" style="padding:0.42rem 0.88rem;font-size:0.82rem;background:#15803d;border-color:#15803d;" <?= $hasAllCands ? '' : 'disabled title="Complete the Nominations Process so every position has vetted candidates first"' ?>>
                         &#10003; Confirm Design &amp; Finalize Portal
                     </button>
                 <?php endif; ?>
             </div>
         </div>
+
+        <?php if ($isDesignEditable && !$tenant->hasPopulatedCandidates()): ?>
+            <div class="alert" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-top:0.85rem;margin-bottom:0;font-size:0.84rem;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.65rem;">
+                <div>
+                    <strong>Awaiting Nominees via Nominations Process:</strong>
+                    <?= htmlspecialchars(implode(', ', $tenant->positionsPendingCandidates())) ?> currently <?= count($tenant->positionsPendingCandidates()) === 1 ? 'has' : 'have' ?> no vetted candidates yet. Collect &amp; process accepted nominations to auto-populate the ballot before confirming design.
+                </div>
+                <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="btn btn-primary" style="padding:0.35rem 0.75rem;font-size:0.78rem;white-space:nowrap;">Open Nominations Console &rarr;</a>
+            </div>
+        <?php endif; ?>
 
         <?php if ($isDesignEditable): ?>
             <!-- Panel 1: Add Voter(s) -->

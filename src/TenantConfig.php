@@ -350,13 +350,17 @@ class TenantConfig {
                 ];
             }
 
+            $rawSeats = max(1, (int)($pos['seats'] ?? 1));
+            $rawMax = max(1, (int)($pos['maxSelections'] ?? $rawSeats));
             if (empty($cands)) {
-                throw new InvalidArgumentException("Position '{$posTitle}' must have at least one candidate.");
+                $seats = $rawSeats;
+                $maxSel = $rawMax;
+                $minSel = isset($pos['minSelections']) ? max(0, min($maxSel, (int)$pos['minSelections'])) : (!empty($pos['allowAbstain']) ? 0 : 1);
+            } else {
+                $maxSel = max(1, min(count($cands), $rawMax));
+                $minSel = isset($pos['minSelections']) ? max(0, min($maxSel, (int)$pos['minSelections'])) : (!empty($pos['allowAbstain']) ? 0 : 1);
+                $seats = max(1, min(count($cands), (int)($pos['seats'] ?? $maxSel)));
             }
-
-            $maxSel = max(1, min(count($cands), (int)($pos['maxSelections'] ?? ($pos['seats'] ?? 1))));
-            $minSel = isset($pos['minSelections']) ? max(0, min($maxSel, (int)$pos['minSelections'])) : (!empty($pos['allowAbstain']) ? 0 : 1);
-            $seats = max(1, min(count($cands), (int)($pos['seats'] ?? $maxSel)));
 
             $normalizedPositions[] = [
                 'id'            => $posId,
@@ -527,6 +531,36 @@ class TenantConfig {
         return count($this->positions) > 1;
     }
 
+    /**
+     * Returns true iff every configured position has at least one vetted candidate populated.
+     */
+    public function hasPopulatedCandidates(): bool {
+        if (empty($this->positions)) {
+            return false;
+        }
+        foreach ($this->positions as $pos) {
+            if (empty($pos['candidates'])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Return titles of positions still awaiting candidates from the Nominations Process.
+     *
+     * @return array<int, string>
+     */
+    public function positionsPendingCandidates(): array {
+        $pending = [];
+        foreach ($this->positions as $pos) {
+            if (empty($pos['candidates'])) {
+                $pending[] = (string)$pos['title'];
+            }
+        }
+        return $pending;
+    }
+
     public function getAllCandidates(): array {
         $out = [];
         foreach ($this->positions as $pos) {
@@ -550,7 +584,9 @@ class TenantConfig {
         $out = [];
         $offset = 0;
         foreach ($this->positions as $pos) {
-            $needed = max(2, min(count($mockSlate), count($pos['candidates'])));
+            $candCount = count($pos['candidates']);
+            $targetMockCount = $candCount > 0 ? $candCount : max((int)$pos['seats'] + 2, 3);
+            $needed = max(2, min(count($mockSlate), $targetMockCount));
             $cands = [];
             for ($i = 0; $i < $needed; $i++) {
                 $m = $mockSlate[($offset + $i) % count($mockSlate)];

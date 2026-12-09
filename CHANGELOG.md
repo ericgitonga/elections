@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.9.0] - 2026-12-09
+
+### Changed
+- **Position-Only Setup Wizard — Nominees Populated via Nominations Process** (#56):
+  - Removed manual candidate inputs from `/setup` Step 3 (`src/Pages/setup.php`, `assets/js/setup.js`), renaming Step 3 to **Election Positions** (ordered from Chairperson down to Executive Committee with the 1-click **Load Standard Slate** preset).
+  - Updated `TenantConfig` (`hasPopulatedCandidates()`, `positionsPendingCandidates()`, `getPracticePositions()`) to support newly created positions with zero initial candidates while keeping the Practice Sandbox working with mock candidates.
+  - Added clear **Nominations in Progress** callouts on `/<slug>/` (`src/Pages/voter_portal.php`), `/<slug>/nominees` (`src/Pages/nominees.php`), and `/<slug>/results` (`src/Pages/results.php`), and enforced server-side guards blocking official ballot casting (`VoteEngine::castBallot()`) and permanent design finalization (`TenantManager::finalizeTenantDesign()`) until all contested positions are populated through the Nominations Process.
+  - Expanded unit (`tests/test_voting.php`) and Playwright E2E (`tests/test_browsers.py`) test suites covering the full position-only setup → Nominations Process → auto-population → finalization workflow.
+
 ## [0.8.1] - 2026-12-09
 
 ### Added

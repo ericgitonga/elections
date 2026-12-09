@@ -53,6 +53,16 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </div>
 
         <div class="nominee-profiles-list">
+            <?php if (empty($pos['candidates'])): ?>
+                <div class="card" style="text-align:center;padding:1.4rem 1.1rem;color:var(--text-secondary);">
+                    <p style="margin:0 0 0.65rem;font-size:0.92rem;">
+                        <strong>Nominations in Progress</strong> &mdash; vetted candidates for <strong><?= htmlspecialchars($pos['title']) ?></strong> will appear here once the Electoral Committee processes accepted nominations.
+                    </p>
+                    <?php if (!empty($tenant->modules['nominations']) && ($tenant->isDemo || $tenant->isDesignEditable())): ?>
+                        <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" class="btn btn-secondary" style="padding:0.35rem 0.8rem;font-size:0.82rem;">Open Member Nomination Form &rarr;</a>
+                    <?php endif; ?>
+                </div>
+            <?php else: ?>
             <?php foreach ($pos['candidates'] as $cand): ?>
                 <article class="card nominee-profile-card" style="margin-bottom: 1rem;">
                     <div class="nominee-profile-top">
@@ -84,6 +94,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     </div>
                 </article>
             <?php endforeach; ?>
+            <?php endif; ?>
         </div>
     </section>
 <?php endforeach; ?>

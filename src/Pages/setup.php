@@ -553,7 +553,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             $rawPositions = $_POST['positions'] ?? [];
             if (!is_array($rawPositions) || empty($rawPositions)) {
-                throw new \InvalidArgumentException('Add at least one election position with candidates.');
+                throw new \InvalidArgumentException('Add at least one election position.');
             }
             $positions = [];
             foreach ($rawPositions as $pIdx => $pData) {
@@ -589,18 +589,18 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                         ];
                     }
                 }
-                if (empty($cands)) {
-                    throw new \InvalidArgumentException("Position '{$pTitle}' must include at least one candidate.");
-                }
                 $positions[] = [
                     'id'            => strtolower(preg_replace('/[^a-z0-9]+/i', '_', $pTitle)),
                     'title'         => $pTitle,
                     'description'   => $pDesc,
-                    'seats'         => min($pSeats, count($cands)),
-                    'minSelections' => min($pMin, count($cands)),
-                    'maxSelections' => min($pMax, count($cands)),
+                    'seats'         => empty($cands) ? $pSeats : min($pSeats, count($cands)),
+                    'minSelections' => empty($cands) ? min($pMin, $pMax) : min($pMin, count($cands)),
+                    'maxSelections' => empty($cands) ? $pMax : min($pMax, count($cands)),
                     'candidates'    => $cands,
                 ];
+            }
+            if (empty($positions)) {
+                throw new \InvalidArgumentException('Add at least one election position with a title.');
             }
 
             $voterCsv = trim((string)($_POST['voter_csv_text'] ?? ''));
@@ -893,15 +893,19 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     Your portal at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> is currently in <strong>Unpaid Sandbox / Demo Mode</strong>. You can preview your branding, candidates, Returning Officer dashboard, and cast unlimited test ballots using code <code><?= htmlspecialchars((string)$lastCreated['testToken']) ?></code>. Submit proof of payment in the table below to unlock official voter codes, Dispatch CSV, and Standalone ZIP export.
                 </p>
                 <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
-                    <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl'] . '?token=' . urlencode((string)$lastCreated['testToken'])) ?>" target="_blank" rel="noopener" class="btn btn-primary">Test Sandbox Ballot &rarr;</a>
+                    <a href="<?= htmlspecialchars('/' . (string)$lastCreated['slug'] . '/nominations') ?>" target="_blank" rel="noopener" class="btn btn-primary">&#128221; Committee Nominations Console &rarr;</a>
+                    <a href="<?= htmlspecialchars('/' . (string)$lastCreated['slug'] . '/nominate') ?>" target="_blank" rel="noopener" class="btn btn-secondary">Member Nomination Form</a>
+                    <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl'] . '?token=' . urlencode((string)$lastCreated['testToken'])) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Test Sandbox Ballot &rarr;</a>
                     <a href="<?= htmlspecialchars((string)$lastCreated['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Open RO Dashboard &rarr;</a>
                 </div>
             <?php else: ?>
                 <p style="color:var(--text-secondary);margin-bottom:1rem;">
-                    Instantiated LIVE at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> with <strong><?= (int)$lastCreated['votersSeeded'] ?></strong> accredited voter tokens (prefix <code><?= htmlspecialchars((string)$lastCreated['shortCode']) ?>-</code>).
+                    Instantiated LIVE at <code><?= htmlspecialchars((string)$lastCreated['portalUrl']) ?></code> with <strong><?= (int)$lastCreated['votersSeeded'] ?></strong> accredited voter tokens (prefix <code><?= htmlspecialchars((string)$lastCreated['shortCode']) ?>-</code>). Populate vetted nominees through the Nominations Process before confirming design.
                 </p>
                 <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
-                    <a href="/setup?download=dispatch_csv&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-primary">&#11015; Download Voter Dispatch CSV</a>
+                    <a href="<?= htmlspecialchars('/' . (string)$lastCreated['slug'] . '/nominations') ?>" target="_blank" rel="noopener" class="btn btn-primary">&#128221; Open Committee Nominations Console</a>
+                    <a href="<?= htmlspecialchars('/' . (string)$lastCreated['slug'] . '/nominate') ?>" target="_blank" rel="noopener" class="btn btn-secondary">Member Nomination Form</a>
+                    <a href="/setup?download=dispatch_csv&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-secondary">&#11015; Download Voter Dispatch CSV</a>
                     <a href="/setup?download=standalone_zip&amp;slug=<?= urlencode((string)$lastCreated['slug']) ?>" class="btn btn-secondary">&#128230; Export Standalone ZIP</a>
                     <a href="<?= htmlspecialchars((string)$lastCreated['portalUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">Open Voter Portal &rarr;</a>
                     <a href="<?= htmlspecialchars((string)$lastCreated['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary">RO Dashboard &rarr;</a>
@@ -924,7 +928,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
         <div class="wizard-steps-nav" role="tablist">
             <button type="button" class="wizard-step-tab active" data-step="1"><div class="wizard-step-num">Step 1</div><div>Organization Identity</div></button>
             <button type="button" class="wizard-step-tab" data-step="2"><div class="wizard-step-num">Step 2</div><div>Voter Rules &amp; Roster</div></button>
-            <button type="button" class="wizard-step-tab" data-step="3"><div class="wizard-step-num">Step 3</div><div>Ballot Builder</div></button>
+            <button type="button" class="wizard-step-tab" data-step="3"><div class="wizard-step-num">Step 3</div><div>Election Positions</div></button>
             <button type="button" class="wizard-step-tab" data-step="4"><div class="wizard-step-num">Step 4</div><div>Review &amp; Create</div></button>
         </div>
 
@@ -1110,21 +1114,25 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 
                 <div style="display:flex;justify-content:space-between;margin-top:1.25rem;">
                     <button type="button" class="btn btn-secondary wizard-prev-btn" data-prev="1">&larr; Back</button>
-                    <button type="button" class="btn btn-primary wizard-next-btn" data-next="3">Next: Ballot Builder &rarr;</button>
+                    <button type="button" class="btn btn-primary wizard-next-btn" data-next="3">Next: Election Positions &rarr;</button>
                 </div>
             </div>
 
             <!-- STEP 3 -->
             <div class="wizard-panel" data-panel="3">
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
                     <div>
-                        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);">Positions &amp; Candidates</h3>
-                        <p style="font-size:0.84rem;color:var(--text-secondary);">Add single-seat offices or multi-seat committee slates.</p>
+                        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);">Positions Being Vied For</h3>
+                        <p style="font-size:0.84rem;color:var(--text-secondary);">List all contested offices in order from Chairperson down to Executive Committee.</p>
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
                         <button type="button" id="load-exec-slate-btn" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.82rem;">Load Standard Slate (Chair &rarr; Exec Comm)</button>
                         <button type="button" id="add-position-btn" class="btn btn-secondary" style="padding:0.45rem 0.9rem;font-size:0.85rem;">+ Add Position</button>
                     </div>
+                </div>
+
+                <div class="alert" style="background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;margin-bottom:1rem;font-size:0.85rem;line-height:1.55;">
+                    <strong>Nominees Populated After Setup:</strong> You do not need to enter candidates manually here. Once this portal is created, members nominate eligible candidates in good standing via the online Nomination Form, the Electoral Committee checks <strong>Accept / Decline</strong> and uploads the nominees&rsquo; passport photos &amp; write-ups folder, and pressing <strong>Submit</strong> auto-populates the official candidates list and ballot.
                 </div>
 
                 <div id="positions-builder-container">
@@ -1142,23 +1150,6 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                             <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[0][min]" type="number" min="0" value="1"></div>
                             <div class="form-field"><label>Max Selections</label><input name="positions[0][max]" type="number" min="1" value="1"></div>
                         </div>
-                        <div class="candidates-list" data-pos-idx="0">
-                            <div class="builder-candidate-row" data-cand-idx="0">
-                                <div class="wizard-grid-2">
-                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Candidate Name *</label><input name="positions[0][candidates][0][name]" type="text" required placeholder="e.g. Jane Doe"></div>
-                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Portrait Photo (Optional)</label><input name="positions[0][candidates][0][photo]" type="file" accept="image/png,image/jpeg,image/webp"></div>
-                                </div>
-                                <div class="form-field" style="margin-bottom:0;"><label>Short Statement / Manifesto</label><textarea name="positions[0][candidates][0][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea></div>
-                            </div>
-                            <div class="builder-candidate-row" data-cand-idx="1">
-                                <div class="wizard-grid-2">
-                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Candidate Name *</label><input name="positions[0][candidates][1][name]" type="text" required placeholder="e.g. John Kamau"></div>
-                                    <div class="form-field" style="margin-bottom:0.5rem;"><label>Portrait Photo (Optional)</label><input name="positions[0][candidates][1][photo]" type="file" accept="image/png,image/jpeg,image/webp"></div>
-                                </div>
-                                <div class="form-field" style="margin-bottom:0;"><label>Short Statement / Manifesto</label><textarea name="positions[0][candidates][1][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea></div>
-                            </div>
-                        </div>
-                        <button type="button" class="btn btn-secondary add-candidate-btn" data-pos-idx="0" style="margin-top:0.75rem;padding:0.35rem 0.75rem;font-size:0.8rem;">+ Add Candidate</button>
                     </div>
                 </div>
 

@@ -7,6 +7,7 @@
 
 use ElectionEngine\VoteEngine;
 use ElectionEngine\ElectionRuleException;
+use ElectionEngine\TenantManager;
 
 ee_start_session(true);
 
@@ -353,6 +354,45 @@ if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
         exit;
     }
 
+    if ($exportType === 'dispatch') {
+        if ($tenant->isDemo) {
+            http_response_code(404);
+            exit('Voter dispatch CSV is not available for the bundled demo.');
+        }
+        if ($tenant->isSandbox()) {
+            http_response_code(403);
+            exit('Voter Codes CSV is locked while this organization is in Unpaid Sandbox mode. Activate the organization to unlock official voter codes.');
+        }
+        $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
+        $host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
+            ? $_SERVER['HTTP_HOST']
+            : 'elections.ericgitonga.com';
+        $portalOrigin = $scheme . '://' . $host;
+        $dispatchRows = TenantManager::rebuildDispatchRows($tenant, $portalOrigin);
+        if (empty($dispatchRows)) {
+            http_response_code(404);
+            exit('No voter dispatch roster found for this organization.');
+        }
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId) . '_voter_dispatch_' . date('Ymd_His') . '.csv"');
+        header('X-Content-Type-Options: nosniff');
+        $out = fopen('php://output', 'w');
+        $writeRow($out, ['Member Name', 'Email', 'Telephone', 'Group', 'Voting Eligible', 'Access Code', 'Personal Voting Link']);
+        foreach ($dispatchRows as $r) {
+            $writeRow($out, [
+                $r['member_name'] ?? '',
+                $r['email'] ?? '',
+                $r['telephone'] ?? '',
+                $r['member_group'] ?? '',
+                $r['voting_eligible'] ?? 'Yes',
+                $r['access_code'] ?? '',
+                $r['voting_link'] ?? '',
+            ]);
+        }
+        fclose($out);
+        exit;
+    }
+
     if ($exportType === 'runoff_csv') {
         $roundNum = (int)($_GET['round'] ?? 0);
         $round = $engine->getRunoffRoundByNumber($roundNum);
@@ -449,6 +489,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
             <?php endif; ?>
             <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; <?= $isAgmMode ? 'Quorum CSV' : 'Turnout CSV' ?></a>
+            <?php if (!$tenant->isDemo && !$tenant->isSandbox()): ?>
+                <a href="<?= htmlspecialchars($resultsUrl . '?export=dispatch') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Voter Codes CSV</a>
+            <?php elseif ($tenant->isSandbox()): ?>
+                <span class="status-pill" style="background:#fffbeb;color:#b45309;border:1px solid #fcd34d;font-size:0.78rem;" title="Voter codes unlock once this organization is activated to Live Production">&#128274; Voter Codes CSV (Sandbox)</span>
+            <?php endif; ?>
             <?php if (!$isTallySealed): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Certified Results CSV</a>
             <?php endif; ?>

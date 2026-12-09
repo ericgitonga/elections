@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.4.2] - 2026-12-09
+
+### Added
+- Added a **Voter Codes CSV** download (`?export=dispatch`) directly inside the instance Returning Officer / admin panel (`src/Pages/results.php`) for Live Active organizations, deterministically rebuilding access codes and personal voting links via `TenantManager::rebuildDispatchRows()` while keeping unpaid Sandbox organizations locked (`HTTP 403`).
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed

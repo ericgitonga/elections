@@ -626,6 +626,16 @@ try {
         assert_ok($csv['status'] === 200 && str_contains($csv['body'], 'Accredited Voter Turnout Register'), 'Standalone Turnout CSV downloaded');
         assert_ok(!str_contains($csv['body'], 'Attendance Status') && !str_contains($csv['body'], 'Proxy Holder'), 'Standalone Turnout CSV omits AGM attendance columns');
 
+        // Instance RO panel exposes Voter Codes CSV (?export=dispatch) for Live Active orgs
+        assert_ok(str_contains($rDash['body'], '?export=dispatch'), 'Live instance RO dashboard shows Voter Codes CSV button');
+        $roDispatch = http_req('GET', "{$baseUrl}/nakuru-golf/results?export=dispatch", [], $roC);
+        assert_ok($roDispatch['status'] === 200 && str_contains($roDispatch['body'], 'NGC-') && str_contains($roDispatch['body'], 'Personal Voting Link'), 'Instance RO downloads deterministic Voter Codes CSV');
+
+        // Unauthenticated visitor cannot download ?export=dispatch
+        $anonC = [];
+        $anonDispatch = http_req('GET', "{$baseUrl}/nakuru-golf/results?export=dispatch", [], $anonC);
+        assert_ok(!str_contains($anonDispatch['body'], 'NGC-'), 'Unauthenticated request cannot access instance Voter Codes CSV');
+
         // Direct set_attendance POST rejected with 422 JSON in standalone mode
         $rCsrf = extract_input($rDash['body'], 'csrf_token');
         $badAtt = http_req('POST', "{$baseUrl}/nakuru-golf/results", [

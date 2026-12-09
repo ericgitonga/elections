@@ -225,9 +225,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <div style="font-size: 2.75rem; color: var(--brand-primary); margin-bottom: 0.5rem;">&#128274;</div>
         <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Polls Have Formally Closed</h2>
         <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 1.5rem;">
-            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded. Official results are managed through the Returning Officer portal.
+            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded. Official results will be announced by the Electoral Committee.
         </p>
-        <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="btn btn-primary">Returning Officer Portal &rarr;</a>
+        <?php if (!empty($tenant->modules['nominees'])): ?>
+            <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
+        <?php endif; ?>
     </div>
 
 <?php elseif ($voter === null): ?>
@@ -365,7 +367,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <p style="color: var(--text-secondary); max-width: 520px; margin: 0.75rem auto 1.25rem;">
             Thank you, <strong><?= htmlspecialchars($voter['member_name']) ?></strong>. Your single-use ballot for <?= $isRunoffActive ? ('Tie-Break Run-Off Round ' . (int)$activeRunoff['round_number']) : htmlspecialchars($tenant->electionTitle) ?> has already been sealed. To protect election integrity, each voting code can be used only once.
         </p>
-        <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="btn btn-secondary">Returning Officer Portal &rarr;</a>
+        <?php if (!empty($tenant->modules['nominees'])): ?>
+            <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
+        <?php endif; ?>
     </div>
 
 <?php else: ?>

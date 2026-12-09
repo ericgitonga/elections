@@ -244,10 +244,39 @@ class Database {
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_dispatch_log_voter ON dispatch_log(voter_id, id);
+
+                CREATE TABLE IF NOT EXISTS nominations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    nominee_voter_id INTEGER NOT NULL,
+                    nominator_voter_id INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'online',
+                    submitted_at DATETIME NOT NULL,
+                    UNIQUE(position_id, nominee_voter_id, nominator_voter_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_nominations_position ON nominations(position_id);
+                CREATE INDEX IF NOT EXISTS idx_nominations_nominee ON nominations(nominee_voter_id);
+
+                CREATE TABLE IF NOT EXISTS nomination_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    nominee_voter_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    photo_url TEXT DEFAULT '',
+                    writeup_text TEXT DEFAULT '',
+                    request_sent_at DATETIME NULL,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE(position_id, nominee_voter_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_nom_decisions_pos_status ON nomination_decisions(position_id, status);
             ");
 
             $seedClosedStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
             $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);
+            $seedNomOpenStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
+            $seedNomOpenStmt->execute([':at' => date('Y-m-d H:i:s')]);
         } else {
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS voters (

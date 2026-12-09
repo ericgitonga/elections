@@ -1332,6 +1332,83 @@ class TenantManager {
     }
 
     /**
+     * Auto-populate a tenant's official candidates per position from processed & accepted nominations
+     * combined with uploaded passport photos and goals write-ups.
+     *
+     * @param array<string, array<int, array{id: string, name: string, subtitle: string, photoUrl: string, statements: array<int, string>}>> $acceptedByPosition
+     * @return array{tenant: TenantConfig, populated_positions: int, populated_candidates: int, unchanged_positions: array<int, string>}
+     */
+    public static function applyNominatedCandidatesToTenant(string $slug, array $acceptedByPosition): array {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        self::assertDesignEditable($tenant, $engine);
+
+        $rawPositions = is_array($raw['positions'] ?? null) ? $raw['positions'] : [];
+        if (empty($rawPositions)) {
+            throw new InvalidArgumentException('Organization has no configured positions to populate.');
+        }
+
+        $populatedPositions = 0;
+        $populatedCandidates = 0;
+        $unchangedPositions = [];
+        $updatedPositions = [];
+
+        foreach ($rawPositions as $idx => $pos) {
+            if (!is_array($pos)) {
+                continue;
+            }
+            $posTitle = trim((string)($pos['title'] ?? ''));
+            $posId = strtolower(preg_replace('/[^a-z0-9_]+/i', '_', trim((string)($pos['id'] ?? $posTitle))));
+            $posId = trim($posId, '_') ?: ('pos_' . ($idx + 1));
+
+            if (!empty($acceptedByPosition[$posId])) {
+                $newCands = array_values($acceptedByPosition[$posId]);
+                $candCount = count($newCands);
+                $seats = max(1, min($candCount, (int)($pos['seats'] ?? 1)));
+                $maxSel = max(1, min($candCount, (int)($pos['maxSelections'] ?? $seats)));
+                $minSel = isset($pos['minSelections']) ? max(0, min($maxSel, (int)$pos['minSelections'])) : 1;
+
+                $pos['id'] = $posId;
+                $pos['seats'] = $seats;
+                $pos['minSelections'] = $minSel;
+                $pos['maxSelections'] = $maxSel;
+                $pos['candidates'] = $newCands;
+                $populatedPositions++;
+                $populatedCandidates += $candCount;
+            } else {
+                $unchangedPositions[] = $posTitle !== '' ? $posTitle : $posId;
+            }
+            $updatedPositions[] = $pos;
+        }
+
+        if ($populatedCandidates === 0) {
+            throw new ElectionRuleException('No accepted nominations matched any election position. Accept at least one nominee before submitting.');
+        }
+
+        $raw['positions'] = $updatedPositions;
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+        Database::resetConnections();
+
+        return [
+            'tenant'               => $validated,
+            'populated_positions'  => $populatedPositions,
+            'populated_candidates' => $populatedCandidates,
+            'unchanged_positions'  => $unchangedPositions,
+        ];
+    }
+
+    /**
      * Permanently confirm and bake the portal design in stone (review -> finalized).
      * Optionally clears all rehearsal/test ballots, attendance, run-offs, and test dispatch logs before locking.
      */

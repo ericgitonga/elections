@@ -2,6 +2,18 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.7.0] - 2026-12-09
+
+### Added
+- **Integrated Nominations Workflow** (#43, #44, #45, #46, #47):
+  - Added `nominations` and `nomination_decisions` tables (`src/Database.php`, auto-migrated on existing tenant SQLite databases) and `src/NominationEngine.php` governing member-in-good-standing verification, nomination submission, Electoral Committee Accept/Decline decisions, flat & nested folder/ZIP ingestion of passport photos (`.jpg`/`.png`/`.webp`) and goals write-ups (`.txt`/`.md`/`.docx`), and final Submit auto-population into `config.json`.
+  - Built member-facing Nomination Form (`/<slug>/nominate`, `src/Pages/nominate.php`, strict-CSP `assets/js/nominations.js`) listing all positions in ballot order (Chair down to Executive Committee) with a searchable combobox dropdown of all members in good standing (narrowing live by name, with native `<select>` no-JS fallback).
+  - Built strictly Electoral Committee-only Nominations Console (`/<slug>/nominations`, `src/Pages/nominations_committee.php`) with Nomination Period Open/Close controls, Confidential Nominations Register with mutually exclusive Accept/Decline checkboxes (AJAX in-place + POST fallback), 1-click passport photo & goals write-up request emails (`Mailer::sendNomineeProfileRequest()`), folder (`webkitdirectory`) & `.zip` upload matching, and the **Submit & Auto-Populate Official Nominees List** workflow.
+  - Added a 1-click **Load Standard Slate (Chair -> Exec Comm)** preset and Nominations Module toggle in `/setup`, and expanded unit (`tests/test_voting.php`), HTTP security (`tests/test_http_security.php`), and Playwright E2E (`tests/test_browsers.py`) test suites.
+
+### Changed
+- **Returning Officer Button Isolation**: Removed `Returning Officer` and `Electoral Committee` links from regular member pages (`layout_top.php`, `voter_portal.php`, `nominate.php`, `receipt.php`) so the `Returning Officer` button is shown strictly inside the Electoral Committee Console (`/<slug>/nominations`), `/admin`, `/setup`, and the Presentation Demo toolbar.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

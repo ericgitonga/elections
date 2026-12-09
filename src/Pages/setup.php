@@ -659,11 +659,12 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'enableRunoffs'     => !empty($_POST['enable_runoffs']),
                 ],
                 'modules' => [
-                    'nominees'   => !empty($_POST['mod_nominees']),
-                    'register'   => !empty($_POST['mod_register']),
-                    'jd'         => !empty($_POST['mod_jd']),
-                    'safeguards' => !empty($_POST['mod_safeguards']),
-                    'practice'   => !empty($_POST['mod_practice']),
+                    'nominees'    => !empty($_POST['mod_nominees']),
+                    'nominations' => !empty($_POST['mod_nominations']),
+                    'register'    => !empty($_POST['mod_register']),
+                    'jd'          => !empty($_POST['mod_jd']),
+                    'safeguards'  => !empty($_POST['mod_safeguards']),
+                    'practice'    => !empty($_POST['mod_practice']),
                 ],
                 'positions' => $positions,
             ];
@@ -1090,6 +1091,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" id="allow-early-voting" name="allow_early_voting" value="1" checked> <span id="allow-early-voting-label">Early/Absentee Voting</span></label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominations" value="1" checked> Nominations Module</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1" checked> Safeguards Guide</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1" checked> Practice Sandbox</label>
@@ -1119,7 +1121,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);">Positions &amp; Candidates</h3>
                         <p style="font-size:0.84rem;color:var(--text-secondary);">Add single-seat offices or multi-seat committee slates.</p>
                     </div>
-                    <button type="button" id="add-position-btn" class="btn btn-secondary" style="padding:0.45rem 0.9rem;font-size:0.85rem;">+ Add Position</button>
+                    <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+                        <button type="button" id="load-exec-slate-btn" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.82rem;">Load Standard Slate (Chair &rarr; Exec Comm)</button>
+                        <button type="button" id="add-position-btn" class="btn btn-secondary" style="padding:0.45rem 0.9rem;font-size:0.85rem;">+ Add Position</button>
+                    </div>
                 </div>
 
                 <div id="positions-builder-container">
@@ -1244,6 +1249,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                 <td style="padding:0.55rem;text-align:right;"><?= (int)$t['votersCount'] ?> / <?= (int)$t['ballotsCast'] ?></td>
                                 <td style="padding:0.55rem;display:flex;flex-wrap:wrap;gap:0.35rem;">
                                     <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Portal</a>
+                                    <a href="<?= htmlspecialchars((string)('/' . $t['slug'] . '/nominations')) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Committee</a>
                                     <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">RO</a>
                                     <?php if ($dEditable): ?>
                                         <button type="button" class="btn btn-secondary toggle-doc-upload-btn" data-doc-target="setup-voter-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" style="padding:0.25rem 0.55rem;font-size:0.75rem;">+ Add Voters</button>

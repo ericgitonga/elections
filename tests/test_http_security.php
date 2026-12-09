@@ -1023,6 +1023,173 @@ try {
         assert_ok(str_contains($roErr['body'], 'baked in stone') && !str_contains($roErr['body'], 'sneaky@example.org'), 'Finalized portal strictly blocks post-lock voter additions');
     });
 
+    // 12. Integrated Nominations HTTP workflow, Committee-only RBAC, RO button isolation & folder ZIP auto-population
+    http_test('Integrated Nominations HTTP workflow, Committee-only RBAC, RO button isolation & ZIP auto-population', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 10);
+        $createRes = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'AGAA Nominations Test',
+            'tenant_slug'            => 'agaa-nom-http',
+            'short_code'             => 'AGAN',
+            'election_title'         => '2027 Council Elections',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'NOM-COMM-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Jane Wanjiku,jane@agan.org,Y\nPeter Otieno,peter@agan.org,Y\nMary Njeri,mary@agan.org,Y",
+            'mod_nominees'           => '1',
+            'mod_nominations'        => '1',
+            'mod_register'           => '1',
+            'mod_safeguards'         => '1',
+            'mod_practice'           => '1',
+            'positions'              => [
+                [
+                    'title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1',
+                    'candidates' => [['name' => 'Initial Placeholder']],
+                ],
+                [
+                    'title' => 'Executive Committee', 'seats' => '2', 'min' => '1', 'max' => '2',
+                    'candidates' => [['name' => 'Initial Exec 1'], ['name' => 'Initial Exec 2']],
+                ],
+            ],
+        ], $adminC);
+        assert_ok($createRes['status'] === 303, 'Created agaa-nom-http tenant with nominations enabled');
+
+        // 12a. Regular member pages must NOT expose Returning Officer button
+        $pub = [];
+        $portalHtml = http_req('GET', "{$baseUrl}/agaa-nom-http/", [], $pub);
+        assert_ok($portalHtml['status'] === 200 && !str_contains($portalHtml['body'], 'ro-trigger-btn'), 'Regular member ballot portal hides Returning Officer button');
+        $nomFormGate = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $pub);
+        assert_ok($nomFormGate['status'] === 200 && !str_contains($nomFormGate['body'], 'ro-trigger-btn') && !str_contains($nomFormGate['body'], 'Electoral Committee View'), 'Member nomination form hides Returning Officer & Committee buttons');
+
+        // 12b. Committee console (/nominations) strictly gated from anonymous visitors
+        $unauthComm = http_req('GET', "{$baseUrl}/agaa-nom-http/nominations", [], $pub);
+        assert_ok($unauthComm['status'] === 200 && str_contains($unauthComm['body'], 'Electoral Committee Sign-In') && !str_contains($unauthComm['body'], 'id="nominations-register"') && !str_contains($unauthComm['body'], 'Jane Wanjiku'), 'Anonymous visitor sees Committee Sign-In wall only');
+        $unauthCsv = http_req('GET', "{$baseUrl}/agaa-nom-http/nominations?export=accepted_csv", [], $pub);
+        assert_ok($unauthCsv['status'] === 403, 'Anonymous accepted nominees CSV export blocked with 403');
+
+        // 12c. Verified member in good standing submits online nominations via /nominate
+        $memC = [];
+        $nf1 = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $memC);
+        $nfCsrf = extract_input($nf1['body'], 'csrf_token');
+        $verRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominate", [
+            'csrf_token'        => $nfCsrf,
+            'nom_action'        => 'verify_nominator',
+            'member_credential' => 'mary@agan.org',
+        ], $memC);
+        assert_ok($verRes['status'] === 303, 'Good-standing member verified by email');
+        $nf2 = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $memC);
+        assert_ok(str_contains($nf2['body'], 'Jane Wanjiku') && str_contains($nf2['body'], 'Peter Otieno') && str_contains($nf2['body'], 'Chairperson') && str_contains($nf2['body'], 'Executive Committee'), 'Nomination form lists Chair -> Exec Comm and good-standing members');
+        $nfCsrf2 = extract_input($nf2['body'], 'csrf_token');
+
+        // Extract Jane and Peter voter IDs from the <option> tags
+        assert_ok(preg_match('/<option value="(\d+)"[^>]*>Jane Wanjiku/', $nf2['body'], $mJane) === 1, 'Jane Wanjiku option present');
+        assert_ok(preg_match('/<option value="(\d+)"[^>]*>Peter Otieno/', $nf2['body'], $mPeter) === 1, 'Peter Otieno option present');
+        $janeId = $mJane[1];
+        $peterId = $mPeter[1];
+
+        $subRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominate", [
+            'csrf_token'  => $nfCsrf2,
+            'nom_action'  => 'submit_nomination',
+            'nominations' => [
+                'chairperson'         => [$janeId],
+                'executive_committee' => [$peterId],
+            ],
+        ], $memC);
+        assert_ok($subRes['status'] === 303, 'Online nomination form submitted cleanly');
+
+        // 12d. Electoral Committee signs into /nominations -> sees Returning Officer button + Confidential Register
+        $commC = [];
+        $cGet = http_req('GET', "{$baseUrl}/agaa-nom-http/nominations", [], $commC);
+        $cLoginCsrf = extract_input($cGet['body'], 'login_csrf_token');
+        $cAuth = http_req('POST', "{$baseUrl}/agaa-nom-http/nominations", [
+            'login_csrf_token' => $cLoginCsrf,
+            'pin'              => 'NOM-COMM-2027',
+        ], $commC);
+        assert_ok($cAuth['status'] === 303, 'Electoral Committee signed in');
+        $cDash = http_req('GET', "{$baseUrl}/agaa-nom-http/nominations", [], $commC);
+        assert_ok(str_contains($cDash['body'], 'Returning Officer Dashboard') && str_contains($cDash['body'], 'ro-trigger-btn'), 'Committee Console displays Returning Officer button');
+        assert_ok(str_contains($cDash['body'], 'Jane Wanjiku') && str_contains($cDash['body'], 'Peter Otieno'), 'Submitted nominations appear in Committee Register');
+        $cCsrf = extract_input($cDash['body'], 'csrf_token');
+
+        // Mark Jane Accepted and Peter Declined
+        $accRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominations", [
+            'csrf_token'       => $cCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $janeId,
+            'decision_status'  => 'accepted',
+        ], $commC, ['X-Requested-With: XMLHttpRequest', 'Accept: application/json']);
+        assert_ok($accRes['status'] === 200 && str_contains($accRes['body'], '"ok":true'), 'Committee marked Jane Wanjiku Accepted via AJAX');
+
+        http_req('POST', "{$baseUrl}/agaa-nom-http/nominations", [
+            'csrf_token'       => $cCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => 'executive_committee',
+            'nominee_voter_id' => $peterId,
+            'decision_status'  => 'declined',
+        ], $commC, ['X-Requested-With: XMLHttpRequest', 'Accept: application/json']);
+
+        // Upload a ZIP bundle with Jane's passport photo & goals write-up
+        $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+        $tmpZip = sys_get_temp_dir() . '/http_nom_bundle_' . bin2hex(random_bytes(4)) . '.zip';
+        $zip = new ZipArchive();
+        $zip->open($tmpZip, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $zip->addFromString('AGAA_Nominees/Jane_Wanjiku.png', (string)$tinyPng);
+        $zip->addFromString('AGAA_Nominees/Jane_Wanjiku.txt', "Build an accountable alumni endowment fund.");
+        $zip->close();
+        $zipBytes = (string)file_get_contents($tmpZip);
+        @unlink($tmpZip);
+
+        $upRes = http_multipart_post(
+            "{$baseUrl}/agaa-nom-http/nominations",
+            [
+                'csrf_token'       => $cCsrf,
+                'committee_action' => 'upload_nominee_folder',
+            ],
+            [
+                'nominee_bundle_zip' => [
+                    'filename'     => 'AGAA_Nominees.zip',
+                    'content_type' => 'application/zip',
+                    'content'      => $zipBytes,
+                ],
+            ],
+            $commC
+        );
+        assert_ok($upRes['status'] === 303, 'Committee uploaded nominees ZIP folder cleanly');
+
+        // Press Submit to process online nominations + uploaded folder -> auto-populate /nominees
+        $popRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominations", [
+            'csrf_token'       => $cCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $commC);
+        assert_ok($popRes['status'] === 303, 'Committee submitted & auto-populated official nominees');
+
+        $nomineesPage = http_req('GET', "{$baseUrl}/agaa-nom-http/nominees", [], $pub);
+        assert_ok(
+            $nomineesPage['status'] === 200
+            && str_contains($nomineesPage['body'], 'Jane Wanjiku')
+            && str_contains($nomineesPage['body'], 'Build an accountable alumni endowment fund.')
+            && !str_contains($nomineesPage['body'], 'Peter Otieno')
+            && str_contains($nomineesPage['body'], '/agaa-nom-http/media/nom_'),
+            '/nominees auto-populated with accepted Jane Wanjiku, her passport photo & goals write-up (declined Peter excluded)'
+        );
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

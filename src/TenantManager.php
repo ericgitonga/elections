@@ -568,6 +568,42 @@ class TenantManager {
         return $dispatchRows;
     }
 
+    /**
+     * Build Voter Dispatch rows for either a Live Active tenant OR the Presentation Demo.
+     * Unpaid sandbox tenants remain strictly blocked.
+     *
+     * @return array<int, array<string, string>>
+     */
+    public static function buildDispatchRowsForInstance(TenantConfig $tenant, string $portalOrigin): array {
+        if ($tenant->isDemo) {
+            $portalBaseUrl = rtrim($portalOrigin, '/') . ($tenant->baseUrlPath !== '' ? $tenant->baseUrlPath : '');
+            $rows = [];
+            foreach ($tenant->demoVotersSeed as $idx => $dv) {
+                if (!is_array($dv) || empty($dv['member_name']) || empty($dv['token'])) {
+                    continue;
+                }
+                $name = (string)$dv['member_name'];
+                $token = (string)$dv['token'];
+                $email = trim((string)($dv['email'] ?? ''));
+                if ($email === '') {
+                    $slugEmail = strtolower(trim(preg_replace('/[^a-z0-9]+/i', '.', preg_replace('/\s*\(Demo\)\s*/i', '', $name)), '.'));
+                    $email = ($slugEmail !== '' ? $slugEmail : ('voter' . ($idx + 1))) . '@demo.example';
+                }
+                $rows[] = [
+                    'member_name'     => $name,
+                    'email'           => $email,
+                    'telephone'       => (string)($dv['telephone'] ?? ''),
+                    'member_group'    => (string)($dv['member_group'] ?? 'Full Member'),
+                    'voting_eligible' => !empty($dv['voting_eligible']) ? 'Yes' : 'No',
+                    'access_code'     => $token,
+                    'voting_link'     => $portalBaseUrl . '/?token=' . rawurlencode($token),
+                ];
+            }
+            return $rows;
+        }
+        return self::rebuildDispatchRows($tenant, $portalOrigin);
+    }
+
     public static function updateBillingStatus(string $slug, string $status, string $paymentRef = ''): TenantConfig {
         $slug = strtolower(trim($slug));
         if (!self::tenantExists($slug)) {

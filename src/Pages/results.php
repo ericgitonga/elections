@@ -8,6 +8,7 @@
 use ElectionEngine\VoteEngine;
 use ElectionEngine\ElectionRuleException;
 use ElectionEngine\TenantManager;
+use ElectionEngine\Mailer;
 
 ee_start_session(true);
 
@@ -111,7 +112,14 @@ if (!$isAuthenticated && $isAjaxRequest && ($_SERVER['REQUEST_METHOD'] ?? '') ==
 
 $flashMsg = (string)ee_session_get($tenant->tenantId, 'ro_flash_msg', '');
 $flashErr = (string)ee_session_get($tenant->tenantId, 'ro_flash_err', '');
-ee_session_unset($tenant->tenantId, 'ro_flash_msg', 'ro_flash_err');
+$lastEmailPreview = ee_session_get($tenant->tenantId, 'ro_last_email_preview', null);
+ee_session_unset($tenant->tenantId, 'ro_flash_msg', 'ro_flash_err', 'ro_last_email_preview');
+
+$scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
+$host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
+    ? $_SERVER['HTTP_HOST']
+    : 'elections.ericgitonga.com';
+$portalOrigin = $scheme . '://' . $host;
 
 // Handle Authenticated POST Actions
 if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['action'])) {
@@ -211,6 +219,84 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $roundId = (int)($_POST['round_id'] ?? 0);
                 $engine->closeRunoffRound($roundId);
                 ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Tie-break run-off round formally closed. Results are now unlocked.');
+                break;
+
+            case 'send_voter_email':
+                $redirectAnchor = '#voter-dispatch';
+                if ($tenant->isSandbox()) {
+                    throw new ElectionRuleException('Voter email dispatch is locked while this organization is in Unpaid Sandbox mode. Activate the organization to unlock live dispatch.');
+                }
+                $dispatchRows = TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin);
+                if (empty($dispatchRows)) {
+                    throw new ElectionRuleException('No accredited voter dispatch roster found for this organization.');
+                }
+                $qData = $engine->getQuorumStats();
+                $rosterByName = [];
+                $rosterById = [];
+                foreach ($qData['roster'] as $rm) {
+                    $rosterById[(int)$rm['id']] = $rm;
+                    $rosterByName[strtolower(trim((string)$rm['member_name']))] = $rm;
+                }
+                $existingLog = $engine->getLatestDispatchesByVoter();
+                $scope = (string)($_POST['dispatch_scope'] ?? 'single');
+                $targetVoterId = (int)($_POST['voter_id'] ?? 0);
+
+                $sentCount = 0;
+                $failCount = 0;
+                $lastPreview = null;
+                $firstError = '';
+
+                foreach ($dispatchRows as $dr) {
+                    $matched = $rosterByName[strtolower(trim((string)$dr['member_name']))] ?? null;
+                    $vid = $matched ? (int)$matched['id'] : 0;
+                    if ($scope === 'single') {
+                        if ($vid !== $targetVoterId || $targetVoterId <= 0) {
+                            continue;
+                        }
+                    } else {
+                        // Batch 'all_pending': skip already sent/simulated or already voted
+                        if ($vid > 0 && isset($existingLog[$vid]) && in_array((string)$existingLog[$vid]['status'], ['sent', 'simulated'], true)) {
+                            continue;
+                        }
+                        if ($matched && !empty($matched['consumed'])) {
+                            continue;
+                        }
+                    }
+                    $res = Mailer::sendInvitation($tenant, $dr);
+                    if ($vid > 0) {
+                        $engine->recordDispatchEvent($vid, (string)($dr['email'] ?? ''), $res['status'], $res['transport'], $res['message']);
+                    }
+                    $lastPreview = array_merge($res['preview'], [
+                        'status'    => $res['status'],
+                        'transport' => $res['transport'],
+                    ]);
+                    if ($res['ok']) {
+                        $sentCount++;
+                    } else {
+                        $failCount++;
+                        if ($firstError === '') {
+                            $firstError = $res['message'];
+                        }
+                        if ($res['status'] === 'unconfigured') {
+                            break;
+                        }
+                    }
+                    if ($scope === 'single') {
+                        break;
+                    }
+                }
+
+                if ($lastPreview !== null) {
+                    ee_session_set($tenant->tenantId, 'ro_last_email_preview', $lastPreview);
+                }
+                if ($sentCount > 0) {
+                    $verb = ($tenant->isDemo || EE_APP_ENV === 'preview') ? 'Simulated live delivery of' : 'Dispatched';
+                    ee_session_set($tenant->tenantId, 'ro_flash_msg', "{$verb} {$sentCount} voter invitation email" . ($sentCount === 1 ? '' : 's') . '. Review the live email preview below.');
+                } elseif ($firstError !== '') {
+                    ee_session_set($tenant->tenantId, 'ro_flash_err', $firstError);
+                } else {
+                    ee_session_set($tenant->tenantId, 'ro_flash_msg', 'All eligible unvoted members with email addresses have already been dispatched.');
+                }
                 break;
         }
     } catch (ElectionRuleException $e) {
@@ -355,20 +441,11 @@ if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
     }
 
     if ($exportType === 'dispatch') {
-        if ($tenant->isDemo) {
-            http_response_code(404);
-            exit('Voter dispatch CSV is not available for the bundled demo.');
-        }
         if ($tenant->isSandbox()) {
             http_response_code(403);
             exit('Voter Codes CSV is locked while this organization is in Unpaid Sandbox mode. Activate the organization to unlock official voter codes.');
         }
-        $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
-        $host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
-            ? $_SERVER['HTTP_HOST']
-            : 'elections.ericgitonga.com';
-        $portalOrigin = $scheme . '://' . $host;
-        $dispatchRows = TenantManager::rebuildDispatchRows($tenant, $portalOrigin);
+        $dispatchRows = TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin);
         if (empty($dispatchRows)) {
             http_response_code(404);
             exit('No voter dispatch roster found for this organization.');
@@ -489,10 +566,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
             <?php endif; ?>
             <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; <?= $isAgmMode ? 'Quorum CSV' : 'Turnout CSV' ?></a>
-            <?php if (!$tenant->isDemo && !$tenant->isSandbox()): ?>
+            <?php if (!$tenant->isSandbox()): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=dispatch') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Voter Codes CSV</a>
-            <?php elseif ($tenant->isSandbox()): ?>
-                <span class="status-pill" style="background:#fffbeb;color:#b45309;border:1px solid #fcd34d;font-size:0.78rem;" title="Voter codes unlock once this organization is activated to Live Production">&#128274; Voter Codes CSV (Sandbox)</span>
+                <a href="#voter-dispatch" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#9993; Email Dispatch</a>
+            <?php else: ?>
+                <span class="status-pill" style="background:#fffbeb;color:#b45309;border:1px solid #fcd34d;font-size:0.78rem;" title="Voter codes and email dispatch unlock once this organization is activated to Live Production">&#128274; Voter Codes &amp; Email (Sandbox)</span>
             <?php endif; ?>
             <?php if (!$isTallySealed): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Certified Results CSV</a>
@@ -767,6 +845,142 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </table>
         </div>
     </div>
+
+    <!-- Voter Invitation & Email Dispatch Console -->
+    <?php
+        $mailMode = Mailer::transportMode($tenant);
+        $mailModeLabel = Mailer::transportLabel($mailMode);
+        $dispatchRowsForUi = !$tenant->isSandbox() ? TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin) : [];
+        $dispatchByName = [];
+        foreach ($dispatchRowsForUi as $dr) {
+            $dispatchByName[strtolower(trim((string)$dr['member_name']))] = $dr;
+        }
+        $latestDispatches = $engine->getLatestDispatchesByVoter();
+        $emailableCount = 0;
+        $dispatchedCount = 0;
+        foreach ($quorum['roster'] as $rm) {
+            $dr = $dispatchByName[strtolower(trim((string)$rm['member_name']))] ?? null;
+            $em = trim((string)($dr['email'] ?? ($rm['email'] ?? '')));
+            if ($em !== '') {
+                $emailableCount++;
+            }
+            $log = $latestDispatches[(int)$rm['id']] ?? null;
+            if ($log && in_array((string)$log['status'], ['sent', 'simulated'], true)) {
+                $dispatchedCount++;
+            }
+        }
+    ?>
+    <section id="voter-dispatch" class="card" style="margin-bottom: 1.5rem;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:0.75rem;margin-bottom:0.85rem;">
+            <div>
+                <h3 class="ballot-title" style="margin-bottom:0.2rem;">Voter Access Codes &amp; Email Dispatch</h3>
+                <p style="font-size:0.84rem;color:var(--text-secondary);margin:0;">
+                    Plaintext voting codes are never stored on disk; they are computed on demand from the encrypted organization key and dispatched via CSV or 1-click email.
+                </p>
+            </div>
+            <span class="status-pill" style="font-size:0.74rem;padding:0.22rem 0.6rem;background:<?= $mailMode === 'locked_sandbox' ? '#fffbeb;color:#b45309;border:1px solid #fcd34d;' : ($mailMode === 'simulated' ? '#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;' : '#f0fdf4;color:#15803d;border:1px solid #86efac;') ?>">
+                <?= htmlspecialchars($mailModeLabel) ?>
+            </span>
+        </div>
+
+        <?php if ($tenant->isSandbox()): ?>
+            <div class="alert" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:0.86rem;margin:0;">
+                <strong>Locked in Unpaid Sandbox:</strong> Official Voter Codes CSV download and 1-click Email Dispatch unlock immediately once your organization is activated to Live Production. Use your sandbox code <code><?= htmlspecialchars($tenant->testVoterToken) ?></code> to rehearse voting.
+            </div>
+        <?php else: ?>
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.65rem;padding:0.75rem 0.9rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-sm);margin-bottom:1rem;">
+                <div style="font-size:0.85rem;color:var(--text-secondary);">
+                    <strong><?= $dispatchedCount ?></strong> of <strong><?= $emailableCount ?></strong> accredited voters with email dispatched
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+                    <a href="<?= htmlspecialchars($resultsUrl . '?export=dispatch') ?>" class="btn btn-secondary" style="padding:0.38rem 0.8rem;font-size:0.82rem;">&#11015; Download Voter Codes CSV</a>
+                    <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                        <input type="hidden" name="action" value="send_voter_email">
+                        <input type="hidden" name="dispatch_scope" value="all_pending">
+                        <button type="submit" class="btn btn-primary" style="padding:0.38rem 0.85rem;font-size:0.82rem;">
+                            <?= $mailMode === 'simulated' ? '&#9993; Simulate Sending All Pending' : '&#9993; Email All Pending Voters' ?>
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <?php if (is_array($lastEmailPreview) && !empty($lastEmailPreview['subject'])): ?>
+                <div class="card card-gold" style="margin-bottom:1rem;padding:1rem;background:#fffdf7;">
+                    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.6rem;">
+                        <strong style="color:var(--brand-primary-dark);font-size:0.9rem;">
+                            &#9993; <?= ($lastEmailPreview['status'] ?? '') === 'simulated' ? 'Live Demo Email Preview (Simulated Delivery)' : 'Last Dispatched Invitation Email' ?>
+                        </strong>
+                        <?php if (!empty($lastEmailPreview['voting_link'])): ?>
+                            <a href="<?= htmlspecialchars((string)$lastEmailPreview['voting_link']) ?>" target="_blank" rel="noopener" class="btn btn-primary" style="padding:0.28rem 0.7rem;font-size:0.78rem;">Open Voter&rsquo;s Personal Link &rarr;</a>
+                        <?php endif; ?>
+                    </div>
+                    <div style="font-size:0.8rem;color:var(--text-secondary);margin-bottom:0.55rem;line-height:1.5;word-break:break-word;">
+                        <div><strong>To:</strong> <?= htmlspecialchars((string)($lastEmailPreview['member_name'] ?? '')) ?> &lt;<?= htmlspecialchars((string)($lastEmailPreview['to'] ?? '')) ?>&gt;</div>
+                        <div><strong>Subject:</strong> <?= htmlspecialchars((string)($lastEmailPreview['subject'] ?? '')) ?></div>
+                        <div><strong>Access Code:</strong> <code><?= htmlspecialchars((string)($lastEmailPreview['access_code'] ?? '')) ?></code></div>
+                    </div>
+                    <pre style="margin:0;padding:0.75rem;background:#ffffff;border:1px solid var(--border-color);border-radius:6px;font-size:0.76rem;line-height:1.5;white-space:pre-wrap;word-break:break-word;color:var(--text-primary);"><?= htmlspecialchars((string)($lastEmailPreview['text'] ?? '')) ?></pre>
+                </div>
+            <?php endif; ?>
+
+            <div style="overflow-x:auto;max-width:100%;">
+                <table style="width:100%;border-collapse:collapse;font-size:0.83rem;">
+                    <thead>
+                        <tr>
+                            <th style="text-align:left;padding:0.45rem;">Member</th>
+                            <th style="text-align:left;padding:0.45rem;">Email</th>
+                            <th style="text-align:left;padding:0.45rem;">Dispatch Status</th>
+                            <th style="text-align:right;padding:0.45rem;">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($quorum['roster'] as $m): ?>
+                            <?php
+                                $vid = (int)$m['id'];
+                                $dr = $dispatchByName[strtolower(trim((string)$m['member_name']))] ?? null;
+                                $memberEmail = trim((string)($dr['email'] ?? ($m['email'] ?? '')));
+                                $dLog = $latestDispatches[$vid] ?? null;
+                                $dStatus = $dLog ? (string)$dLog['status'] : 'not_sent';
+                            ?>
+                            <tr style="border-top:1px solid var(--border-color);">
+                                <td style="padding:0.45rem;"><strong><?= htmlspecialchars((string)$m['member_name']) ?></strong></td>
+                                <td style="padding:0.45rem;color:var(--text-secondary);word-break:break-word;"><?= $memberEmail !== '' ? htmlspecialchars($memberEmail) : '<span style="color:var(--text-muted);">No email</span>' ?></td>
+                                <td style="padding:0.45rem;">
+                                    <?php if ($dStatus === 'sent'): ?>
+                                        <span style="color:#15803d;font-weight:600;">&#10003; Sent</span> <span style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars((string)$dLog['dispatched_at']) ?></span>
+                                    <?php elseif ($dStatus === 'simulated'): ?>
+                                        <span style="color:#1d4ed8;font-weight:600;">&#10003; Simulated</span> <span style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars((string)$dLog['dispatched_at']) ?></span>
+                                    <?php elseif ($dStatus === 'failed'): ?>
+                                        <span style="color:#b91c1c;font-weight:600;">Failed</span>
+                                    <?php else: ?>
+                                        <span style="color:var(--text-muted);">Not Sent</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="padding:0.45rem;text-align:right;white-space:nowrap;">
+                                    <?php if ($memberEmail !== '' && empty($m['consumed'])): ?>
+                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                            <input type="hidden" name="action" value="send_voter_email">
+                                            <input type="hidden" name="dispatch_scope" value="single">
+                                            <input type="hidden" name="voter_id" value="<?= $vid ?>">
+                                            <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.55rem;font-size:0.75rem;">
+                                                <?= in_array($dStatus, ['sent', 'simulated'], true) ? 'Resend' : ($mailMode === 'simulated' ? 'Send Demo Email' : 'Send Email') ?>
+                                            </button>
+                                        </form>
+                                    <?php elseif (!empty($m['consumed'])): ?>
+                                        <span style="font-size:0.75rem;color:var(--text-muted);">Voted</span>
+                                    <?php else: ?>
+                                        <span style="font-size:0.75rem;color:var(--text-muted);">&mdash;</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php endif; ?>
+    </section>
 
     <div id="ro-toast" class="ro-toast" role="status" aria-live="polite" hidden></div>
 

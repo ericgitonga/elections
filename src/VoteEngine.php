@@ -1530,6 +1530,10 @@ class VoteEngine {
             $this->db->exec('DELETE FROM runoff_ballot_consumption');
             $this->db->exec('DELETE FROM runoff_rounds');
             $this->db->exec('DELETE FROM audit_log');
+            try {
+                $this->db->exec('DELETE FROM dispatch_log');
+            } catch (\Throwable $ignored) {
+            }
             $this->db->exec("UPDATE voters SET consumed = 0, consumed_at = NULL, attendance_status = 'Pending', proxy_holder = NULL, checked_in = 0, checked_in_at = NULL, last_seen_at = NULL, early_vote_allowed = 0");
             $now = date('Y-m-d H:i:s');
             $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'polls_closed'");
@@ -1540,5 +1544,54 @@ class VoteEngine {
             $this->rollbackExclusiveLock($sqliteManual);
             throw $e;
         }
+    }
+
+    private function ensureDispatchLogTable(): void {
+        if ($this->tenant->dbType === 'sqlite') {
+            $this->db->exec("
+                CREATE TABLE IF NOT EXISTS dispatch_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    voter_id INTEGER NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'email',
+                    status TEXT NOT NULL DEFAULT 'simulated',
+                    transport TEXT NOT NULL DEFAULT 'demo_simulator',
+                    dispatched_at TEXT NOT NULL,
+                    note TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_dispatch_log_voter ON dispatch_log(voter_id, id);
+            ");
+        }
+    }
+
+    public function recordDispatchEvent(int $voterId, string $recipientEmail, string $status, string $transport, string $note = ''): void {
+        $this->ensureDispatchLogTable();
+        $stmt = $this->db->prepare('
+            INSERT INTO dispatch_log (voter_id, recipient_email, channel, status, transport, dispatched_at, note)
+            VALUES (:vid, :email, :ch, :st, :tr, :at, :note)
+        ');
+        $stmt->execute([
+            ':vid'   => $voterId,
+            ':email' => mb_substr(trim($recipientEmail), 0, 160),
+            ':ch'    => 'email',
+            ':st'    => mb_substr(trim($status), 0, 32),
+            ':tr'    => mb_substr(trim($transport), 0, 40),
+            ':at'    => date('Y-m-d H:i:s'),
+            ':note'  => mb_substr(trim($note), 0, 240),
+        ]);
+    }
+
+    /**
+     * Return latest dispatch log entry indexed by voter_id.
+     * @return array<int, array<string, mixed>>
+     */
+    public function getLatestDispatchesByVoter(): array {
+        $this->ensureDispatchLogTable();
+        $rows = $this->db->query('SELECT * FROM dispatch_log ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        $byVoter = [];
+        foreach ($rows as $r) {
+            $byVoter[(int)$r['voter_id']] = $r;
+        }
+        return $byVoter;
     }
 }

@@ -636,6 +636,25 @@ try {
         $anonDispatch = http_req('GET', "{$baseUrl}/nakuru-golf/results?export=dispatch", [], $anonC);
         assert_ok(!str_contains($anonDispatch['body'], 'NGC-'), 'Unauthenticated request cannot access instance Voter Codes CSV');
 
+        // Demo RO dashboard supports Voter Codes CSV & Live Simulated Email Dispatch with preview
+        $demoRoC = [];
+        $dGet = http_req('GET', "{$baseUrl}/results", [], $demoRoC);
+        $dLoginCsrf = extract_input($dGet['body'], 'login_csrf_token');
+        $dDash = http_req('POST', "{$baseUrl}/results", ['login_csrf_token' => $dLoginCsrf, 'pin' => '246810'], $demoRoC);
+        assert_ok($dDash['status'] === 200 && str_contains($dDash['body'], 'Voter Access Codes &amp; Email Dispatch'), 'Demo RO renders Voter Access Codes & Email Dispatch panel');
+        $demoCsv = http_req('GET', "{$baseUrl}/results?export=dispatch", [], $demoRoC);
+        assert_ok($demoCsv['status'] === 200 && str_contains($demoCsv['body'], 'DEMO-VOTR-0001'), 'Demo RO downloads Demo Voter Codes CSV');
+        $dCsrf = extract_input($dDash['body'], 'csrf_token');
+        $simSend = http_req('POST', "{$baseUrl}/results", [
+            'csrf_token'     => $dCsrf,
+            'action'         => 'send_voter_email',
+            'dispatch_scope' => 'single',
+            'voter_id'       => '1',
+        ], $demoRoC);
+        assert_ok($simSend['status'] === 303 && str_contains($simSend['location'], '#voter-dispatch'), 'Demo RO simulates single voter invitation email');
+        $dAfter = http_req('GET', "{$baseUrl}/results", [], $demoRoC);
+        assert_ok(str_contains($dAfter['body'], 'Live Demo Email Preview') && str_contains($dAfter['body'], 'DEMO-VOTR-0001'), 'Demo RO displays live rendered invitation email preview with access code');
+
         // Direct set_attendance POST rejected with 422 JSON in standalone mode
         $rCsrf = extract_input($rDash['body'], 'csrf_token');
         $badAtt = http_req('POST', "{$baseUrl}/nakuru-golf/results", [

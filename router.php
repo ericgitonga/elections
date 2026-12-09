@@ -30,6 +30,7 @@ require_once __DIR__ . '/src/Database.php';
 require_once __DIR__ . '/src/VoteEngine.php';
 require_once __DIR__ . '/src/TenantManager.php';
 require_once __DIR__ . '/src/PlatformAuth.php';
+require_once __DIR__ . '/src/Mailer.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;

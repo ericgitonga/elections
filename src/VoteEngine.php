@@ -378,6 +378,12 @@ class VoteEngine {
         }
 
         $positions = $isPractice ? $this->tenant->getPracticePositions() : $this->tenant->positions;
+        if (!$isPractice && !$this->tenant->hasPopulatedCandidates()) {
+            $pendingPos = implode(', ', $this->tenant->positionsPendingCandidates());
+            throw new ElectionRuleException(
+                'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
+            );
+        }
         $byPos = $this->normalizeSelectionsPayload($selectionsInput, $positions);
 
         $validatedByPos = [];

@@ -238,6 +238,23 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </div>
     </div>
 
+<?php elseif (!$isPractice && !$tenant->hasPopulatedCandidates()): ?>
+    <div class="card card-gold" style="text-align: center;">
+        <div style="font-size: 2.5rem; margin-bottom: 0.5rem;">&#128221;</div>
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Nominations in Progress</h2>
+        <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 1.25rem; line-height: 1.6;">
+            Vetted candidates for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> are currently being assembled through the official Nominations Process. Once the Electoral Committee confirms accepted nominees, the official secret ballot will open here.
+        </p>
+        <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
+            <?php if (!empty($tenant->modules['nominations'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" class="btn btn-primary">&#128221; Open Nomination Form &rarr;</a>
+            <?php endif; ?>
+            <?php if (!empty($tenant->modules['practice'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="btn btn-secondary">Try Practice Sandbox</a>
+            <?php endif; ?>
+        </div>
+    </div>
+
 <?php elseif ($voter === null): ?>
     <?php if (!$scheduleOpen && !$isPractice): ?>
         <div class="card card-gold" style="text-align: center; margin-bottom: 1.5rem;">

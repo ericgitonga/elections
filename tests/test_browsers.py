@@ -200,8 +200,8 @@ def main() -> int:
             page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nMuthoni K,m@nbc.org,+254700001,Member,Y\nJuma O,j@nbc.org,+254700002,Member,Y")
             page.click("button.wizard-next-btn[data-next='3']")
 
-            page.fill("input[name='positions[0][candidates][0][name]']", "Wambui Njoroge")
-            page.fill("input[name='positions[0][candidates][1][name]']", "Kiprono Sang")
+            # Step 3 defines positions only (zero manual candidate inputs — nominees come from Nominations Process)
+            assert page.locator("#positions-builder-container input[name*='[candidates]']").count() == 0, "Setup Step 3 must not contain manual candidate inputs"
             page.click("button.wizard-next-btn[data-next='4']")
             assert "NBC_Constitution_2026.pdf" in page.inner_text("#wizard-review-summary")
             page.click("button[type='submit']:has-text('Instantiate Election Portal')")
@@ -216,11 +216,15 @@ def main() -> int:
             page.fill("#org-search-input", "Nairobi Book")
             assert not page.is_visible("#orgs-empty-filter-msg")
 
-            # Verify new tenant portal renders with custom branding, pre-filled NBC prefix & Election Rules link
+            # Verify new tenant portal shows Nominations in Progress, Election Rules link, and Admin link -> /nominations
             page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")
             assert "Nairobi Book Club" in page.inner_text("body")
-            assert page.inner_text(".token-code-prefix").strip() == "NBC"
+            assert "Nominations in Progress" in page.inner_text("body")
             assert page.locator("a:has-text('Election Rules')").count() >= 1
+            assert page.locator("a.admin-header-btn[href='/nairobi-books/nominations']").count() == 1
+            # Practice sandbox works with mock candidates and pre-filled NBC prefix even before nominations
+            page.goto(f"{base_url}/nairobi-books/practice", wait_until="domcontentloaded")
+            assert page.inner_text(".token-code-prefix").strip() == "NBC"
             ctx.close()
             print("PASSED")
 
@@ -322,8 +326,7 @@ def main() -> int:
             page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nOtieno A,a@ktc.org,+254700301,Member,Y\nAchieng B,b@ktc.org,+254700302,Member,Y")
             page.click("button.wizard-next-btn[data-next='3']")
 
-            page.fill("input[name='positions[0][candidates][0][name]']", "Victor Odhiambo")
-            page.fill("input[name='positions[0][candidates][1][name]']", "Beatrice Akinyi")
+            # Step 3 is positions-only (no manual candidates)
             page.click("button.wizard-next-btn[data-next='4']")
             assert "Standalone Election" in page.inner_text("#wizard-review-summary")
             page.click("button[type='submit']:has-text('Instantiate Election Portal')")
@@ -343,6 +346,7 @@ def main() -> int:
             assert ro_page.locator(".attendance-status-select").count() == 0, "Standalone RO must not render attendance dropdowns"
             assert ro_page.locator("a[href*='telemetry']").count() == 0, "RO must not see Telemetry link"
             assert ro_page.locator("#portal-review").count() == 1, "Review Mode console must render on newly created portal"
+            assert ro_page.locator("#open-finalize-design-modal-btn").is_disabled(), "Finalize must be disabled until nominations populate candidates"
             assert ro_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "Standalone mobile RO overflows horizontally"
 
             # Add E.G,egmgem@gmail.com,Y via inline Quick Add Voter form in Review Mode
@@ -350,7 +354,26 @@ def main() -> int:
             ro_page.click("#voter-dispatch button[type='submit']:has-text('+ Add Voter')")
             ro_page.wait_for_selector("#voter-dispatch td:has-text('egmgem@gmail.com')", timeout=8000)
 
-            # Confirm Design & Finalize Portal via modal
+            # Populate Chairperson via Nominations Committee Console -> Accept -> Submit & Auto-Populate
+            ro_page.goto(f"{base_url}/kisumu-tennis/nominations", wait_until="domcontentloaded")
+            ro_page.wait_for_selector("#nominations-register", timeout=8000)
+            comm_combo = ro_page.locator("#nominations-register .nom-combobox-input").first
+            comm_combo.click()
+            comm_combo.fill("Otieno")
+            ro_page.wait_for_selector(".nom-combobox-option:has-text('Otieno A')", timeout=5000)
+            ro_page.locator(".nom-combobox-option:has-text('Otieno A')").first.dispatch_event("mousedown")
+            ro_page.click("#nominations-register button:has-text('+ Add Nomination')")
+            ro_page.wait_for_selector("tr.nom-decision-row:has-text('Otieno A')", timeout=8000)
+            ro_page.locator("tr.nom-decision-row:has-text('Otieno A') input[data-choice='accepted']").first.check()
+            ro_page.wait_for_selector("tr.nom-decision-row:has-text('Otieno A') .nom-status-accepted", timeout=5000)
+            ro_page.reload(wait_until="domcontentloaded")
+            ro_page.click("#open-populate-nominees-modal-btn")
+            ro_page.wait_for_selector("#populate-nominees-modal.active", timeout=5000)
+            ro_page.click("#populate-nominees-modal button[type='submit']")
+            ro_page.wait_for_selector("text=Official Nominees list", timeout=8000)
+
+            # Now Confirm Design & Finalize Portal is unlocked on /results
+            ro_page.goto(f"{base_url}/kisumu-tennis/results", wait_until="domcontentloaded")
             ro_page.click("#open-finalize-design-modal-btn")
             ro_page.wait_for_selector("#finalize-design-modal.active", timeout=5000)
             ro_page.click("#finalize-design-modal button[type='submit']")

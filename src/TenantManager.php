@@ -1429,6 +1429,13 @@ class TenantManager {
         if ($tenant->isDesignFinalized()) {
             throw new ElectionRuleException('Portal design is already finalized and baked in stone.');
         }
+        if (!$tenant->hasPopulatedCandidates()) {
+            throw new ElectionRuleException(
+                'Cannot confirm design and bake the portal in stone while positions have no candidates yet ('
+                . implode(', ', $tenant->positionsPendingCandidates())
+                . '). Complete the Nominations Process at /' . $tenant->tenantId . '/nominations first.'
+            );
+        }
 
         $pdo = Database::forTenant($tenant);
         $engine = new VoteEngine($tenant, $pdo);

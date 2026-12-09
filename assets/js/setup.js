@@ -192,28 +192,6 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    function createCandidateRow(posIdx, candIdx) {
-        const div = document.createElement('div');
-        div.className = 'builder-candidate-row';
-        div.setAttribute('data-cand-idx', String(candIdx));
-        div.innerHTML =
-            '<div class="wizard-grid-2">' +
-                '<div class="form-field" style="margin-bottom:0.5rem;">' +
-                    '<label>Candidate Name *</label>' +
-                    '<input name="positions[' + posIdx + '][candidates][' + candIdx + '][name]" type="text" required placeholder="Full Name">' +
-                '</div>' +
-                '<div class="form-field" style="margin-bottom:0.5rem;">' +
-                    '<label>Portrait Photo (Optional)</label>' +
-                    '<input name="positions[' + posIdx + '][candidates][' + candIdx + '][photo]" type="file" accept="image/png,image/jpeg,image/webp">' +
-                '</div>' +
-            '</div>' +
-            '<div class="form-field" style="margin-bottom:0;">' +
-                '<label>Short Statement / Manifesto</label>' +
-                '<textarea name="positions[' + posIdx + '][candidates][' + candIdx + '][manifesto]" rows="2" placeholder="Optional candidate profile"></textarea>' +
-            '</div>';
-        return div;
-    }
-
     function createPositionCard(posIdx) {
         const card = document.createElement('div');
         card.className = 'builder-position-card';
@@ -224,20 +202,14 @@ document.addEventListener('DOMContentLoaded', function () {
                 '<button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>' +
             '</div>' +
             '<div class="wizard-grid-2">' +
-                '<div class="form-field"><label>Position Title *</label><input name="positions[' + posIdx + '][title]" type="text" required placeholder="e.g. Secretary or General Committee"></div>' +
+                '<div class="form-field"><label>Position Title *</label><input name="positions[' + posIdx + '][title]" type="text" required placeholder="e.g. Secretary or Executive Committee"></div>' +
                 '<div class="form-field"><label>Description</label><input name="positions[' + posIdx + '][description]" type="text" placeholder="Optional role guidance"></div>' +
             '</div>' +
             '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">' +
                 '<div class="form-field"><label>Seats to Fill</label><input name="positions[' + posIdx + '][seats]" type="number" min="1" value="1"></div>' +
-                '<div class="form-field"><label>Min Selections</label><input name="positions[' + posIdx + '][min]" type="number" min="0" value="1"></div>' +
+                '<div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[' + posIdx + '][min]" type="number" min="0" value="1"></div>' +
                 '<div class="form-field"><label>Max Selections</label><input name="positions[' + posIdx + '][max]" type="number" min="1" value="1"></div>' +
-            '</div>' +
-            '<div class="candidates-list" data-pos-idx="' + posIdx + '"></div>' +
-            '<button type="button" class="btn btn-secondary add-candidate-btn" data-pos-idx="' + posIdx + '" style="margin-top:0.75rem;padding:0.35rem 0.75rem;font-size:0.8rem;">+ Add Candidate</button>';
-
-        const list = card.querySelector('.candidates-list');
-        list.appendChild(createCandidateRow(posIdx, 0));
-        list.appendChild(createCandidateRow(posIdx, 1));
+            '</div>';
         return card;
     }
 
@@ -326,11 +298,12 @@ document.addEventListener('DOMContentLoaded', function () {
         if (govDocName) {
             lines.push('<strong>Constitution / Rules File:</strong> ' + govDocName.replace(/[<>&"']/g, ''));
         }
-        lines.push('<strong>Positions Configured:</strong> ' + posCards.length);
+        lines.push('<strong>Positions Configured:</strong> ' + posCards.length + ' <em>(Candidates will be auto-populated via the Nominations Process)</em>');
         posCards.forEach(function (card, idx) {
             const titleEl = card.querySelector('input[name$="[title]"]');
-            const candInputs = Array.from(card.querySelectorAll('input[name$="[name]"]')).map(function (i) { return i.value.trim(); }).filter(Boolean);
-            lines.push('&bull; Position ' + (idx + 1) + ': <strong>' + (titleEl ? titleEl.value.trim() : 'Untitled') + '</strong> (' + candInputs.length + ' candidate(s): ' + (candInputs.join(', ') || 'none') + ')');
+            const seatsEl = card.querySelector('input[name$="[seats]"]');
+            const seatsNum = seatsEl ? (parseInt(seatsEl.value, 10) || 1) : 1;
+            lines.push('&bull; Position ' + (idx + 1) + ': <strong>' + (titleEl ? titleEl.value.trim() : 'Untitled') + '</strong> (' + seatsNum + ' seat' + (seatsNum === 1 ? '' : 's') + ')');
         });
         reviewSummary.innerHTML = lines.join('<br>');
     }

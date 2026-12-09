@@ -1001,6 +1001,82 @@ PHP;
         assert_true($engine->isResultsPublished() === false, 'Resetting election clears published flag');
     });
 
+    // 18. Position-only setup (zero initial candidates) -> Nominations auto-population -> voting & finalization unlock
+    test_case('Position-only setup (zero initial candidates) -> Nominations populate ballot & unlock finalization', function () {
+        $payload = [
+            'tenantId'     => 'pos-only-setup',
+            'isDemo'       => false,
+            'organization' => [
+                'name'          => 'Position Only Society',
+                'shortCode'     => 'POS',
+                'electionTitle' => '2027 Council Elections',
+            ],
+            'schedule'   => ['pollsOpenAt' => date('c', time() + 86400 * 7), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+            'governance' => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+            'positions'  => [
+                ['id' => 'chair', 'title' => 'Chairperson', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ['id' => 'exec_comm', 'title' => 'Executive Committee', 'seats' => 2, 'minSelections' => 1, 'maxSelections' => 2, 'candidates' => []],
+            ],
+        ];
+        $csv = "Alice One,alice@pos.org,Y\nBob Two,bob@pos.org,Y\nCarol Three,carol@pos.org,Y\n";
+        $created = TenantManager::instantiateTenant($payload, 'POS-PIN-2027', $csv, 'https://elections.test');
+        $tenant = $created['tenant'];
+
+        assert_true(!$tenant->hasPopulatedCandidates(), 'Fresh position-only tenant reports candidates pending');
+        assert_eq(['Chairperson', 'Executive Committee'], $tenant->positionsPendingCandidates(), 'Both positions reported pending');
+        assert_true(count($tenant->getPracticePositions()[0]['candidates']) >= 2, 'Practice sandbox still provides mock candidates before nominations');
+
+        // Official ballot casting blocked before candidates populated
+        $engine = new VoteEngine($tenant);
+        $voteBlocked = false;
+        try {
+            $engine->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['Alice One']], false);
+        } catch (ElectionRuleException $e) {
+            $voteBlocked = str_contains($e->getMessage(), 'Nominations Process');
+        }
+        assert_true($voteBlocked, 'Official ballot casting blocked until nominations populate candidates');
+
+        // Finalizing design blocked before candidates populated
+        $finBlocked = false;
+        try {
+            TenantManager::finalizeTenantDesign('pos-only-setup', 'RO', true);
+        } catch (ElectionRuleException $e) {
+            $finBlocked = str_contains($e->getMessage(), 'no candidates yet');
+        }
+        assert_true($finBlocked, 'Design finalization blocked while positions lack candidates');
+
+        // Run nominations -> Accept -> Submit auto-population
+        $nom = new NominationEngine($tenant);
+        $members = $nom->getGoodStandingMembers(false);
+        $byName = [];
+        foreach ($members as $m) {
+            $byName[$m['member_name']] = (int)$m['id'];
+        }
+        $nom->submitNominationForm($byName['Alice One'], [
+            'chair'     => [$byName['Bob Two']],
+            'exec_comm' => [$byName['Alice One'], $byName['Carol Three']],
+        ], 'online');
+        $nom->setNomineeDecision('chair', $byName['Bob Two'], 'accepted');
+        $nom->setNomineeDecision('exec_comm', $byName['Alice One'], 'accepted');
+        $nom->setNomineeDecision('exec_comm', $byName['Carol Three'], 'accepted');
+        $nom->processAndPopulateNomineesList('Electoral Committee');
+
+        $populated = TenantManager::loadTenant('pos-only-setup');
+        assert_true($populated->hasPopulatedCandidates(), 'Tenant reports all positions populated after Nominations Submit');
+
+        // Official rehearsal vote & finalization now succeed cleanly
+        $eng2 = new VoteEngine($populated);
+        $cast = $eng2->castBallot($created['dispatch_rows'][0]['access_code'], [
+            'chair'     => ['Bob Two'],
+            'exec_comm' => ['Alice One', 'Carol Three'],
+        ], false);
+        assert_true(!empty($cast['success']), 'Official vote succeeds once nominees are populated');
+        $finalized = TenantManager::finalizeTenantDesign('pos-only-setup', 'RO', true);
+        assert_true($finalized->isDesignFinalized(), 'Finalization succeeds once all positions have vetted candidates');
+
+        TenantManager::purgeTenant('pos-only-setup');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

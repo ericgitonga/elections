@@ -431,9 +431,60 @@ def main() -> int:
             nom_page.click("button:has-text('Reset Counts')")
             nom_page.wait_for_selector("text=Polls Open", timeout=8000)
             nom_ctx.close()
+            print("PASSED")
+
+            # 4f. Setup Wizard hidden-step validation regression (Issue #62): Instantiate button never silently fails
+            print("[E2E 4f] /setup Step 4 Instantiate button jumps to invalid hidden Step 2 fields... ", end="", flush=True)
+            val_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            val_page = val_ctx.new_page()
+            val_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            val_page.fill("#platform-password", admin_pass)
+            val_page.click("div[data-auth-panel='admin'] button[type='submit']")
+            val_page.wait_for_url("**/admin", timeout=5000)
+            val_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            val_page.wait_for_selector("#setup-wizard-form", timeout=5000)
+
+            val_page.fill("#org-name", "AGAA Validation Check")
+            val_page.fill("#tenant-slug", "agaa-val-check")
+            val_page.fill("#short-code", "AGAV")
+            # Jump directly to Step 4 via step tab with missing RO PIN and Voter CSV
+            val_page.click("button.wizard-step-tab[data-step='4']")
+            review_txt = val_page.inner_text("#wizard-review-summary")
+            assert "Missing or under 6 characters" in review_txt, f"Expected missing PIN hint in Step 4 summary, got: {review_txt}"
+            assert "Missing — upload or paste CSV" in review_txt, f"Expected missing CSV hint in Step 4 summary, got: {review_txt}"
+
+            # Clicking Instantiate must jump directly to Step 2 and show visible validation error
+            val_page.click("#instantiate-submit-btn")
+            val_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=4000)
+            val_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=4000)
+            assert "Returning Officer PIN" in val_page.inner_text("#wizard-validation-alert")
+
+            # Enter too-short 4-char PIN, jump to Step 4, click Instantiate -> jumps back to Step 2
+            val_page.fill("#registrar-pin", "1234")
+            val_page.click("button.wizard-step-tab[data-step='4']")
+            val_page.click("#instantiate-submit-btn")
+            val_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=4000)
+            assert "at least 6 characters" in val_page.inner_text("#wizard-validation-alert")
+
+            # Fix PIN, leave Voter CSV empty -> jumps back to Step 2 flagging Voter Roster CSV
+            val_page.fill("#registrar-pin", "AGAV-RO-2027")
+            val_page.click("button.wizard-step-tab[data-step='4']")
+            val_page.click("#instantiate-submit-btn")
+            val_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=4000)
+            assert "Voter Roster CSV" in val_page.inner_text("#wizard-validation-alert")
+
+            # Supply Voter CSV -> advance cleanly & instantiate!
+            val_page.fill("#voter-csv-text", "Alice Test,alice@agav.org,Y\nBob Test,bob@agav.org,Y")
+            val_page.click("button.wizard-next-btn[data-next='3']")
+            val_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=4000)
+            val_page.click("button.wizard-next-btn[data-next='4']")
+            val_page.wait_for_selector(".wizard-panel[data-panel='4'].active", timeout=4000)
+            val_page.click("#instantiate-submit-btn")
+            val_page.wait_for_selector("text=Live Election Ready: AGAA Validation Check", timeout=8000)
+            val_ctx.close()
+            print("PASSED")
 
             browser.close()
-            print("PASSED")
 
             # 5. Firefox Desktop (optional when browser binary is available)
             try:

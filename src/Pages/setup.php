@@ -966,9 +966,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
             <button type="button" class="wizard-step-tab" data-step="4"><div class="wizard-step-num">Step 4</div><div>Review &amp; Create</div></button>
         </div>
 
-        <form id="setup-wizard-form" method="POST" action="/setup" enctype="multipart/form-data">
+        <form id="setup-wizard-form" method="POST" action="/setup" enctype="multipart/form-data" novalidate>
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
             <input type="hidden" name="setup_action" value="instantiate_tenant">
+            <div id="wizard-validation-alert" class="alert alert-error" role="alert" style="margin-bottom:1rem;" hidden></div>
 
             <!-- STEP 1 -->
             <div class="wizard-panel active" data-panel="1">
@@ -1205,7 +1206,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
                     <button type="button" class="btn btn-secondary wizard-prev-btn" data-prev="3">&larr; Back</button>
-                    <button type="submit" class="btn btn-primary" style="min-width:240px;">
+                    <button type="submit" id="instantiate-submit-btn" class="btn btn-primary" style="min-width:240px;">
                         <?= $isSuperAdmin ? '&#128640; Instantiate Election Portal' : '&#129514; Create Sandbox Election Portal' ?>
                     </button>
                 </div>

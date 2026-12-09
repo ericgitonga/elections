@@ -118,6 +118,55 @@ document.addEventListener('DOMContentLoaded', function () {
     const pollsOverrideSelect = document.getElementById('polls-status-override');
     const editDeadlineErr = document.getElementById('edit-deadline-error');
     const setupWizardForm = document.getElementById('setup-wizard-form');
+    const wizardValAlert = document.getElementById('wizard-validation-alert');
+    const registrarPinInput = document.getElementById('registrar-pin');
+    const voterCsvFileInput = document.getElementById('voter-csv-file');
+    const instantiateSubmitBtn = document.getElementById('instantiate-submit-btn');
+
+    const stepNames = {
+        '1': 'Step 1 (Organization Identity)',
+        '2': 'Step 2 (Voter Rules & Roster)',
+        '3': 'Step 3 (Election Positions)',
+        '4': 'Step 4 (Review & Create)'
+    };
+
+    function getFieldLabel(el) {
+        if (!el) return 'Field';
+        if (el.id) {
+            const byFor = document.querySelector('label[for="' + el.id + '"]');
+            if (byFor) return byFor.textContent.replace(/\s+/g, ' ').replace(/\*/g, '').trim();
+        }
+        const wrap = el.closest('.form-field');
+        if (wrap) {
+            const lbl = wrap.querySelector('label');
+            if (lbl) return lbl.textContent.replace(/\s+/g, ' ').replace(/\*/g, '').trim();
+        }
+        return el.name || 'Required field';
+    }
+
+    function clearWizardValidationError() {
+        if (wizardValAlert) {
+            wizardValAlert.textContent = '';
+            wizardValAlert.hidden = true;
+        }
+    }
+
+    function showWizardValidationError(stepNum, message, targetEl) {
+        goToStep(stepNum, true);
+        if (wizardValAlert) {
+            wizardValAlert.textContent = message;
+            wizardValAlert.hidden = false;
+            wizardValAlert.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        if (targetEl) {
+            try {
+                targetEl.focus();
+                if (typeof targetEl.reportValidity === 'function') {
+                    targetEl.reportValidity();
+                }
+            } catch (ignored) {}
+        }
+    }
 
     function validateStep2Deadline() {
         if (!editDeadlineInput || !pollsOpenInput) return true;
@@ -145,51 +194,129 @@ document.addEventListener('DOMContentLoaded', function () {
         return true;
     }
 
-    if (editDeadlineInput) editDeadlineInput.addEventListener('change', validateStep2Deadline);
-    if (pollsOpenInput) pollsOpenInput.addEventListener('change', validateStep2Deadline);
-    if (pollsOverrideSelect) pollsOverrideSelect.addEventListener('change', validateStep2Deadline);
+    function validatePanel(stepNum) {
+        const s = String(stepNum);
+        const panel = document.querySelector('.wizard-panel[data-panel="' + s + '"]');
+        if (!panel) return { ok: true };
+
+        if (s === '2' && !validateStep2Deadline()) {
+            return {
+                ok: false,
+                step: '2',
+                el: editDeadlineInput,
+                message: stepNames['2'] + ' — ' + (editDeadlineErr && editDeadlineErr.textContent ? editDeadlineErr.textContent : 'Constitutional freeze deadline cannot be later than Polls Opening time.')
+            };
+        }
+
+        const controls = Array.from(panel.querySelectorAll('input, select, textarea'));
+        for (let i = 0; i < controls.length; i++) {
+            const ctrl = controls[i];
+            if (ctrl.disabled || ctrl.type === 'hidden') continue;
+            if (!ctrl.checkValidity()) {
+                let reason = ctrl.validationMessage || 'Please check this field.';
+                if (ctrl.id === 'tenant-slug' && ctrl.validity.patternMismatch) {
+                    reason = 'Use 3–50 lowercase letters, digits, or hyphens (e.g. agaa or agaa-2027).';
+                } else if (ctrl.id === 'registrar-pin' && (ctrl.validity.valueMissing || ctrl.validity.tooShort)) {
+                    reason = 'Enter a Returning Officer PIN or password of at least 6 characters.';
+                }
+                return {
+                    ok: false,
+                    step: s,
+                    el: ctrl,
+                    message: (stepNames[s] || ('Step ' + s)) + ' — ' + getFieldLabel(ctrl) + ': ' + reason
+                };
+            }
+        }
+
+        if (s === '2') {
+            const hasCsvFile = !!(voterCsvFileInput && voterCsvFileInput.files && voterCsvFileInput.files.length > 0);
+            const hasCsvText = !!(csvTextarea && csvTextarea.value.trim() !== '');
+            if (!hasCsvFile && !hasCsvText) {
+                return {
+                    ok: false,
+                    step: '2',
+                    el: csvTextarea || voterCsvFileInput,
+                    message: stepNames['2'] + ' — Voter Roster CSV: Please upload a CSV file or paste at least one accredited voter row.'
+                };
+            }
+        }
+
+        return { ok: true };
+    }
+
+    function validateAllWizardSteps() {
+        const stepsToCheck = ['1', '2', '3'];
+        for (let i = 0; i < stepsToCheck.length; i++) {
+            const res = validatePanel(stepsToCheck[i]);
+            if (!res.ok) return res;
+        }
+        return { ok: true };
+    }
+
+    if (editDeadlineInput) editDeadlineInput.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
+    if (pollsOpenInput) pollsOpenInput.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
+    if (pollsOverrideSelect) pollsOverrideSelect.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
     if (setupWizardForm) {
+        setupWizardForm.addEventListener('input', clearWizardValidationError);
         setupWizardForm.addEventListener('submit', function (e) {
-            if (!validateStep2Deadline()) {
+            const result = validateAllWizardSteps();
+            if (!result.ok) {
                 e.preventDefault();
-                goToStep('2');
-                if (editDeadlineInput) editDeadlineInput.focus();
+                showWizardValidationError(result.step, result.message, result.el);
+                return;
+            }
+            clearWizardValidationError();
+            if (instantiateSubmitBtn) {
+                instantiateSubmitBtn.disabled = true;
+                instantiateSubmitBtn.textContent = 'Creating Election Portal...';
             }
         });
     }
     validateStep2Deadline();
 
-    function goToStep(stepNum) {
-        if (String(stepNum) !== '1' && String(stepNum) !== '2' && !validateStep2Deadline()) {
-            if (editDeadlineInput) editDeadlineInput.focus();
+    function goToStep(stepNum, skipValidation) {
+        const target = String(stepNum);
+        if (!skipValidation && target !== '1' && target !== '2' && !validateStep2Deadline()) {
+            showWizardValidationError('2', stepNames['2'] + ' — ' + (editDeadlineErr ? editDeadlineErr.textContent : 'Invalid freeze deadline.'), editDeadlineInput);
             return;
         }
         tabs.forEach(function (t) {
-            t.classList.toggle('active', t.getAttribute('data-step') === String(stepNum));
+            t.classList.toggle('active', t.getAttribute('data-step') === target);
         });
         panels.forEach(function (p) {
-            p.classList.toggle('active', p.getAttribute('data-panel') === String(stepNum));
+            p.classList.toggle('active', p.getAttribute('data-panel') === target);
         });
-        if (String(stepNum) === '4') {
+        if (target === '4') {
             renderReviewSummary();
         }
     }
 
     tabs.forEach(function (tab) {
         tab.addEventListener('click', function () {
-            goToStep(tab.getAttribute('data-step'));
+            goToStep(tab.getAttribute('data-step'), false);
         });
     });
 
     document.querySelectorAll('.wizard-next-btn').forEach(function (btn) {
         btn.addEventListener('click', function () {
-            goToStep(btn.getAttribute('data-next'));
+            const currentPanel = btn.closest('.wizard-panel');
+            const curStep = currentPanel ? currentPanel.getAttribute('data-panel') : '';
+            if (curStep) {
+                const res = validatePanel(curStep);
+                if (!res.ok) {
+                    showWizardValidationError(res.step, res.message, res.el);
+                    return;
+                }
+            }
+            clearWizardValidationError();
+            goToStep(btn.getAttribute('data-next'), false);
         });
     });
 
     document.querySelectorAll('.wizard-prev-btn').forEach(function (btn) {
         btn.addEventListener('click', function () {
-            goToStep(btn.getAttribute('data-prev'));
+            clearWizardValidationError();
+            goToStep(btn.getAttribute('data-prev'), true);
         });
     });
 
@@ -332,15 +459,22 @@ document.addEventListener('DOMContentLoaded', function () {
             : 'Part of an AGM / General Meeting (Attendance, Proxies & Quorum)';
         const govDocInput = document.getElementById('governing-doc');
         const govDocName = (govDocInput && govDocInput.files && govDocInput.files[0]) ? govDocInput.files[0].name : '';
-        const editDeadlineInput = document.getElementById('edit-deadline-at');
         const editDeadlineVal = editDeadlineInput ? editDeadlineInput.value.trim() : '';
         const editDeadlineNoteInput = document.getElementById('edit-deadline-note');
         const editDeadlineNoteVal = editDeadlineNoteInput ? editDeadlineNoteInput.value.trim() : '';
+        const pollsOpenVal = pollsOpenInput ? pollsOpenInput.value.trim() : '';
+        const pinLen = registrarPinInput ? registrarPinInput.value.length : 0;
+        const hasCsvFile = !!(voterCsvFileInput && voterCsvFileInput.files && voterCsvFileInput.files.length > 0);
+        const csvFileName = hasCsvFile ? voterCsvFileInput.files[0].name : '';
+        const csvRows = csvTextarea ? csvTextarea.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean) : [];
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
         const lines = [];
-        lines.push('<strong>Organization:</strong> ' + (org || '(not set)'));
+        lines.push('<strong>Organization:</strong> ' + (org || '<span style="color:#b91c1c;">Missing (Step 1)</span>'));
         lines.push('<strong>Election Format:</strong> ' + modeLabel);
         lines.push('<strong>Portal URL:</strong> /' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
+        lines.push('<strong>Polls Opening:</strong> ' + (pollsOpenVal ? pollsOpenVal.replace('T', ' ') : '(default)'));
+        lines.push('<strong>Returning Officer PIN:</strong> ' + (pinLen >= 6 ? 'Configured (' + pinLen + ' characters)' : '<span style="color:#b91c1c;font-weight:600;">Missing or under 6 characters — required in Step 2</span>'));
+        lines.push('<strong>Voter Roster:</strong> ' + (hasCsvFile ? ('Uploaded file: ' + csvFileName.replace(/[<>&"']/g, '')) : (csvRows.length > 0 ? (csvRows.length + ' pasted line(s)') : '<span style="color:#b91c1c;font-weight:600;">Missing — upload or paste CSV in Step 2</span>')));
         lines.push('<strong>Initial Lifecycle State:</strong> Review Mode (editable until confirmed in stone' + (editDeadlineVal ? (' or ' + editDeadlineVal.replace(/[<>&"']/g, '')) : '') + ')');
         if (editDeadlineNoteVal) {
             lines.push('<strong>Freeze Rule Citation:</strong> ' + editDeadlineNoteVal.replace(/[<>&"']/g, ''));

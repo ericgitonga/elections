@@ -225,11 +225,17 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <div style="font-size: 2.75rem; color: var(--brand-primary); margin-bottom: 0.5rem;">&#128274;</div>
         <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Polls Have Formally Closed</h2>
         <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 1.5rem;">
-            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded. Official results will be announced by the Electoral Committee.
+            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded.<?= $engine->isResultsPublished() ? ' Official election results and the certified report have been published by the Returning Officer.' : ' Official results will be announced by the Electoral Committee.' ?>
         </p>
-        <?php if (!empty($tenant->modules['nominees'])): ?>
-            <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
-        <?php endif; ?>
+        <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
+            <?php if ($engine->isResultsPublished()): ?>
+                <a href="<?= htmlspecialchars($tenant->url('report')) ?>" class="btn btn-primary">&#127942; View Official Winners &amp; Report &rarr;</a>
+                <a href="<?= htmlspecialchars($tenant->url('report?download=pdf')) ?>" class="btn btn-secondary">&#11015; Download Report PDF</a>
+            <?php endif; ?>
+            <?php if (!empty($tenant->modules['nominees'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
+            <?php endif; ?>
+        </div>
     </div>
 
 <?php elseif ($voter === null): ?>

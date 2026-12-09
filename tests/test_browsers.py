@@ -383,6 +383,30 @@ def main() -> int:
             accept_cb = nom_page.locator("tr.nom-decision-row:has-text('Brian Kamau') input[data-choice='accepted']").first
             accept_cb.check()
             nom_page.wait_for_selector("tr.nom-decision-row:has-text('Brian Kamau') .nom-status-accepted", timeout=5000)
+
+            # 4e. Cast a decisive Demo ballot -> RO Closes Polls -> Winners' Dashboard -> New-Page Written Report -> PDF Download
+            cast_demo_ballot(nom_page, base_url, "DEMO-VOTR-0006", "Aaron Brady", ["Bramwel Chan", "Diego Haaland", "Rodman Jordan"])
+            nom_page.goto(f"{base_url}/results", wait_until="domcontentloaded")
+            nom_page.click("#open-close-polls-modal-btn")
+            nom_page.wait_for_selector("#close-polls-modal.active", timeout=5000)
+            nom_page.click("#close-polls-modal button[type='submit']")
+            nom_page.wait_for_selector("#ro-winners-dashboard", timeout=8000)
+            assert nom_page.locator("#ro-winners-dashboard .winner-card").count() >= 1, "Winners Dashboard must render elected winner cards"
+
+            # Open Full Written Report page and verify Winners' Dashboard + narrative + PDF endpoint
+            nom_page.goto(f"{base_url}/report", wait_until="domcontentloaded")
+            nom_page.wait_for_selector("#winners-dashboard", timeout=8000)
+            assert "Executive Written Report" in nom_page.inner_text("body")
+            pdf_resp = nom_ctx.request.get(f"{base_url}/report?download=pdf")
+            assert pdf_resp.status == 200, f"Expected 200 PDF download, got {pdf_resp.status}"
+            assert "application/pdf" in (pdf_resp.headers.get("content-type") or "")
+            assert pdf_resp.body().startswith(b"%PDF-1.4"), "Downloaded file must be valid %PDF-1.4"
+
+            # Reset Demo cleanly so subsequent Firefox/WebKit checks see open polls
+            nom_page.goto(f"{base_url}/results", wait_until="domcontentloaded")
+            nom_page.on("dialog", lambda d: d.accept())
+            nom_page.click("button:has-text('Reset Counts')")
+            nom_page.wait_for_selector("text=Polls Open", timeout=8000)
             nom_ctx.close()
 
             browser.close()

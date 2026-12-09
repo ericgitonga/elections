@@ -32,6 +32,8 @@ require_once __DIR__ . '/src/TenantManager.php';
 require_once __DIR__ . '/src/PlatformAuth.php';
 require_once __DIR__ . '/src/Mailer.php';
 require_once __DIR__ . '/src/NominationEngine.php';
+require_once __DIR__ . '/src/ReportGenerator.php';
+require_once __DIR__ . '/src/PdfBuilder.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
@@ -66,6 +68,7 @@ $knownRootActions = [
     'submit', 'submit.php',
     'receipt', 'receipt.php',
     'results', 'results.php',
+    'report', 'report.php',
     'telemetry', 'telemetry.php',
     'nominees', 'nominees.php',
     'nominate', 'nominate.php',
@@ -188,6 +191,11 @@ switch ($subPath) {
     case 'results':
     case 'results.php':
         require __DIR__ . '/src/Pages/results.php';
+        break;
+
+    case 'report':
+    case 'report.php':
+        require __DIR__ . '/src/Pages/report.php';
         break;
 
     case 'telemetry':

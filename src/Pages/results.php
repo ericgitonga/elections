@@ -9,6 +9,7 @@ use ElectionEngine\VoteEngine;
 use ElectionEngine\ElectionRuleException;
 use ElectionEngine\TenantManager;
 use ElectionEngine\Mailer;
+use ElectionEngine\ReportGenerator;
 
 ee_start_session(true);
 
@@ -152,7 +153,15 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             case 'close_polls':
                 $engine->setPollsClosed(true, true, $tenant->isDemo || EE_APP_ENV === 'preview');
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls formally closed. Final candidate standings and certified CSV exports are now unlocked.');
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls formally closed. Winners\' Dashboard, full written report, PDF download, and certified CSV exports are now unlocked.');
+                break;
+
+            case 'publish_results':
+                $pub = (($_POST['publish_state'] ?? '0') === '1');
+                $engine->setResultsPublished($pub);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', $pub
+                    ? 'Official Winners\' Dashboard and written election report are now published and shareable with members at ' . $tenant->url('report') . '.'
+                    : 'Official results report set back to Returning Officer preview only (hidden from public members).');
                 break;
 
             case 'reopen_polls':
@@ -583,6 +592,9 @@ $results = $isAuthenticated ? ($isTallySealed ? $engine->getAggregateTurnout() :
 $activeRunoff = $isAuthenticated ? $engine->getActiveRunoffRound() : null;
 $allRunoffs = $isAuthenticated ? $engine->getAllRunoffRounds() : [];
 $pendingTies = ($isAuthenticated && !$isTallySealed) ? $engine->getPendingCutoffTies() : [];
+$reportData = ($isAuthenticated && !$isTallySealed) ? ReportGenerator::buildReportData($tenant, $engine) : null;
+$isResultsPublished = $isAuthenticated ? $engine->isResultsPublished() : false;
+$reportUrl = $tenant->url('report');
 
 $pageTitle = 'Returning Officer Dashboard';
 $pageSubtitle = 'Official Scrutineer & Governance Portal';
@@ -662,7 +674,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <span class="status-pill" style="background:#fffbeb;color:#b45309;border:1px solid #fcd34d;font-size:0.78rem;" title="Voter codes and email dispatch unlock once this organization is activated to Live Production">&#128274; Voter Codes &amp; Email (Sandbox)</span>
             <?php endif; ?>
             <?php if (!$isTallySealed): ?>
-                <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Certified Results CSV</a>
+                <a href="<?= htmlspecialchars($reportUrl) ?>" target="_blank" rel="noopener" class="btn btn-primary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128196; Full Written Report</a>
+                <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Report PDF</a>
+                <a href="<?= htmlspecialchars($resultsUrl . '?export=csv') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Results CSV</a>
             <?php endif; ?>
         </div>
 
@@ -980,6 +994,81 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </p>
         </div>
     <?php else: ?>
+        <!-- Official Winners' Dashboard (Successful Candidates) -->
+        <?php if (is_array($reportData)): ?>
+            <?php $winnersList = $reportData['winners'] ?? []; ?>
+            <section id="ro-winners-dashboard" class="card winners-dashboard-card" style="margin-bottom: 1.5rem;">
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:0.75rem;margin-bottom:1rem;">
+                    <div>
+                        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin-bottom:0.25rem;">
+                            <h2 class="ballot-title" style="margin:0;color:#15803d;">&#127942; Winners&rsquo; Dashboard &mdash; Successful Candidates</h2>
+                            <span class="status-pill" style="font-size:0.74rem;padding:0.18rem 0.6rem;<?= $isResultsPublished ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;' : 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;' ?>">
+                                <?= $isResultsPublished ? 'Shared with Members' : 'RO Preview Only' ?>
+                            </span>
+                        </div>
+                        <p style="font-size:0.85rem;color:var(--text-secondary);margin:0;">
+                            Summary of elected office bearers, their positions, and certified votes received &mdash; ready to share with members or download as an official PDF report.
+                        </p>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;">
+                        <a href="<?= htmlspecialchars($reportUrl) ?>" target="_blank" rel="noopener" class="btn btn-primary" style="padding:0.4rem 0.85rem;font-size:0.82rem;">&#128196; Open Full Written Report &#8599;</a>
+                        <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-secondary" style="padding:0.4rem 0.82rem;font-size:0.82rem;">&#11015; Download Report PDF</a>
+                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                            <input type="hidden" name="action" value="publish_results">
+                            <input type="hidden" name="publish_state" value="<?= $isResultsPublished ? '0' : '1' ?>">
+                            <button type="submit" class="btn <?= $isResultsPublished ? 'btn-secondary' : 'btn-primary' ?>" style="padding:0.4rem 0.82rem;font-size:0.82rem;<?= $isResultsPublished ? '' : 'background:#15803d;border-color:#15803d;' ?>">
+                                <?= $isResultsPublished ? '&#128274; Unpublish from Members' : '&#128227; Publish Results to Members' ?>
+                            </button>
+                        </form>
+                    </div>
+                </div>
+
+                <?php if ($isResultsPublished): ?>
+                    <div class="alert alert-success" style="font-size:0.84rem;margin-bottom:1rem;padding:0.65rem 0.9rem;">
+                        <strong>Live Shareable Member Link:</strong>
+                        <a href="<?= htmlspecialchars($reportUrl) ?>" target="_blank" rel="noopener" style="font-weight:700;text-decoration:underline;"><?= htmlspecialchars($portalOrigin . $reportUrl) ?></a>
+                        &mdash; members can view the Winners&rsquo; Dashboard, full written report, and download the PDF.
+                    </div>
+                <?php endif; ?>
+
+                <?php if (empty($winnersList)): ?>
+                    <p style="color:var(--text-muted);font-style:italic;margin:0;">No candidates have been declared elected yet (zero ballots cast or a tie-break run-off is pending).</p>
+                <?php else: ?>
+                    <div class="winners-cards-grid">
+                        <?php foreach ($winnersList as $w): ?>
+                            <article class="winner-card">
+                                <div class="winner-card-avatar">
+                                    <?php if (!empty($w['photo'])): ?>
+                                        <img src="<?= htmlspecialchars((string)$w['photo']) ?>" alt="<?= htmlspecialchars((string)$w['candidate_name']) ?>" class="winner-avatar-img">
+                                    <?php else: ?>
+                                        <div class="winner-avatar-initials"><?= htmlspecialchars(strtoupper(substr((string)$w['candidate_name'], 0, 2))) ?></div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="winner-card-body">
+                                    <div class="winner-card-pos"><?= htmlspecialchars((string)$w['position_title']) ?></div>
+                                    <div class="winner-card-name"><?= htmlspecialchars((string)$w['candidate_name']) ?></div>
+                                    <div class="winner-card-votes">
+                                        <strong><?= (int)$w['votes'] ?> vote<?= (int)$w['votes'] === 1 ? '' : 's' ?></strong>
+                                        <span>(<?= number_format((float)$w['percent'], 1) ?>%)</span>
+                                        <?php if ($w['basis'] !== 'Primary Round'): ?>
+                                            <span class="winner-runoff-tag"><?= htmlspecialchars((string)$w['basis']) ?></span>
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+                            </article>
+                        <?php endforeach; ?>
+                    </div>
+                <?php endif; ?>
+
+                <?php if (!empty($reportData['pending_ties'])): ?>
+                    <div class="alert" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-top:0.85rem;margin-bottom:0;font-size:0.84rem;">
+                        <strong>Pending Cutoff Tie-Break Run-Off:</strong> <?= htmlspecialchars(implode(', ', $reportData['pending_ties'])) ?>.
+                    </div>
+                <?php endif; ?>
+            </section>
+        <?php endif; ?>
+
         <?php foreach ($results['positions'] as $posId => $posRes): ?>
             <div class="card card-gold" style="margin-bottom: 1.5rem;">
                 <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem; margin-bottom: 1rem;">

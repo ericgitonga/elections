@@ -480,6 +480,33 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         </div>
 
+        <?php if ($isEditable): ?>
+            <div style="margin-bottom:1.1rem;padding:0.85rem 1rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-sm);">
+                <form method="POST" action="<?= htmlspecialchars($committeeUrl) ?>" style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:flex-end;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="committee_action" value="add_committee_nomination">
+                    <div class="form-field" style="margin:0;min-width:190px;">
+                        <label for="comm-add-pos" style="font-size:0.78rem;">Record Committee / Floor Nomination (Position)</label>
+                        <select id="comm-add-pos" name="position_id" required>
+                            <?php foreach ($register['positions'] as $pb): ?>
+                                <option value="<?= htmlspecialchars($pb['position_id']) ?>"><?= htmlspecialchars($pb['position_title']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="form-field nom-member-picker" style="margin:0;flex:1;min-width:220px;">
+                        <label for="comm-add-member" style="font-size:0.78rem;">Member in Good Standing</label>
+                        <select id="comm-add-member" name="nominee_voter_id" class="nom-native-select" required>
+                            <option value="">-- Select member --</option>
+                            <?php foreach ($goodStanding as $gm): ?>
+                                <option value="<?= (int)$gm['id'] ?>"><?= htmlspecialchars((string)$gm['member_name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-secondary" style="padding:0.48rem 0.85rem;font-size:0.82rem;">+ Add Nomination</button>
+                </form>
+            </div>
+        <?php endif; ?>
+
         <?php foreach ($register['positions'] as $pIdx => $posBlock): ?>
             <div class="nom-committee-pos-block">
                 <div class="nom-committee-pos-header">
@@ -547,33 +574,6 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <?php endif; ?>
             </div>
         <?php endforeach; ?>
-
-        <?php if ($isEditable): ?>
-            <div style="margin-top:1rem;padding-top:0.9rem;border-top:1px dashed var(--border-color);">
-                <form method="POST" action="<?= htmlspecialchars($committeeUrl) ?>" style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:flex-end;">
-                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
-                    <input type="hidden" name="committee_action" value="add_committee_nomination">
-                    <div class="form-field" style="margin:0;min-width:190px;">
-                        <label for="comm-add-pos" style="font-size:0.78rem;">Record Committee / Floor Nomination (Position)</label>
-                        <select id="comm-add-pos" name="position_id" required>
-                            <?php foreach ($register['positions'] as $pb): ?>
-                                <option value="<?= htmlspecialchars($pb['position_id']) ?>"><?= htmlspecialchars($pb['position_title']) ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <div class="form-field nom-member-picker" style="margin:0;flex:1;min-width:220px;">
-                        <label for="comm-add-member" style="font-size:0.78rem;">Member in Good Standing</label>
-                        <select id="comm-add-member" name="nominee_voter_id" class="nom-native-select" required>
-                            <option value="">-- Select member --</option>
-                            <?php foreach ($goodStanding as $gm): ?>
-                                <option value="<?= (int)$gm['id'] ?>"><?= htmlspecialchars((string)$gm['member_name']) ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <button type="submit" class="btn btn-secondary" style="padding:0.48rem 0.85rem;font-size:0.82rem;">+ Add Nomination</button>
-                </form>
-            </div>
-        <?php endif; ?>
     </section>
 
     <!-- SECTION 2: Accepted Nominees — Request Passport Photos & Goals Write-Ups -->

@@ -231,6 +231,19 @@ class Database {
 
                 CREATE INDEX IF NOT EXISTS idx_runoff_votes_round ON runoff_votes(round_id);
                 CREATE INDEX IF NOT EXISTS idx_runoff_votes_ballot ON runoff_votes(ballot_id);
+
+                CREATE TABLE IF NOT EXISTS dispatch_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    voter_id INTEGER NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'email',
+                    status TEXT NOT NULL DEFAULT 'simulated',
+                    transport TEXT NOT NULL DEFAULT 'demo_simulator',
+                    dispatched_at TEXT NOT NULL,
+                    note TEXT DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_dispatch_log_voter ON dispatch_log(voter_id, id);
             ");
 
             $seedClosedStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");

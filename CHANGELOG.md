@@ -2,6 +2,14 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.5.0] - 2026-12-09
+
+### Added
+- **Instance Admin Voter Codes CSV & 1-Click Email Dispatch (`/<slug>/results`)**:
+  - Added **Voter Codes CSV** download (`?export=dispatch`) directly inside the instance Returning Officer / admin panel (`src/Pages/results.php`) for both Live Active organizations and the Presentation Demo (keeping unpaid Sandbox organizations strictly locked with `HTTP 403`).
+  - Added zero-dependency `src/Mailer.php` supporting authenticated SMTP over STARTTLS (`587`) / SSL (`465`) (compatible with Google App Passwords via `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM_EMAIL`), Resend HTTPS API (`RESEND_API_KEY`), and native `php_mail`.
+  - Provisioned **Live Demo Simulated Email Dispatch** in Demo & Preview modes with an instant rendered email preview (recipient, subject, personal access code, and clickable personal voting link) and `dispatch_log` audit history (`src/Database.php`, `src/VoteEngine.php`) with zero plaintext access codes stored on disk.
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed

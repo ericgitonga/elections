@@ -1,0 +1,386 @@
+<?php
+namespace ElectionEngine;
+
+/**
+ * Zero-dependency Voter Invitation Email Dispatcher.
+ *
+ * Transport modes:
+ *  - 'simulated': Demo & Preview environments — logs delivery and returns the exact rendered email
+ *                 for live demonstration without transmitting external emails.
+ *  - 'smtp':      Live Paid production when SMTP_HOST + SMTP_USER + SMTP_PASS (e.g. Google App Password
+ *                 via smtp.gmail.com:587 STARTTLS or 465 SSL) are configured in elections_secrets.php / env.
+ *  - 'resend':    Live Paid production when RESEND_API_KEY is configured in elections_secrets.php / env.
+ *  - 'php_mail':  Live Paid production when EMAIL_TRANSPORT=php_mail is explicitly configured.
+ *  - 'unconfigured': Live Paid production with no outbound relay configured yet (use Voter Codes CSV).
+ */
+class Mailer {
+    public static function transportMode(TenantConfig $tenant): string {
+        if ($tenant->isDemo || EE_APP_ENV === 'preview') {
+            return 'simulated';
+        }
+        if ($tenant->isSandbox()) {
+            return 'locked_sandbox';
+        }
+        if (
+            (string)ee_cfg('SMTP_HOST', '') !== ''
+            && (string)ee_cfg('SMTP_USER', '') !== ''
+            && (string)ee_cfg('SMTP_PASS', '') !== ''
+        ) {
+            return 'smtp';
+        }
+        if ((string)ee_cfg('RESEND_API_KEY', '') !== '') {
+            return 'resend';
+        }
+        if (strtolower((string)ee_cfg('EMAIL_TRANSPORT', '')) === 'php_mail') {
+            return 'php_mail';
+        }
+        return 'unconfigured';
+    }
+
+    public static function transportLabel(string $mode): string {
+        return match ($mode) {
+            'simulated'      => 'Live Demo Simulator (Safe — No External Emails Sent)',
+            'smtp'           => 'Authenticated SMTP Relay (Live — e.g. Google App Password)',
+            'resend'         => 'Resend Transactional Email Relay (Live)',
+            'php_mail'       => 'Server Mail Relay (Live)',
+            'locked_sandbox' => 'Locked in Unpaid Sandbox',
+            default          => 'CSV Dispatch Mode (Configure SMTP_HOST/USER/PASS or RESEND_API_KEY for 1-Click Email)',
+        };
+    }
+
+    public static function sanitizeHeaderValue(string $value): string {
+        return trim(preg_replace('/[\r\n<>",;]+/', ' ', $value));
+    }
+
+    /**
+     * Build the official voter invitation email subject, plain-text body, and HTML body.
+     *
+     * @param array<string, mixed> $dispatchRow
+     * @return array{to: string, subject: string, text: string, html: string, access_code: string, voting_link: string, member_name: string}
+     */
+    public static function buildInvitationEmail(TenantConfig $tenant, array $dispatchRow): array {
+        $to = trim((string)($dispatchRow['email'] ?? ''));
+        $memberName = trim((string)($dispatchRow['member_name'] ?? 'Accredited Member'));
+        $accessCode = trim((string)($dispatchRow['access_code'] ?? ''));
+        $votingLink = trim((string)($dispatchRow['voting_link'] ?? $tenant->url()));
+        $openLabel = $tenant->electionDateLabel();
+
+        $subject = sprintf('%s — Your Personal Voting Access Code (%s)', $tenant->orgName, $tenant->electionTitle);
+
+        $textLines = [
+            "Dear {$memberName},",
+            '',
+            "You are accredited to vote in the {$tenant->orgName} — {$tenant->electionTitle}.",
+            "Polls Schedule: {$openLabel}",
+            '',
+            'YOUR PERSONAL SINGLE-USE ACCESS CODE:',
+            "  {$accessCode}",
+            '',
+            'ONE-CLICK PERSONAL VOTING LINK:',
+            "  {$votingLink}",
+            '',
+            'IMPORTANT SAFEGUARDS:',
+            '- Do not forward this email or share your personal link; once your ballot is cast, your code is permanently consumed.',
+            "- Your ballot choices are physically decoupled from the voter register under {$tenant->governingRule}.",
+            '',
+            "For assistance, contact {$tenant->contactLabel}.",
+            '',
+            "— {$tenant->orgName} Elections Secretariat",
+        ];
+        $text = implode("\n", $textLines);
+
+        $escOrg = htmlspecialchars($tenant->orgName, ENT_QUOTES, 'UTF-8');
+        $escTitle = htmlspecialchars($tenant->electionTitle, ENT_QUOTES, 'UTF-8');
+        $escName = htmlspecialchars($memberName, ENT_QUOTES, 'UTF-8');
+        $escCode = htmlspecialchars($accessCode, ENT_QUOTES, 'UTF-8');
+        $escLink = htmlspecialchars($votingLink, ENT_QUOTES, 'UTF-8');
+        $escOpen = htmlspecialchars($openLabel, ENT_QUOTES, 'UTF-8');
+        $escRule = htmlspecialchars($tenant->governingRule, ENT_QUOTES, 'UTF-8');
+        $escContact = htmlspecialchars($tenant->contactLabel, ENT_QUOTES, 'UTF-8');
+        $primary = htmlspecialchars($tenant->primaryColor, ENT_QUOTES, 'UTF-8');
+        $accent = htmlspecialchars($tenant->accentColor, ENT_QUOTES, 'UTF-8');
+
+        $html = <<<HTML
+<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:580px;margin:0 auto;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+  <div style="background:{$primary};color:#ffffff;padding:20px 24px;border-bottom:4px solid {$accent};">
+    <div style="font-size:18px;font-weight:700;">{$escOrg}</div>
+    <div style="font-size:13px;opacity:0.9;margin-top:4px;">{$escTitle}</div>
+  </div>
+  <div style="padding:24px;">
+    <p style="margin:0 0 14px;">Dear <strong>{$escName}</strong>,</p>
+    <p style="margin:0 0 14px;line-height:1.55;">You are accredited to vote in the upcoming <strong>{$escTitle}</strong> ({$escOpen}).</p>
+    <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:16px;text-align:center;margin:18px 0;">
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#64748b;margin-bottom:6px;">Your Personal Single-Use Access Code</div>
+      <div style="font-family:monospace;font-size:22px;font-weight:700;letter-spacing:0.08em;color:{$primary};">{$escCode}</div>
+      <div style="margin-top:14px;">
+        <a href="{$escLink}" style="display:inline-block;background:{$primary};color:#ffffff;text-decoration:none;font-weight:600;padding:10px 22px;border-radius:6px;">Open Personal Secret Ballot &rarr;</a>
+      </div>
+    </div>
+    <p style="font-size:12px;color:#475569;line-height:1.5;margin:16px 0 0;">
+      <strong>Ballot Secrecy:</strong> Do not forward this email. Once your ballot is submitted, your code is permanently consumed and your selections remain strictly decoupled from the voter roll under {$escRule}. Need help? Contact {$escContact}.
+    </p>
+  </div>
+</div>
+HTML;
+
+        return [
+            'to'          => $to,
+            'subject'     => $subject,
+            'text'        => $text,
+            'html'        => $html,
+            'access_code' => $accessCode,
+            'voting_link' => $votingLink,
+            'member_name' => $memberName,
+        ];
+    }
+
+    /**
+     * Dispatch (or safely simulate in Demo/Preview) a voter invitation email.
+     *
+     * @param array<string, mixed> $dispatchRow
+     * @return array{ok: bool, status: string, transport: string, message: string, preview: array<string, string>}
+     */
+    public static function sendInvitation(TenantConfig $tenant, array $dispatchRow): array {
+        $email = self::buildInvitationEmail($tenant, $dispatchRow);
+        $to = $email['to'];
+        if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => 'validation',
+                'message'   => "No valid email address on file for {$email['member_name']}.",
+                'preview'   => $email,
+            ];
+        }
+
+        $mode = self::transportMode($tenant);
+        if ($mode === 'locked_sandbox') {
+            return [
+                'ok'        => false,
+                'status'    => 'locked',
+                'transport' => 'locked_sandbox',
+                'message'   => 'Voter email dispatch is locked while this organization is in Unpaid Sandbox mode.',
+                'preview'   => $email,
+            ];
+        }
+
+        if ($mode === 'simulated') {
+            return [
+                'ok'        => true,
+                'status'    => 'simulated',
+                'transport' => 'demo_simulator',
+                'message'   => "Demo invitation simulated for {$email['member_name']} ({$to}).",
+                'preview'   => $email,
+            ];
+        }
+
+        $fromEmail = trim((string)ee_cfg('MAIL_FROM_EMAIL', (string)ee_cfg('SMTP_USER', 'elections@ericgitonga.com')));
+        $fromName = self::sanitizeHeaderValue($tenant->orgName . ' Elections');
+        $fromHeader = "{$fromName} <{$fromEmail}>";
+
+        if ($mode === 'smtp') {
+            $smtpHost = trim((string)ee_cfg('SMTP_HOST', 'smtp.gmail.com'));
+            $smtpPort = (int)ee_cfg('SMTP_PORT', '587');
+            $smtpUser = trim((string)ee_cfg('SMTP_USER', ''));
+            $smtpPass = (string)ee_cfg('SMTP_PASS', '');
+            $err = self::sendViaSmtp(
+                $smtpHost,
+                $smtpPort,
+                $smtpUser,
+                $smtpPass,
+                $fromEmail,
+                $fromName,
+                $to,
+                self::sanitizeHeaderValue($email['subject']),
+                $email['text'],
+                $email['html']
+            );
+            if ($err === null) {
+                return [
+                    'ok'        => true,
+                    'status'    => 'sent',
+                    'transport' => 'smtp',
+                    'message'   => "Invitation email sent via SMTP ({$smtpHost}) to {$to}.",
+                    'preview'   => $email,
+                ];
+            }
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => 'smtp',
+                'message'   => "SMTP delivery failed: {$err}",
+                'preview'   => $email,
+            ];
+        }
+
+        if ($mode === 'resend') {
+            $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
+            $payload = json_encode([
+                'from'    => $fromHeader,
+                'to'      => [$to],
+                'subject' => self::sanitizeHeaderValue($email['subject']),
+                'html'    => $email['html'],
+                'text'    => $email['text'],
+            ], JSON_UNESCAPED_SLASHES);
+
+            $ctx = stream_context_create([
+                'http' => [
+                    'method'        => 'POST',
+                    'header'        => "Authorization: Bearer {$apiKey}\r\nContent-Type: application/json\r\n",
+                    'content'       => (string)$payload,
+                    'ignore_errors' => true,
+                    'timeout'       => 10,
+                ],
+            ]);
+            $resp = @file_get_contents('https://api.resend.com/emails', false, $ctx);
+            $statusLine = $http_response_header[0] ?? '';
+            $httpCode = preg_match('#^HTTP/\S+\s+(\d{3})#', $statusLine, $m) ? (int)$m[1] : 0;
+            if ($httpCode >= 200 && $httpCode < 300) {
+                return [
+                    'ok'        => true,
+                    'status'    => 'sent',
+                    'transport' => 'resend',
+                    'message'   => "Invitation email sent via Resend to {$to}.",
+                    'preview'   => $email,
+                ];
+            }
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => 'resend',
+                'message'   => "Resend relay returned HTTP {$httpCode}. Please verify RESEND_API_KEY and MAIL_FROM_EMAIL.",
+                'preview'   => $email,
+            ];
+        }
+
+        if ($mode === 'php_mail') {
+            $headers = [
+                'MIME-Version: 1.0',
+                'Content-Type: text/plain; charset=UTF-8',
+                'From: ' . $fromHeader,
+            ];
+            $sent = @mail($to, self::sanitizeHeaderValue($email['subject']), $email['text'], implode("\r\n", $headers));
+            return [
+                'ok'        => $sent,
+                'status'    => $sent ? 'sent' : 'failed',
+                'transport' => 'php_mail',
+                'message'   => $sent ? "Invitation email handed to server mail relay for {$to}." : "Server mail() failed for {$to}.",
+                'preview'   => $email,
+            ];
+        }
+
+        return [
+            'ok'        => false,
+            'status'    => 'unconfigured',
+            'transport' => 'unconfigured',
+            'message'   => 'Outbound email relay is not yet configured on this server. Download Voter Codes CSV for mail-merge, or configure SMTP_HOST / SMTP_USER / SMTP_PASS (Google App Password) in elections_secrets.php to enable 1-click email dispatch.',
+            'preview'   => $email,
+        ];
+    }
+
+    /**
+     * Minimal, zero-dependency RFC 5321 SMTP client supporting STARTTLS (587) & implicit TLS (465) + AUTH LOGIN.
+     * Returns null on success or an error string on failure.
+     */
+    private static function sendViaSmtp(
+        string $host,
+        int $port,
+        string $user,
+        string $pass,
+        string $fromEmail,
+        string $fromName,
+        string $toEmail,
+        string $subject,
+        string $textBody,
+        string $htmlBody
+    ): ?string {
+        $useImplicitTls = ($port === 465);
+        $remote = ($useImplicitTls ? 'ssl://' : 'tcp://') . $host . ':' . $port;
+        $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+        $sock = @stream_socket_client($remote, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $ctx);
+        if (!is_resource($sock)) {
+            return "Could not connect to {$host}:{$port} ({$errstr})";
+        }
+        stream_set_timeout($sock, 12);
+
+        $readResp = static function ($fp): array {
+            $lines = [];
+            $code = 0;
+            while (($line = fgets($fp, 1024)) !== false) {
+                $lines[] = rtrim($line, "\r\n");
+                if (preg_match('/^(\d{3})([ -])/', $line, $m)) {
+                    $code = (int)$m[1];
+                    if ($m[2] === ' ') {
+                        break;
+                    }
+                }
+            }
+            return [$code, implode(' | ', $lines)];
+        };
+        $cmd = static function ($fp, string $command, array $expect) use ($readResp): ?string {
+            fwrite($fp, $command . "\r\n");
+            [$code, $msg] = $readResp($fp);
+            return in_array($code, $expect, true) ? null : "SMTP {$code}: {$msg}";
+        };
+
+        try {
+            [$greetCode, $greetMsg] = $readResp($sock);
+            if ($greetCode !== 220) {
+                return "Unexpected greeting {$greetCode}: {$greetMsg}";
+            }
+            $ehloHost = preg_replace('/[^a-zA-Z0-9.-]/', '', (string)($_SERVER['HTTP_HOST'] ?? 'localhost')) ?: 'localhost';
+            if ($e = $cmd($sock, "EHLO {$ehloHost}", [250])) return $e;
+
+            if (!$useImplicitTls) {
+                if ($e = $cmd($sock, 'STARTTLS', [220])) return $e;
+                if (!@stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+                    return 'Failed to negotiate STARTTLS encryption.';
+                }
+                if ($e = $cmd($sock, "EHLO {$ehloHost}", [250])) return $e;
+            }
+
+            if ($e = $cmd($sock, 'AUTH LOGIN', [334])) return $e;
+            if ($e = $cmd($sock, base64_encode($user), [334])) return $e;
+            if ($e = $cmd($sock, base64_encode($pass), [235])) return $e;
+            if ($e = $cmd($sock, "MAIL FROM:<{$fromEmail}>", [250])) return $e;
+            if ($e = $cmd($sock, "RCPT TO:<{$toEmail}>", [250, 251])) return $e;
+            if ($e = $cmd($sock, 'DATA', [354])) return $e;
+
+            $boundary = 'ee_alt_' . bin2hex(random_bytes(8));
+            $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+            $mime = implode("\r\n", [
+                "From: {$fromName} <{$fromEmail}>",
+                "To: <{$toEmail}>",
+                "Subject: {$encodedSubject}",
+                'Date: ' . date('r'),
+                'MIME-Version: 1.0',
+                "Content-Type: multipart/alternative; boundary=\"{$boundary}\"",
+                '',
+                "--{$boundary}",
+                'Content-Type: text/plain; charset=UTF-8',
+                'Content-Transfer-Encoding: base64',
+                '',
+                chunk_split(base64_encode($textBody)),
+                "--{$boundary}",
+                'Content-Type: text/html; charset=UTF-8',
+                'Content-Transfer-Encoding: base64',
+                '',
+                chunk_split(base64_encode($htmlBody)),
+                "--{$boundary}--",
+                '',
+            ]);
+            // Dot-stuff per RFC 5321
+            $safeData = preg_replace('/^\./m', '..', str_replace(["\r\n", "\r"], "\n", $mime));
+            $safeData = str_replace("\n", "\r\n", $safeData);
+            fwrite($sock, $safeData . "\r\n.\r\n");
+            [$dataCode, $dataMsg] = $readResp($sock);
+            if ($dataCode !== 250) {
+                return "SMTP DATA rejected ({$dataCode}): {$dataMsg}";
+            }
+            @fwrite($sock, "QUIT\r\n");
+            return null;
+        } finally {
+            @fclose($sock);
+        }
+    }
+}

@@ -342,7 +342,20 @@ def main() -> int:
             ro_page.wait_for_selector("table.roster-table.mode-standalone", timeout=8000)
             assert ro_page.locator(".attendance-status-select").count() == 0, "Standalone RO must not render attendance dropdowns"
             assert ro_page.locator("a[href*='telemetry']").count() == 0, "RO must not see Telemetry link"
+            assert ro_page.locator("#portal-review").count() == 1, "Review Mode console must render on newly created portal"
             assert ro_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "Standalone mobile RO overflows horizontally"
+
+            # Add E.G,egmgem@gmail.com,Y via inline Quick Add Voter form in Review Mode
+            ro_page.fill("#voter-dispatch input[name='voter_csv_text']", "E.G,egmgem@gmail.com,Y")
+            ro_page.click("#voter-dispatch button[type='submit']:has-text('+ Add Voter')")
+            ro_page.wait_for_selector("#voter-dispatch td:has-text('egmgem@gmail.com')", timeout=8000)
+
+            # Confirm Design & Finalize Portal via modal
+            ro_page.click("#open-finalize-design-modal-btn")
+            ro_page.wait_for_selector("#finalize-design-modal.active", timeout=5000)
+            ro_page.click("#finalize-design-modal button[type='submit']")
+            ro_page.wait_for_selector("text=Portal Design Confirmed", timeout=8000)
+            assert ro_page.locator("#open-finalize-design-modal-btn").count() == 0, "Finalize button must disappear after locking"
             ro_ctx.close()
             browser.close()
             print("PASSED")

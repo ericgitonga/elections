@@ -884,7 +884,7 @@ class VoteEngine {
         ')->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    public function syncVoterRoll(array $voters): array {
+    public function syncVoterRoll(array $voters, bool $allowForceDeleteInReview = false): array {
         if (empty($voters)) {
             throw new \InvalidArgumentException('Roster cannot be empty.');
         }
@@ -919,7 +919,14 @@ class VoteEngine {
                 throw new ElectionRuleException('Voter roll cannot be modified after polls have closed.');
             }
 
-            $isProdLive = ($this->tenant->isLiveProduction() && EE_APP_ENV === 'production' && !defined('EE_TESTING'));
+            if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
+                $reason = $this->tenant->designLockReason();
+                throw new ElectionRuleException(
+                    $reason !== '' ? ('Voter roll is locked. ' . $reason) : 'Voter roll is locked and cannot be modified.'
+                );
+            }
+
+            $isProdLive = ($this->tenant->isLiveProduction() && !$this->tenant->isDesignEditable() && EE_APP_ENV === 'production' && !defined('EE_TESTING'));
             if ($isProdLive) {
                 $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE consumed = 1')->fetchColumn();
                 if ($this->tenant->isPollsOpenBySchedule(false) || $ballotsCast > 0) {
@@ -964,7 +971,11 @@ class VoteEngine {
             }
 
             $placeholders = implode(',', array_fill(0, count($validHashes), '?'));
-            $delStmt = $this->db->prepare("DELETE FROM voters WHERE consumed = 0 AND token_hash NOT IN ({$placeholders})");
+            if ($allowForceDeleteInReview && $this->tenant->isDesignEditable()) {
+                $delStmt = $this->db->prepare("DELETE FROM voters WHERE token_hash NOT IN ({$placeholders})");
+            } else {
+                $delStmt = $this->db->prepare("DELETE FROM voters WHERE consumed = 0 AND token_hash NOT IN ({$placeholders})");
+            }
             $delStmt->execute($validHashes);
             $removed = $delStmt->rowCount();
 
@@ -1514,8 +1525,9 @@ class VoteEngine {
     /**
      * Reset votes, consumption, run-offs, and attendance — strictly allowed ONLY for demo, preview, or tests.
      */
-    public function resetElectionState(bool $allowForDemo = false): bool {
-        $allowed = (($this->tenant->isDemo || $this->tenant->isSandbox()) && $allowForDemo)
+    public function resetElectionState(bool $allowForDemo = false, bool $forFinalization = false): bool {
+        $allowed = (($this->tenant->isDemo || $this->tenant->isSandbox() || $this->tenant->isDesignEditable()) && $allowForDemo)
+            || ($forFinalization && $this->tenant->isInReviewMode())
             || EE_APP_ENV === 'preview'
             || EE_APP_ENV === 'development'
             || defined('EE_TESTING');

@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- **Portal Review Mode, Pre-Finalization Editing & Constitutional Freeze Deadline** (#37, #38, #39, #40, #41):
+  - Added a `design` lifecycle block in `TenantConfig` (`review` vs `finalized`, plus optional `editDeadlineAt` and `editDeadlineNote` tied to the organization's constitution/election rules) so newly set up portals start in **Review Mode** and enforce fail-closed modification locking once confirmed or once the constitutional modification deadline passes.
+  - Implemented `TenantManager` pre-finalization mutations (`addVotersToTenant`, `removeVoterFromTenant`, `updateTenantTimingsAndRules`, `updateTenantPositionsAndCandidates`, `finalizeTenantDesign`) that preserve existing voters' `row_num` and deterministic access codes, support 3-column headerless CSV rosters (`Name,Email,Y/N`), and optionally clear rehearsal/test ballots, attendance, and dispatch logs upon permanent finalization.
+  - Added Review Mode status banner (`src/Views/layout_top.php`), constitutional freeze deadline fields in `/setup` Step 2 (`src/Pages/setup.php`, `assets/js/setup.js`), inline `+ Add Voters` and `Confirm Design` actions on `/setup` and `/admin`, and a full **Portal Review & Pre-Finalization Console** on `/<slug>/results` (`src/Pages/results.php`, `assets/js/results.js`) with inline quick-add voter, voter removal, collapsible Timings/Rules and Positions/Candidates editors, and the **Confirm Design & Finalize Portal** confirmation modal.
+  - Expanded unit (`tests/test_voting.php`), HTTP security (`tests/test_http_security.php`), and Playwright E2E (`tests/test_browsers.py`) test suites covering Review Mode, 3-column CSV parsing, voter/candidate/timing edits, constitutional deadline auto-locking, and permanent finalization.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

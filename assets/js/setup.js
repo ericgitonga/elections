@@ -282,11 +282,19 @@ document.addEventListener('DOMContentLoaded', function () {
             : 'Part of an AGM / General Meeting (Attendance, Proxies & Quorum)';
         const govDocInput = document.getElementById('governing-doc');
         const govDocName = (govDocInput && govDocInput.files && govDocInput.files[0]) ? govDocInput.files[0].name : '';
+        const editDeadlineInput = document.getElementById('edit-deadline-at');
+        const editDeadlineVal = editDeadlineInput ? editDeadlineInput.value.trim() : '';
+        const editDeadlineNoteInput = document.getElementById('edit-deadline-note');
+        const editDeadlineNoteVal = editDeadlineNoteInput ? editDeadlineNoteInput.value.trim() : '';
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
         const lines = [];
         lines.push('<strong>Organization:</strong> ' + (org || '(not set)'));
         lines.push('<strong>Election Format:</strong> ' + modeLabel);
         lines.push('<strong>Portal URL:</strong> /' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
+        lines.push('<strong>Initial Lifecycle State:</strong> Review Mode (editable until confirmed in stone' + (editDeadlineVal ? (' or ' + editDeadlineVal.replace(/[<>&"']/g, '')) : '') + ')');
+        if (editDeadlineNoteVal) {
+            lines.push('<strong>Freeze Rule Citation:</strong> ' + editDeadlineNoteVal.replace(/[<>&"']/g, ''));
+        }
         if (govDocName) {
             lines.push('<strong>Constitution / Rules File:</strong> ' + govDocName.replace(/[<>&"']/g, ''));
         }

@@ -422,7 +422,22 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
             if (!TenantManager::purgeTenant($slug)) {
                 throw new \RuntimeException("Organization '{$slug}' could not be found or purged.");
             }
+            $cachedCreated = ee_session_get('__platform__', 'last_created_tenant', null);
+            if (is_array($cachedCreated) && strtolower((string)($cachedCreated['slug'] ?? '')) === $slug) {
+                ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
+            }
             ee_session_set('__platform__', 'admin_flash_ok', "Organization '/{$slug}/' and all of its election records have been permanently purged.");
+        } elseif ($act === 'adjust_deadline') {
+            $redirectHash = '#organizations';
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $newDeadline = trim((string)($_POST['edit_deadline_at'] ?? ''));
+            $newOpen = trim((string)($_POST['polls_open_at'] ?? ''));
+            $updated = TenantManager::adminAdjustEditDeadline($slug, $newDeadline, $newOpen !== '' ? $newOpen : null, null);
+            ee_session_set('__platform__', 'admin_flash_ok', sprintf(
+                'Updated freeze deadline for /%s/ (%s). Review Mode edits are now unlocked.',
+                $slug,
+                $updated->editDeadlineLabel()
+            ));
         } elseif ($act === 'toggle_billing') {
             $redirectHash = '#organizations';
             $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
@@ -948,6 +963,8 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                         <a href="<?= htmlspecialchars((string)$t['telemetryUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Telemetry</a>
                                         <?php if ($dEditable): ?>
                                             <button type="button" class="btn btn-secondary admin-btn-xs toggle-doc-upload-btn" data-doc-target="voter-drawer-<?= htmlspecialchars($slugSafe) ?>">+ Add Voters</button>
+                                        <?php elseif ($dStatus !== 'finalized' && empty($t['pollsClosed']) && (int)$t['ballotsCast'] === 0): ?>
+                                            <button type="button" class="btn btn-secondary admin-btn-xs toggle-doc-upload-btn" data-doc-target="deadline-drawer-<?= htmlspecialchars($slugSafe) ?>">Adjust Freeze</button>
                                         <?php endif; ?>
                                         <?php if ($dStatus !== 'finalized' && empty($t['pollsClosed'])): ?>
                                             <form method="POST" action="/admin" data-confirm="Confirm design and bake <?= htmlspecialchars((string)$t['orgName']) ?> in stone? Any rehearsal ballots will be cleared and all future edits to voters, candidates, and timings will be permanently locked." style="display:inline;margin:0;">
@@ -990,6 +1007,20 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                             <div class="admin-doc-form-row" style="align-items:flex-start;">
                                                 <textarea name="voter_csv_text" rows="2" required placeholder="E.G,egmgem@gmail.com,Y&#10;or Name,Email,Phone,Group,Y" style="flex:1;min-width:220px;font-size:0.8rem;" aria-label="Voter rows to add"></textarea>
                                                 <button type="submit" class="btn btn-primary admin-btn-xs">Add Voter(s)</button>
+                                            </div>
+                                        </form>
+                                    </div>
+                                    <?php endif; ?>
+                                    <?php if (!$dEditable && $dStatus !== 'finalized' && empty($t['pollsClosed']) && (int)$t['ballotsCast'] === 0): ?>
+                                    <div id="deadline-drawer-<?= htmlspecialchars($slugSafe) ?>" class="admin-doc-drawer" hidden>
+                                        <form method="POST" action="/admin" class="admin-doc-form">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                                            <input type="hidden" name="admin_action" value="adjust_deadline">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars($slugSafe) ?>">
+                                            <div class="admin-doc-form-row">
+                                                <input type="datetime-local" name="edit_deadline_at" aria-label="New constitutional freeze deadline (leave blank to clear)" title="New Freeze Deadline (leave blank to allow edits until confirmation)">
+                                                <input type="datetime-local" name="polls_open_at" aria-label="Optional updated Polls Opening time" title="Optional new Polls Opening time">
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">Save Freeze Deadline</button>
                                             </div>
                                         </form>
                                     </div>

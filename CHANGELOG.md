@@ -2,6 +2,19 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.9.2] - 2026-12-09
+
+### Fixed
+- **Purge Stale Banner Cleanup, Deadline Validation & Early-Freeze Recovery** (#60):
+  - Cleared cached `last_created_tenant`, `last_dispatch_rows`, and `last_dispatch_slug` session state on tenant purge (`/setup` and `/admin`) and failed instantiation, and gated the green `Live Election Ready` banner on `TenantManager::tenantExists()` so a purged/failed tenant can never render stale links that 404 (`src/Pages/setup.php`, `src/Pages/admin.php`).
+  - Validated `edit_deadline_at <= polls_open_at` before storing uploaded logos or constitution documents so failed `/setup` submissions leave zero orphan directories on disk, and enriched server-side error messages with both formatted timestamps (`src/Pages/setup.php`, `src/TenantManager.php`).
+  - Added live Step 2 client-side validation and `max` syncing between `#edit-deadline-at`, `#polls-open-at`, and `#polls-status-override` in `assets/js/setup.js` so organizers catch invalid freeze deadlines immediately before submitting Step 4.
+
+### Added
+- **Super-Admin Freeze Deadline Recovery (`Adjust Freeze`)** (#60):
+  - Added `TenantManager::adminAdjustEditDeadline()` with strict safety guards (unfinalized, polls not closed, `0` ballots cast, audit-logged as `ADMIN_DEADLINE_ADJUSTED`) and inline **Adjust Freeze** drawers on `/admin` and `/setup` so an organizer who set an early rehearsal freeze time can unlock edits without purging the instance.
+  - Added regression tests in `tests/test_voting.php` (Test 19) and `tests/test_http_security.php` (HTTP 14).
+
 ## [0.9.1] - 2026-12-09
 
 ### Changed

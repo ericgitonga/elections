@@ -1274,6 +1274,144 @@ try {
         http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
     });
 
+    // 14. Purge clears stale Live Election Ready banner, failed recreate leaves no stale banner/orphans, and Adjust Freeze recovers early deadline (Issue #60)
+    http_test('Purge clears stale ready banner, failed recreate stays clean, and Super-Admin Adjust Freeze unlocks early deadline', function () use ($baseUrl, $adminPass, $tmpBase) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 7);
+        $pastFreeze = date('Y-m-d\TH:i', time() - 3600);
+        $invalidLaterFreeze = date('Y-m-d\TH:i', time() + 86400 * 14);
+        $validNewFreeze = date('Y-m-d\TH:i', time() + 86400 * 3);
+
+        // 14a. Create tenant cleanly -> Live Election Ready banner renders
+        $createRes = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'AGAA Repro Test',
+            'tenant_slug'            => 'agaa-repro',
+            'short_code'             => 'AGAR',
+            'election_title'         => 'AGAA 2027 Repro',
+            'polls_open_at'          => $futureOpen,
+            'edit_deadline_at'       => $pastFreeze,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'AGAR-RO-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Alice One,alice@agar.org,Y\nBob Two,bob@agar.org,Y",
+            'positions'              => [
+                ['title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($createRes['status'] === 303 && $createRes['location'] === '/setup', 'Created /agaa-repro/ successfully');
+
+        $afterCreate = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(str_contains($afterCreate['body'], 'Live Election Ready') && str_contains($afterCreate['body'], '/agaa-repro/'), 'Setup displays Live Election Ready banner right after creation');
+        assert_ok(str_contains($afterCreate['body'], 'Adjust Freeze'), 'Setup shows Adjust Freeze button for early-frozen unfinalized tenant');
+
+        // 14b. Purge tenant via /setup -> stale green banner is gone & portal 404s
+        $purgeRes = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'   => $setupCsrf,
+            'setup_action' => 'purge_tenant',
+            'slug'         => 'agaa-repro',
+        ], $adminC);
+        assert_ok($purgeRes['status'] === 303, 'Purge tenant returned 303');
+
+        $afterPurge = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(!str_contains($afterPurge['body'], 'Live Election Ready'), 'Stale Live Election Ready banner is cleared after purge');
+        $portal404 = http_req('GET', "{$baseUrl}/agaa-repro/", [], $adminC);
+        assert_ok($portal404['status'] === 404, 'Purged portal returns 404');
+
+        // 14c. Attempt failed recreation with edit_deadline_at > polls_open_at -> clear error, NO stale banner, NO orphan dir
+        $failRecreate = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'AGAA Repro Test',
+            'tenant_slug'            => 'agaa-repro',
+            'short_code'             => 'AGAR',
+            'election_title'         => 'AGAA 2027 Repro',
+            'polls_open_at'          => $futureOpen,
+            'edit_deadline_at'       => $invalidLaterFreeze,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'AGAR-RO-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Alice One,alice@agar.org,Y\nBob Two,bob@agar.org,Y",
+            'positions'              => [
+                ['title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($failRecreate['status'] === 303 && $failRecreate['location'] === '/setup', 'Failed recreation redirects via PRG back to /setup');
+        $afterFail = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            $afterFail['status'] === 200
+            && stripos($afterFail['body'], 'cannot be later than the scheduled polls opening time') !== false
+            && !str_contains($afterFail['body'], 'Live Election Ready'),
+            'Failed recreation shows clear deadline error without any stale Live Election Ready banner'
+        );
+        assert_ok(!is_dir("{$tmpBase}/tenants/agaa-repro"), 'Failed recreation leaves no orphan tenant directory on disk');
+
+        // 14d. Recreate with early past freeze deadline -> unlock via Super-Admin Adjust Freeze on /admin
+        $recreate2 = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'AGAA Repro Test',
+            'tenant_slug'            => 'agaa-repro',
+            'short_code'             => 'AGAR',
+            'election_title'         => 'AGAA 2027 Repro',
+            'polls_open_at'          => $futureOpen,
+            'edit_deadline_at'       => $pastFreeze,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'AGAR-RO-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Alice One,alice@agar.org,Y\nBob Two,bob@agar.org,Y",
+            'positions'              => [
+                ['title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($recreate2['status'] === 303, 'Recreated /agaa-repro/ cleanly');
+
+        $adminPage = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($adminPage['body'], 'Adjust Freeze'), '/admin shows Adjust Freeze recovery control for early-frozen tenant');
+        $adminCsrf = extract_input($adminPage['body'], 'csrf_token');
+
+        $adjRes = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'       => $adminCsrf,
+            'admin_action'     => 'adjust_deadline',
+            'slug'             => 'agaa-repro',
+            'edit_deadline_at' => $validNewFreeze,
+        ], $adminC);
+        assert_ok($adjRes['status'] === 303, 'Super-Admin adjust_deadline returned 303');
+
+        $adminAfter = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(
+            str_contains($adminAfter['body'], 'Review Mode edits are now unlocked')
+            && str_contains($adminAfter['body'], 'voter-drawer-agaa-repro'),
+            'Super-Admin Adjust Freeze unlocked Review Mode and restored + Add Voters drawer'
+        );
+
+        // 14e. Purge via /admin also clears /setup cached banner
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $adminCsrf,
+            'admin_action' => 'purge_tenant',
+            'slug'         => 'agaa-repro',
+        ], $adminC);
+        $setupFinal = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(!str_contains($setupFinal['body'], 'Live Election Ready'), 'Purging via /admin also clears stale /setup banner');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

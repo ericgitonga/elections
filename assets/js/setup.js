@@ -113,7 +113,57 @@ document.addEventListener('DOMContentLoaded', function () {
     });
     applyElectionModeDefaults(getSelectedElectionMode(), true);
 
+    const pollsOpenInput = document.getElementById('polls-open-at');
+    const editDeadlineInput = document.getElementById('edit-deadline-at');
+    const pollsOverrideSelect = document.getElementById('polls-status-override');
+    const editDeadlineErr = document.getElementById('edit-deadline-error');
+    const setupWizardForm = document.getElementById('setup-wizard-form');
+
+    function validateStep2Deadline() {
+        if (!editDeadlineInput || !pollsOpenInput) return true;
+        const overrideMode = pollsOverrideSelect ? pollsOverrideSelect.value : '';
+        if (overrideMode !== 'open' && pollsOpenInput.value) {
+            editDeadlineInput.max = pollsOpenInput.value;
+        } else {
+            editDeadlineInput.removeAttribute('max');
+        }
+        const dVal = editDeadlineInput.value.trim();
+        const oVal = pollsOpenInput.value.trim();
+        if (dVal !== '' && oVal !== '' && overrideMode !== 'open' && dVal > oVal) {
+            if (editDeadlineErr) {
+                editDeadlineErr.textContent = 'Freeze deadline cannot be later than Polls Opening (' + oVal.replace('T', ' ') + '). Move Polls Opening later, choose "Open Immediately", or clear the freeze deadline.';
+                editDeadlineErr.hidden = false;
+            }
+            editDeadlineInput.setCustomValidity('Constitutional freeze deadline cannot be later than Polls Opening time.');
+            return false;
+        }
+        if (editDeadlineErr) {
+            editDeadlineErr.textContent = '';
+            editDeadlineErr.hidden = true;
+        }
+        editDeadlineInput.setCustomValidity('');
+        return true;
+    }
+
+    if (editDeadlineInput) editDeadlineInput.addEventListener('change', validateStep2Deadline);
+    if (pollsOpenInput) pollsOpenInput.addEventListener('change', validateStep2Deadline);
+    if (pollsOverrideSelect) pollsOverrideSelect.addEventListener('change', validateStep2Deadline);
+    if (setupWizardForm) {
+        setupWizardForm.addEventListener('submit', function (e) {
+            if (!validateStep2Deadline()) {
+                e.preventDefault();
+                goToStep('2');
+                if (editDeadlineInput) editDeadlineInput.focus();
+            }
+        });
+    }
+    validateStep2Deadline();
+
     function goToStep(stepNum) {
+        if (String(stepNum) !== '1' && String(stepNum) !== '2' && !validateStep2Deadline()) {
+            if (editDeadlineInput) editDeadlineInput.focus();
+            return;
+        }
         tabs.forEach(function (t) {
             t.classList.toggle('active', t.getAttribute('data-step') === String(stepNum));
         });

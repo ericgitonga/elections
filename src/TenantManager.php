@@ -749,7 +749,15 @@ class TenantManager {
                 throw new InvalidArgumentException('Invalid constitutional modification deadline format.');
             }
             if ($openTs !== false && $deadlineTs > $openTs && (($configPayload['schedule']['statusOverride'] ?? '') !== 'open')) {
-                throw new InvalidArgumentException('Constitutional modification deadline cannot be later than the scheduled polls opening time.');
+                $tzName = (string)($configPayload['organization']['timezone'] ?? 'UTC');
+                try {
+                    $tzObj = new \DateTimeZone($tzName);
+                } catch (\Throwable $e) {
+                    $tzObj = new \DateTimeZone('UTC');
+                }
+                $dFmt = (new \DateTimeImmutable('@' . $deadlineTs))->setTimezone($tzObj)->format('j M Y, H:i T');
+                $oFmt = (new \DateTimeImmutable('@' . $openTs))->setTimezone($tzObj)->format('j M Y, H:i T');
+                throw new InvalidArgumentException("Constitutional modification deadline ({$dFmt}) cannot be later than the scheduled polls opening time ({$oFmt}). Move the freeze deadline earlier, push Polls Opening later, or leave the freeze deadline blank.");
             }
         }
         $configPayload['design'] = [
@@ -1225,6 +1233,121 @@ class TenantManager {
             json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
             LOCK_EX
         );
+        Database::resetConnections();
+        return $validated;
+    }
+
+    /**
+     * Super-Admin recovery: adjust or clear the constitutional freeze deadline (and optionally
+     * Polls Opening) on an unfinalized portal before any ballots have been cast so an organizer
+     * who set an early rehearsal freeze time can resume edits without purging the instance.
+     */
+    public static function adminAdjustEditDeadline(
+        string $slug,
+        string $newDeadlineRaw,
+        ?string $newPollsOpenRaw = null,
+        ?string $newNote = null
+    ): TenantConfig {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        if ($tenant->isDesignFinalized()) {
+            throw new \RuntimeException('This portal design has already been confirmed and baked in stone; its freeze deadline can no longer be changed.');
+        }
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        if ($engine->isPollsFormallyClosed()) {
+            throw new \RuntimeException('Polls have already been formally closed; freeze deadline cannot be changed.');
+        }
+
+        $turnout = $engine->getAggregateTurnout();
+        $ballotsCast = (int)($turnout['ballots_cast'] ?? 0);
+        if ($ballotsCast > 0) {
+            throw new \RuntimeException("Cannot adjust freeze deadline because {$ballotsCast} ballot(s) have already been cast.");
+        }
+
+        $tzName = (string)($raw['organization']['timezone'] ?? $tenant->timezone);
+        try {
+            $tzObj = new \DateTimeZone($tzName);
+        } catch (\Throwable $e) {
+            $tzName = $tenant->timezone;
+            $tzObj = new \DateTimeZone($tzName);
+        }
+
+        $parseLocalDt = static function (string $val) use ($tzObj): string {
+            $val = trim($val);
+            if ($val === '') {
+                return '';
+            }
+            try {
+                $dt = new \DateTimeImmutable($val, $tzObj);
+                return $dt->format('c');
+            } catch (\Throwable $e) {
+                throw new InvalidArgumentException("Invalid date/time value: '{$val}'.");
+            }
+        };
+
+        $sched = is_array($raw['schedule'] ?? null) ? $raw['schedule'] : [];
+        $oldOpen = (string)($sched['pollsOpenAt'] ?? '');
+        if ($newPollsOpenRaw !== null && trim($newPollsOpenRaw) !== '') {
+            $sched['pollsOpenAt'] = $parseLocalDt($newPollsOpenRaw);
+        }
+        $raw['schedule'] = $sched;
+
+        $design = is_array($raw['design'] ?? null) ? $raw['design'] : [
+            'status'           => 'review',
+            'finalizedAt'      => '',
+            'finalizedBy'      => '',
+            'editDeadlineAt'   => '',
+            'editDeadlineNote' => '',
+        ];
+        $oldDeadline = (string)($design['editDeadlineAt'] ?? '');
+        $newDeadlineIso = trim($newDeadlineRaw) !== '' ? $parseLocalDt($newDeadlineRaw) : '';
+        if ($newDeadlineIso !== '') {
+            $dTs = strtotime($newDeadlineIso);
+            $oTs = strtotime((string)($raw['schedule']['pollsOpenAt'] ?? ''));
+            if ($dTs !== false && $oTs !== false && $dTs > $oTs && (($raw['schedule']['statusOverride'] ?? '') !== 'open')) {
+                $dFmt = (new \DateTimeImmutable('@' . $dTs))->setTimezone($tzObj)->format('j M Y, H:i T');
+                $oFmt = (new \DateTimeImmutable('@' . $oTs))->setTimezone($tzObj)->format('j M Y, H:i T');
+                throw new InvalidArgumentException("New freeze deadline ({$dFmt}) cannot be later than Polls Opening ({$oFmt}). Also enter a later Polls Opening time in the second field.");
+            }
+        }
+        $design['editDeadlineAt'] = $newDeadlineIso;
+        if ($newNote !== null) {
+            $design['editDeadlineNote'] = mb_substr(trim($newNote), 0, 220);
+        }
+        $raw['design'] = $design;
+
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        if ($validated->isEditDeadlinePassed()) {
+            throw new InvalidArgumentException('The effective freeze deadline is still in the past. Enter a future Freeze Deadline (and if Polls Opening has already passed, enter a future Polls Opening time as well).');
+        }
+
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        try {
+            $stmt = $pdo->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+            $stmt->execute([
+                ':action'  => 'ADMIN_DEADLINE_ADJUSTED',
+                ':details' => json_encode([
+                    'old_deadline' => $oldDeadline,
+                    'new_deadline' => $newDeadlineIso,
+                    'old_open'     => $oldOpen,
+                    'new_open'     => (string)($raw['schedule']['pollsOpenAt'] ?? ''),
+                ]),
+                ':at'      => date('Y-m-d H:i:s'),
+            ]);
+        } catch (\Throwable $ignored) {
+        }
+
         Database::resetConnections();
         return $validated;
     }

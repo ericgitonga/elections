@@ -97,7 +97,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 </a>
             <?php endif; ?>
             <button type="button" class="btn btn-secondary" onclick="window.print()">&#128438; Print / Save Receipt</button>
-            <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="btn btn-primary">Returning Officer Portal &rarr;</a>
+            <a href="<?= htmlspecialchars($tenant->url()) ?>" class="btn btn-primary">Return to Ballot Portal</a>
         </div>
     </div>
 <?php else: ?>

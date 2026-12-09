@@ -21,12 +21,15 @@ require_once __DIR__ . '/../src/Database.php';
 require_once __DIR__ . '/../src/VoteEngine.php';
 require_once __DIR__ . '/../src/TenantManager.php';
 require_once __DIR__ . '/../src/PlatformAuth.php';
+require_once __DIR__ . '/../src/Mailer.php';
+require_once __DIR__ . '/../src/NominationEngine.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
 use ElectionEngine\PlatformAuth;
 use ElectionEngine\Database;
 use ElectionEngine\VoteEngine;
+use ElectionEngine\NominationEngine;
 use ElectionEngine\ElectionRuleException;
 
 $passed = 0;
@@ -808,6 +811,141 @@ PHP;
         assert_true($blockedAfterFinalize, 'Finalized portal permanently blocks timing/config edits');
 
         TenantManager::purgeTenant('agaa-review-test');
+    });
+
+    // 16. Integrated Nominations Workflow: good-standing dropdown, Accept/Decline, folder/ZIP ingestion & auto-population
+    test_case('Integrated Nominations Workflow: good-standing roll, Accept/Decline, folder ZIP & auto-populate nominees', function () use ($tmpBase) {
+        $futureOpen = date('c', time() + 86400 * 14);
+        $payload = [
+            'tenantId'     => 'nom-workflow-test',
+            'isDemo'       => false,
+            'organization' => [
+                'name'          => 'Alumni Governance Association',
+                'shortCode'     => 'AGA',
+                'electionTitle' => '2027 Executive Elections',
+            ],
+            'schedule' => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+            'governance' => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+            'modules' => ['nominees' => true, 'nominations' => true, 'register' => true, 'safeguards' => true, 'practice' => true],
+            'positions' => [
+                [
+                    'id' => 'chairperson', 'title' => 'Chairperson', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                    'candidates' => [['id' => 'p1', 'name' => 'Placeholder Chair']],
+                ],
+                [
+                    'id' => 'exec_comm', 'title' => 'Executive Committee', 'seats' => 2, 'minSelections' => 1, 'maxSelections' => 2,
+                    'candidates' => [['id' => 'p2', 'name' => 'Placeholder Comm 1'], ['id' => 'p3', 'name' => 'Placeholder Comm 2']],
+                ],
+            ],
+        ];
+        $csv = "Jane Wanjiku,jane@aga.org,Y\nPeter Otieno,peter@aga.org,Y\nMary Njeri,mary@aga.org,Y\nDavid Kamau,david@aga.org,Y\nGuest Observer,obs@aga.org,N\n";
+        $created = TenantManager::instantiateTenant($payload, 'AGA-PIN-2027', $csv, 'https://elections.test');
+        $tenant = $created['tenant'];
+        $nom = new NominationEngine($tenant);
+
+        // Only 4 good-standing members returned (observer excluded, no email in public list)
+        $members = $nom->getGoodStandingMembers(false);
+        assert_eq(4, count($members), 'Exactly 4 good-standing members listed');
+        assert_true(!array_key_exists('email', $members[0]), 'Public good-standing list exposes zero email PII');
+
+        $byName = [];
+        foreach ($members as $m) {
+            $byName[$m['member_name']] = (int)$m['id'];
+        }
+
+        // Verify nominator by registered email and submit online nominations
+        $verified = $nom->verifyNominator('david@aga.org');
+        assert_true($verified !== null && $verified['member_name'] === 'David Kamau', 'Nominator verified by registered email');
+        assert_true($nom->verifyNominator('obs@aga.org') === null, 'Non-voting observer rejected as nominator');
+
+        $sub1 = $nom->submitNominationForm($byName['David Kamau'], [
+            'chairperson' => [$byName['Jane Wanjiku']],
+            'exec_comm'   => [$byName['Peter Otieno'], $byName['Mary Njeri']],
+        ], 'online');
+        assert_eq(3, $sub1['submitted_count'], '3 nominations recorded across 2 positions');
+
+        $sub2 = $nom->submitNominationForm($byName['Mary Njeri'], [
+            'chairperson' => [$byName['David Kamau']],
+        ], 'online');
+        assert_eq(1, $sub2['submitted_count'], 'Second member nominated David Kamau for Chair');
+
+        // Close nominations period -> new online nomination blocked
+        $nom->setNominationsOpen(false);
+        $blockedAfterClose = false;
+        try {
+            $nom->submitNominationForm($byName['Peter Otieno'], ['chairperson' => [$byName['Mary Njeri']]], 'online');
+        } catch (ElectionRuleException $e) {
+            $blockedAfterClose = str_contains($e->getMessage(), 'closed');
+        }
+        assert_true($blockedAfterClose, 'Online nominations blocked once nomination period closes');
+
+        // Committee marks Accept / Decline
+        $nom->setNomineeDecision('chairperson', $byName['Jane Wanjiku'], 'accepted');
+        $nom->setNomineeDecision('chairperson', $byName['David Kamau'], 'declined');
+        $nom->setNomineeDecision('exec_comm', $byName['Peter Otieno'], 'accepted');
+        $nom->setNomineeDecision('exec_comm', $byName['Mary Njeri'], 'accepted');
+
+        $reg = $nom->getCommitteeNominationsByPosition();
+        assert_eq('Chairperson', $reg['positions'][0]['position_title'], 'Chair listed first in committee register');
+        assert_eq('Executive Committee', $reg['positions'][1]['position_title'], 'Exec Comm listed second');
+        assert_eq(3, $reg['summary']['accepted_count'], '3 accepted nominees');
+        assert_eq(1, $reg['summary']['declined_count'], '1 declined nominee');
+
+        // Build a real ZIP bundle containing flat files (Jane) + per-nominee subfolder + DOCX (Peter)
+        $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+        $docxTmp = $tmpBase . '/peter_goals.docx';
+        $dzip = new ZipArchive();
+        $dzip->open($docxTmp, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $dzip->addFromString('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Transparent financial reporting for all alumni.</w:t></w:r></w:p><w:p><w:r><w:t>Strengthen mentorship chapters nationwide.</w:t></w:r></w:p></w:body></w:document>');
+        $dzip->close();
+
+        $bundleZip = $tmpBase . '/nominees_folder.zip';
+        $bzip = new ZipArchive();
+        $bzip->open($bundleZip, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $bzip->addFromString('Nominees/Jane_Wanjiku.png', (string)$tinyPng);
+        $bzip->addFromString('Nominees/Jane_Wanjiku.txt', "Goal 1: Modernize alumni governance.\n\nGoal 2: Expand annual scholarships.");
+        $bzip->addFromString('Nominees/Peter Otieno/passport.png', (string)$tinyPng);
+        $bzip->addFile($docxTmp, 'Nominees/Peter Otieno/goals.docx');
+        $bzip->addFromString('Nominees/Unknown_Person.txt', 'Should be reported unmatched');
+        $bzip->close();
+
+        $ingest = $nom->ingestNomineeFolderUploads([], $bundleZip);
+        assert_eq(2, $ingest['matched_photos'], 'Matched both flat and subfolder passport photos');
+        assert_eq(2, $ingest['matched_writeups'], 'Matched both .txt and .docx goals write-ups');
+        assert_eq(1, count($ingest['unmatched_files']), 'Unmatched file clearly reported');
+
+        // Process & auto-populate official nominees list
+        $pop = $nom->processAndPopulateNomineesList('Electoral Committee');
+        assert_eq(2, $pop['populated_positions'], 'Populated both positions');
+        assert_eq(3, $pop['populated_candidates'], 'Populated 3 accepted candidates (declined excluded)');
+        assert_eq(2, $pop['photos_attached'], '2 passport photos attached');
+        assert_eq(2, $pop['writeups_attached'], '2 goals write-ups attached');
+
+        $reloaded = TenantManager::loadTenant('nom-workflow-test');
+        assert_eq(1, count($reloaded->positions[0]['candidates']), 'Chairperson has only accepted Jane Wanjiku (declined David excluded)');
+        assert_eq('Jane Wanjiku', $reloaded->positions[0]['candidates'][0]['name'], 'Jane Wanjiku populated as Chair nominee');
+        assert_true(str_starts_with($reloaded->positions[0]['candidates'][0]['photo'], '/nom-workflow-test/media/nom_'), 'Sanitized passport photo URL attached to Jane Wanjiku');
+        assert_true(str_contains($reloaded->positions[0]['candidates'][0]['statements'][0] ?? '', 'Modernize alumni governance'), 'TXT write-up paragraphs attached');
+
+        $execCands = [];
+        foreach ($reloaded->positions[1]['candidates'] as $ec) {
+            $execCands[$ec['name']] = $ec;
+        }
+        assert_true(isset($execCands['Peter Otieno']) && isset($execCands['Mary Njeri']), 'Both accepted Exec Comm nominees populated');
+        assert_true(str_contains($execCands['Peter Otieno']['statements'][0] ?? '', 'Transparent financial reporting'), 'DOCX goals write-up extracted & attached to Peter Otieno');
+
+        // Finalize portal -> subsequent nomination processing strictly blocked
+        TenantManager::finalizeTenantDesign('nom-workflow-test', 'Electoral Committee', true);
+        $lockedNom = new NominationEngine(TenantManager::loadTenant('nom-workflow-test'));
+        $blockedFinal = false;
+        try {
+            $lockedNom->setNomineeDecision('chairperson', $byName['Jane Wanjiku'], 'declined');
+        } catch (ElectionRuleException $e) {
+            $blockedFinal = true;
+        }
+        assert_true($blockedFinal, 'Finalized portal locks nomination decisions');
+
+        TenantManager::purgeTenant('nom-workflow-test');
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

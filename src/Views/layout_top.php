@@ -15,7 +15,12 @@
  */
 $pageSubtitle = $pageSubtitle ?? ($isPractice ?? false ? ($tenant->tagline . ' — Practice Sandbox') : $tenant->tagline);
 $showHeaderNav = $showHeaderNav ?? true;
+$showRoHeaderBtn = $showRoHeaderBtn ?? false;
 $isPracticeFlag = !empty($isPractice);
+$isCommitteeOrAdmin = (
+    (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false)
+    || ee_is_super_admin_session()
+);
 $themeVars = $tenant->cssThemeVariables();
 $demoResetCsrf = ($tenant->isDemo || $tenant->isSandbox()) ? ee_csrf_token($tenant->tenantId, 'demo_reset_csrf') : '';
 $demoFlash = ($tenant->isDemo || $tenant->isSandbox()) ? ee_session_get($tenant->tenantId, 'demo_flash', '') : '';
@@ -59,6 +64,8 @@ if ($demoFlash !== '') {
         <div class="demo-banner-actions">
             <a href="<?= htmlspecialchars($tenant->url('?token=DEMO-VOTR-0001')) ?>" class="demo-action-btn demo-action-btn-accent">Try Sample Voter</a>
             <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="demo-action-btn">Practice Sandbox</a>
+            <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" class="demo-action-btn">Nominate</a>
+            <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="demo-action-btn">Committee</a>
             <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="demo-action-btn">RO Dashboard</a>
             <a href="/setup" class="demo-action-btn">Configure Organization</a>
             <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
@@ -79,7 +86,10 @@ if ($demoFlash !== '') {
         </div>
         <div class="demo-banner-actions">
             <a href="<?= htmlspecialchars($tenant->url('?token=' . urlencode($tenant->testVoterToken))) ?>" class="demo-action-btn demo-action-btn-accent">Test Sandbox Ballot</a>
-            <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn">Review &amp; Edit</a>
+            <?php if ($isCommitteeOrAdmin): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="demo-action-btn">Committee Console</a>
+                <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn">RO &amp; Review</a>
+            <?php endif; ?>
             <a href="/setup" class="demo-action-btn">Submit Proof of Payment</a>
             <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
                 <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
@@ -98,14 +108,17 @@ if ($demoFlash !== '') {
             </span>
             <span>
                 <?php if ($reviewEditable): ?>
-                    Testing &amp; pre-finalization edits open<?= $tenant->effectiveEditDeadlineTimestamp() !== null ? (' until ' . htmlspecialchars($tenant->editDeadlineLabel())) : '' ?> &mdash; confirm design in the RO Console to lock in stone.
+                    Testing &amp; pre-finalization review open<?= $tenant->effectiveEditDeadlineTimestamp() !== null ? (' until ' . htmlspecialchars($tenant->editDeadlineLabel())) : '' ?>.
                 <?php else: ?>
                     <?= htmlspecialchars($tenant->designLockReason()) ?>
                 <?php endif; ?>
             </span>
         </div>
         <div class="demo-banner-actions">
-            <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn demo-action-btn-accent">RO &amp; Review Console</a>
+            <?php if ($isCommitteeOrAdmin): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="demo-action-btn">Committee Console</a>
+                <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn demo-action-btn-accent">RO &amp; Review</a>
+            <?php endif; ?>
             <?php if (!empty($tenant->modules['practice'])): ?>
                 <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="demo-action-btn">Practice Sandbox</a>
             <?php endif; ?>
@@ -152,6 +165,12 @@ if ($demoFlash !== '') {
                         <span>Meet the Candidates</span>
                     </a>
                 <?php endif; ?>
+                <?php if (!empty($tenant->modules['nominations']) && ($tenant->isDemo || $tenant->isDesignEditable())): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" class="ro-badge-btn">
+                        <span>&#128221;</span>
+                        <span>Nominate</span>
+                    </a>
+                <?php endif; ?>
                 <?php if (!empty($tenant->modules['register'])): ?>
                     <a href="<?= htmlspecialchars($tenant->url('register')) ?>" class="ro-badge-btn">
                         <span>&#128203;</span>
@@ -170,10 +189,12 @@ if ($demoFlash !== '') {
                         <span>Election Rules</span>
                     </a>
                 <?php endif; ?>
+                <?php if ($showRoHeaderBtn): ?>
                 <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="ro-badge-btn ro-trigger-btn">
                     <span>&#9878;</span>
                     <span>Returning Officer</span>
                 </a>
+                <?php endif; ?>
             <?php endif; ?>
         </div>
     </div>

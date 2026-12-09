@@ -248,6 +248,34 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    const loadExecSlateBtn = document.getElementById('load-exec-slate-btn');
+    if (loadExecSlateBtn && positionsContainer) {
+        loadExecSlateBtn.addEventListener('click', function () {
+            const preset = [
+                { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
+                { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
+                { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
+                { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
+                { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
+            ];
+            positionsContainer.innerHTML = '';
+            nextPosIdx = 0;
+            preset.forEach(function (spec) {
+                const card = createPositionCard(nextPosIdx);
+                const titleInput = card.querySelector('input[name$="[title]"]');
+                const descInput = card.querySelector('input[name$="[description]"]');
+                const seatsInput = card.querySelector('input[name$="[seats]"]');
+                const maxInput = card.querySelector('input[name$="[max]"]');
+                if (titleInput) titleInput.value = spec.title;
+                if (descInput) descInput.value = spec.desc;
+                if (seatsInput) seatsInput.value = String(spec.seats);
+                if (maxInput) maxInput.value = String(spec.seats);
+                positionsContainer.appendChild(card);
+                nextPosIdx++;
+            });
+        });
+    }
+
     if (positionsContainer) {
         positionsContainer.addEventListener('click', function (e) {
             const target = e.target;

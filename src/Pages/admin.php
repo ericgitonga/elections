@@ -943,6 +943,7 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                 <td>
                                     <div class="admin-action-group">
                                         <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Portal</a>
+                                        <a href="<?= htmlspecialchars((string)('/' . $slugSafe . '/nominations')) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Committee</a>
                                         <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">RO</a>
                                         <a href="<?= htmlspecialchars((string)$t['telemetryUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Telemetry</a>
                                         <?php if ($dEditable): ?>

@@ -279,6 +279,195 @@ HTML;
     }
 
     /**
+     * Build the Electoral Committee email requesting an accepted nominee's passport photo & goals write-up.
+     *
+     * @param array<string, mixed> $nominee
+     * @return array{to: string, subject: string, text: string, html: string, member_name: string, position_title: string}
+     */
+    public static function buildNomineeProfileRequestEmail(TenantConfig $tenant, array $nominee): array {
+        $to = trim((string)($nominee['email'] ?? ''));
+        $memberName = trim((string)($nominee['member_name'] ?? 'Accredited Member'));
+        $positionTitle = trim((string)($nominee['position_title'] ?? 'Office'));
+        $safeStem = preg_replace('/[^A-Za-z0-9]+/', '_', $memberName);
+        $safeStem = trim((string)$safeStem, '_') ?: 'Nominee';
+
+        $subject = sprintf('%s — Request for Passport Photo & Goals Write-Up (%s)', $tenant->orgName, $positionTitle);
+
+        $textLines = [
+            "Dear {$memberName},",
+            '',
+            "Thank you for accepting your nomination for the position of {$positionTitle} in the {$tenant->orgName} — {$tenant->electionTitle}.",
+            '',
+            'To prepare the official Candidates Profile page ahead of voting, please reply to this email with:',
+            "  1. A clear passport-style photograph (JPEG, PNG, or WebP — suggested filename: {$safeStem}.jpg)",
+            "  2. A brief write-up of your goals in office (plain text .txt or Word .docx — suggested filename: {$safeStem}.txt)",
+            '',
+            "If you have any questions, please reach out to {$tenant->contactLabel}.",
+            '',
+            "— {$tenant->orgName} Electoral Committee",
+        ];
+        $text = implode("\n", $textLines);
+
+        $escOrg = htmlspecialchars($tenant->orgName, ENT_QUOTES, 'UTF-8');
+        $escTitle = htmlspecialchars($tenant->electionTitle, ENT_QUOTES, 'UTF-8');
+        $escName = htmlspecialchars($memberName, ENT_QUOTES, 'UTF-8');
+        $escPos = htmlspecialchars($positionTitle, ENT_QUOTES, 'UTF-8');
+        $escStem = htmlspecialchars($safeStem, ENT_QUOTES, 'UTF-8');
+        $escContact = htmlspecialchars($tenant->contactLabel, ENT_QUOTES, 'UTF-8');
+        $primary = htmlspecialchars($tenant->primaryColor, ENT_QUOTES, 'UTF-8');
+        $accent = htmlspecialchars($tenant->accentColor, ENT_QUOTES, 'UTF-8');
+
+        $html = <<<HTML
+<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:580px;margin:0 auto;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+  <div style="background:{$primary};color:#ffffff;padding:20px 24px;border-bottom:4px solid {$accent};">
+    <div style="font-size:18px;font-weight:700;">{$escOrg}</div>
+    <div style="font-size:13px;opacity:0.9;margin-top:4px;">Electoral Committee &mdash; {$escTitle}</div>
+  </div>
+  <div style="padding:24px;">
+    <p style="margin:0 0 14px;">Dear <strong>{$escName}</strong>,</p>
+    <p style="margin:0 0 14px;line-height:1.55;">Thank you for accepting your nomination for <strong>{$escPos}</strong>. To publish your official candidate profile, please reply with:</p>
+    <ul style="margin:0 0 16px;padding-left:20px;line-height:1.6;">
+      <li><strong>Passport Photograph</strong> (JPEG, PNG, or WebP &mdash; suggested filename: <code>{$escStem}.jpg</code>)</li>
+      <li><strong>Brief Write-Up of Your Goals in Office</strong> (TXT or Word DOCX &mdash; suggested filename: <code>{$escStem}.txt</code>)</li>
+    </ul>
+    <p style="font-size:12px;color:#475569;margin:0;">Need assistance? Contact {$escContact}.</p>
+  </div>
+</div>
+HTML;
+
+        return [
+            'to'             => $to,
+            'subject'        => $subject,
+            'text'           => $text,
+            'html'           => $html,
+            'member_name'    => $memberName,
+            'position_title' => $positionTitle,
+        ];
+    }
+
+    /**
+     * Send (or simulate in Demo/Preview) a passport photo & goals write-up request email to an accepted nominee.
+     *
+     * @param array<string, mixed> $nominee
+     * @return array{ok: bool, status: string, transport: string, message: string, preview: array<string, string>}
+     */
+    public static function sendNomineeProfileRequest(TenantConfig $tenant, array $nominee): array {
+        $email = self::buildNomineeProfileRequestEmail($tenant, $nominee);
+        $to = $email['to'];
+        if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => 'validation',
+                'message'   => "No valid email address on file for {$email['member_name']}.",
+                'preview'   => $email,
+            ];
+        }
+
+        $mode = self::transportMode($tenant);
+        if ($mode === 'locked_sandbox') {
+            return [
+                'ok'        => false,
+                'status'    => 'locked',
+                'transport' => 'locked_sandbox',
+                'message'   => 'Nominee profile request emails unlock once this organization is activated from Unpaid Sandbox mode.',
+                'preview'   => $email,
+            ];
+        }
+        if ($mode === 'simulated') {
+            return [
+                'ok'        => true,
+                'status'    => 'simulated',
+                'transport' => 'demo_simulator',
+                'message'   => "Demo photo & goals request simulated for {$email['member_name']} ({$to}).",
+                'preview'   => $email,
+            ];
+        }
+
+        $fromEmail = trim((string)ee_cfg('MAIL_FROM_EMAIL', (string)ee_cfg('SMTP_USER', 'elections@ericgitonga.com')));
+        $fromName = self::sanitizeHeaderValue($tenant->orgName . ' Electoral Committee');
+        $fromHeader = "{$fromName} <{$fromEmail}>";
+
+        if ($mode === 'smtp') {
+            $err = self::sendViaSmtp(
+                trim((string)ee_cfg('SMTP_HOST', 'smtp.gmail.com')),
+                (int)ee_cfg('SMTP_PORT', '587'),
+                trim((string)ee_cfg('SMTP_USER', '')),
+                (string)ee_cfg('SMTP_PASS', ''),
+                $fromEmail,
+                $fromName,
+                $to,
+                self::sanitizeHeaderValue($email['subject']),
+                $email['text'],
+                $email['html']
+            );
+            return [
+                'ok'        => $err === null,
+                'status'    => $err === null ? 'sent' : 'failed',
+                'transport' => 'smtp',
+                'message'   => $err === null ? "Photo & goals request emailed to {$email['member_name']} ({$to})." : "SMTP delivery failed: {$err}",
+                'preview'   => $email,
+            ];
+        }
+
+        if ($mode === 'resend') {
+            $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
+            $payload = json_encode([
+                'from'    => $fromHeader,
+                'to'      => [$to],
+                'subject' => self::sanitizeHeaderValue($email['subject']),
+                'html'    => $email['html'],
+                'text'    => $email['text'],
+            ], JSON_UNESCAPED_SLASHES);
+            $ctx = stream_context_create([
+                'http' => [
+                    'method'        => 'POST',
+                    'header'        => "Authorization: Bearer {$apiKey}\r\nContent-Type: application/json\r\n",
+                    'content'       => (string)$payload,
+                    'ignore_errors' => true,
+                    'timeout'       => 10,
+                ],
+            ]);
+            @file_get_contents('https://api.resend.com/emails', false, $ctx);
+            $statusLine = $http_response_header[0] ?? '';
+            $httpCode = preg_match('#^HTTP/\S+\s+(\d{3})#', $statusLine, $m) ? (int)$m[1] : 0;
+            return [
+                'ok'        => ($httpCode >= 200 && $httpCode < 300),
+                'status'    => ($httpCode >= 200 && $httpCode < 300) ? 'sent' : 'failed',
+                'transport' => 'resend',
+                'message'   => ($httpCode >= 200 && $httpCode < 300)
+                    ? "Photo & goals request emailed via Resend to {$to}."
+                    : "Resend relay returned HTTP {$httpCode}.",
+                'preview'   => $email,
+            ];
+        }
+
+        if ($mode === 'php_mail') {
+            $headers = [
+                'MIME-Version: 1.0',
+                'Content-Type: text/plain; charset=UTF-8',
+                'From: ' . $fromHeader,
+            ];
+            $sent = @mail($to, self::sanitizeHeaderValue($email['subject']), $email['text'], implode("\r\n", $headers));
+            return [
+                'ok'        => $sent,
+                'status'    => $sent ? 'sent' : 'failed',
+                'transport' => 'php_mail',
+                'message'   => $sent ? "Photo & goals request handed to server mail relay for {$to}." : "Server mail() failed for {$to}.",
+                'preview'   => $email,
+            ];
+        }
+
+        return [
+            'ok'        => false,
+            'status'    => 'unconfigured',
+            'transport' => 'unconfigured',
+            'message'   => 'Outbound email relay is not configured on this server. Copy the Accepted Nominees checklist or configure SMTP/Resend.',
+            'preview'   => $email,
+        ];
+    }
+
+    /**
      * Minimal, zero-dependency RFC 5321 SMTP client supporting STARTTLS (587) & implicit TLS (465) + AUTH LOGIN.
      * Returns null on success or an error string on failure.
      */

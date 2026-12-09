@@ -31,6 +31,7 @@ require_once __DIR__ . '/src/VoteEngine.php';
 require_once __DIR__ . '/src/TenantManager.php';
 require_once __DIR__ . '/src/PlatformAuth.php';
 require_once __DIR__ . '/src/Mailer.php';
+require_once __DIR__ . '/src/NominationEngine.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
@@ -67,6 +68,8 @@ $knownRootActions = [
     'results', 'results.php',
     'telemetry', 'telemetry.php',
     'nominees', 'nominees.php',
+    'nominate', 'nominate.php',
+    'nominations', 'nominations.php',
     'register', 'register.php',
     'jd', 'jd.php',
     'safeguards', 'safeguards.php',
@@ -195,6 +198,16 @@ switch ($subPath) {
     case 'nominees':
     case 'nominees.php':
         require __DIR__ . '/src/Pages/nominees.php';
+        break;
+
+    case 'nominate':
+    case 'nominate.php':
+        require __DIR__ . '/src/Pages/nominate.php';
+        break;
+
+    case 'nominations':
+    case 'nominations.php':
+        require __DIR__ . '/src/Pages/nominations_committee.php';
         break;
 
     case 'register':

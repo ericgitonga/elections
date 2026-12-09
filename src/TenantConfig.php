@@ -13,7 +13,7 @@ class TenantConfig {
         'demo', 'setup', 'admin', 'api', 'assets', 'src', 'data',
         'tenants', 'fixtures', 'tests', 'practice', 'test_poll',
         'index', 'submit', 'receipt', 'results', 'telemetry',
-        'nominees', 'register', 'jd', 'safeguards', 'media', 'health',
+        'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'media', 'health',
     ];
 
     public string $tenantId;
@@ -290,11 +290,12 @@ class TenantConfig {
         // Modules
         $mods = is_array($data['modules'] ?? null) ? $data['modules'] : [];
         $cfg->modules = [
-            'nominees'   => array_key_exists('nominees', $mods) ? (bool)$mods['nominees'] : true,
-            'register'   => array_key_exists('register', $mods) ? (bool)$mods['register'] : true,
-            'jd'         => array_key_exists('jd', $mods) ? (bool)$mods['jd'] : false,
-            'safeguards' => array_key_exists('safeguards', $mods) ? (bool)$mods['safeguards'] : true,
-            'practice'   => array_key_exists('practice', $mods) ? (bool)$mods['practice'] : true,
+            'nominees'    => array_key_exists('nominees', $mods) ? (bool)$mods['nominees'] : true,
+            'nominations' => array_key_exists('nominations', $mods) ? (bool)$mods['nominations'] : true,
+            'register'    => array_key_exists('register', $mods) ? (bool)$mods['register'] : true,
+            'jd'          => array_key_exists('jd', $mods) ? (bool)$mods['jd'] : false,
+            'safeguards'  => array_key_exists('safeguards', $mods) ? (bool)$mods['safeguards'] : true,
+            'practice'    => array_key_exists('practice', $mods) ? (bool)$mods['practice'] : true,
         ];
 
         // Positions & Candidates

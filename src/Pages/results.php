@@ -651,6 +651,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <?php if ($isSuperAdmin): ?>
                 <a href="<?= htmlspecialchars($tenant->url('telemetry')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128202; Telemetry</a>
             <?php endif; ?>
+            <?php if (!empty($tenant->modules['nominations'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128221; Nominations Committee</a>
+            <?php endif; ?>
             <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; <?= $isAgmMode ? 'Quorum CSV' : 'Turnout CSV' ?></a>
             <?php if (!$tenant->isSandbox()): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=dispatch') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Voter Codes CSV</a>

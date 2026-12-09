@@ -357,6 +357,34 @@ def main() -> int:
             ro_page.wait_for_selector("text=Portal Design Confirmed", timeout=8000)
             assert ro_page.locator("#open-finalize-design-modal-btn").count() == 0, "Finalize button must disappear after locking"
             ro_ctx.close()
+
+            # 4d. Integrated Nominations E2E on Demo: searchable dropdown -> Committee Accept/Decline + RO button visibility
+            nom_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            nom_page = nom_ctx.new_page()
+            nom_page.goto(f"{base_url}/nominate", wait_until="domcontentloaded")
+            assert nom_page.locator("a.ro-trigger-btn").count() == 0, "Regular member nomination page must NOT show RO header button"
+            nom_page.fill("#member-credential", "DEMO-VOTR-0001")
+            nom_page.click("button:has-text('Continue to Nomination Form')")
+            nom_page.wait_for_selector(".nom-combobox-input", timeout=8000)
+            first_combo = nom_page.locator(".nom-combobox-input").first
+            first_combo.click()
+            first_combo.fill("Brian")
+            nom_page.wait_for_selector(".nom-combobox-option:has-text('Brian Kamau')", timeout=5000)
+            nom_page.locator(".nom-combobox-option:has-text('Brian Kamau')").first.dispatch_event("mousedown")
+            nom_page.click("button:has-text('Submit Nominations')")
+            nom_page.wait_for_selector("text=Nomination Submission Confirmed", timeout=8000)
+
+            # Open Electoral Committee Console (/nominations) -> RO button visible, check Accept checkbox
+            nom_page.goto(f"{base_url}/nominations", wait_until="domcontentloaded")
+            nom_page.fill("#committee-pin-input", "246810")
+            nom_page.click("button:has-text('Unlock Electoral Committee Console')")
+            nom_page.wait_for_selector("#nominations-register", timeout=8000)
+            assert nom_page.locator("a.ro-trigger-btn").count() == 1, "Committee Console must show Returning Officer button"
+            accept_cb = nom_page.locator("tr.nom-decision-row:has-text('Brian Kamau') input[data-choice='accepted']").first
+            accept_cb.check()
+            nom_page.wait_for_selector("tr.nom-decision-row:has-text('Brian Kamau') .nom-status-accepted", timeout=5000)
+            nom_ctx.close()
+
             browser.close()
             print("PASSED")
 

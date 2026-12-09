@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+- Fixed candidate portraits not fitting inside their circular frames on the Meet the Candidates (`/nominees`) and Voter Ballot pages: removed conflicting inline square/flex-basis overrides in `src/Pages/nominees.php`, added circular frame containment on `.nominee-portrait-frame`, and added matching circular avatar styling for `.candidate-photo-wrap` / `.candidate-photo` in `assets/css/style.css`.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

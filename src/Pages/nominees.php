@@ -55,31 +55,32 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <div class="nominee-profiles-list">
             <?php foreach ($pos['candidates'] as $cand): ?>
                 <article class="card nominee-profile-card" style="margin-bottom: 1rem;">
-                    <div class="nominee-profile-top" style="display:flex;gap:1.25rem;align-items:flex-start;flex-wrap:wrap;">
-                        <div class="nominee-portrait-frame" style="flex:0 0 110px;">
+                    <div class="nominee-profile-top">
+                        <div class="nominee-portrait-frame">
                             <?php if (!empty($cand['photo'])): ?>
-                                <img src="<?= htmlspecialchars($cand['photo']) ?>" alt="<?= htmlspecialchars($cand['name']) ?>" class="nominee-portrait" style="width:110px;height:110px;object-fit:cover;border-radius:10px;border:2px solid var(--brand-accent-border);" loading="lazy">
+                                <img src="<?= htmlspecialchars($cand['photo']) ?>" alt="<?= htmlspecialchars($cand['name']) ?>" class="nominee-portrait" loading="lazy">
                             <?php else: ?>
-                                <div style="width:110px;height:110px;border-radius:10px;background:var(--brand-accent-subtle);border:2px solid var(--brand-accent-border);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:1.75rem;color:var(--brand-primary);">
+                                <div class="nominee-portrait nominee-portrait-initials">
                                     <?= htmlspecialchars(strtoupper(substr($cand['name'], 0, 2))) ?>
                                 </div>
                             <?php endif; ?>
                         </div>
-                        <div style="flex:1;min-width:220px;">
-                            <h4 style="font-family:var(--font-heading);font-size:1.15rem;color:var(--brand-primary-dark);margin-bottom:0.25rem;">
-                                <?= htmlspecialchars($cand['name']) ?>
-                            </h4>
-                            <?php if (!empty($cand['subtitle'])): ?>
-                                <p style="font-size:0.84rem;color:var(--text-muted);margin-bottom:0.5rem;"><?= htmlspecialchars($cand['subtitle']) ?></p>
-                            <?php endif; ?>
-                            <?php if (!empty($cand['statements'])): ?>
-                                <?php foreach ($cand['statements'] as $para): ?>
-                                    <p style="color:var(--text-secondary);margin-bottom:0.55rem;line-height:1.6;"><?= htmlspecialchars($para) ?></p>
-                                <?php endforeach; ?>
-                            <?php else: ?>
-                                <p style="color:var(--text-muted);font-style:italic;">Candidate statement pending publication.</p>
-                            <?php endif; ?>
-                        </div>
+                        <h4 class="nominee-profile-name">
+                            <?= htmlspecialchars($cand['name']) ?>
+                        </h4>
+                        <div class="nominee-name-rule" aria-hidden="true"></div>
+                        <?php if (!empty($cand['subtitle'])): ?>
+                            <p style="font-size:0.86rem;color:var(--text-muted);margin-top:0.45rem;"><?= htmlspecialchars($cand['subtitle']) ?></p>
+                        <?php endif; ?>
+                    </div>
+                    <div class="nominee-writeup">
+                        <?php if (!empty($cand['statements'])): ?>
+                            <?php foreach ($cand['statements'] as $para): ?>
+                                <p><?= htmlspecialchars($para) ?></p>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <p style="color:var(--text-muted);font-style:italic;text-align:center;">Candidate statement pending publication.</p>
+                        <?php endif; ?>
                     </div>
                 </article>
             <?php endforeach; ?>

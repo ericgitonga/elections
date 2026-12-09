@@ -2,6 +2,16 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.8.0] - 2026-12-09
+
+### Added
+- **RO Winners' Dashboard, Full Written Results Report Page & Downloadable PDF** (#49, #50, #51, #52):
+  - Added `src/ReportGenerator.php` to assemble certified election winners (across primary and closed tie-break run-off rounds), full all-candidate rankings per position, turnout/quorum statistics, and formal executive written report prose.
+  - Added zero-dependency pure-PHP PDF 1.4 generator `src/PdfBuilder.php` producing branded multi-page A4 official reports (`/<slug>/report?download=pdf`) containing the Winners' Dashboard, Executive Written Report, complete results for all candidates, closed run-off breakdowns, RO certification & signature block, and `Page X of Y` footers.
+  - Added a post-closure **Winners' Dashboard — Successful Candidates** section directly inside the Returning Officer Dashboard (`src/Pages/results.php`) displaying each elected candidate's portrait, position won, votes received, and vote share %, alongside **Open Full Written Report**, **Download Report PDF**, and a 1-click **Publish Results to Members** toggle (`VoteEngine::isResultsPublished()` / `setResultsPublished()`).
+  - Built standalone Official Written Election Results Report page (`/<slug>/report`, `src/Pages/report.php`, routed in `router.php`) strictly returning `HTTP 403` before poll closure and before member release, and linked directly on the closed voter portal (`src/Pages/voter_portal.php`) once published.
+  - Expanded unit (`tests/test_voting.php`), HTTP security (`tests/test_http_security.php`), and Playwright E2E (`tests/test_browsers.py`) test suites.
+
 ## [0.7.0] - 2026-12-09
 
 ### Added

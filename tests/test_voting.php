@@ -23,6 +23,8 @@ require_once __DIR__ . '/../src/TenantManager.php';
 require_once __DIR__ . '/../src/PlatformAuth.php';
 require_once __DIR__ . '/../src/Mailer.php';
 require_once __DIR__ . '/../src/NominationEngine.php';
+require_once __DIR__ . '/../src/ReportGenerator.php';
+require_once __DIR__ . '/../src/PdfBuilder.php';
 
 use ElectionEngine\TenantConfig;
 use ElectionEngine\TenantManager;
@@ -30,6 +32,8 @@ use ElectionEngine\PlatformAuth;
 use ElectionEngine\Database;
 use ElectionEngine\VoteEngine;
 use ElectionEngine\NominationEngine;
+use ElectionEngine\ReportGenerator;
+use ElectionEngine\PdfBuilder;
 use ElectionEngine\ElectionRuleException;
 
 $passed = 0;
@@ -946,6 +950,55 @@ PHP;
         assert_true($blockedFinal, 'Finalized portal locks nomination decisions');
 
         TenantManager::purgeTenant('nom-workflow-test');
+    });
+
+    // 17. Official Winners' Dashboard, Executive Written Report, Native PDF 1.4 Generation & Results Publishing Gate
+    test_case('Official Winners Dashboard, written report prose, native PDF 1.4 generation & publish gate', function () {
+        $demo = TenantManager::loadDemo('/');
+        $engine = new VoteEngine($demo);
+        $engine->resetElectionState(true);
+
+        // Cast 3 ballots with clear Chair and Committee winners
+        $c1 = $engine->castBallot('DEMO-VOTR-0001', ['chairperson' => ['Aaron Brady'], 'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Sophia Perez']], false);
+        $c2 = $engine->castBallot('DEMO-VOTR-0002', ['chairperson' => ['Aaron Brady'], 'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Vanessa Navratilova']], false);
+        $c3 = $engine->castBallot('DEMO-VOTR-0003', ['chairperson' => ['Halima Duchamps'], 'general_committee' => ['Diego Haaland', 'Sophia Perez', 'Bramwel Chan']], false);
+        assert_true(!empty($c1['success']) && !empty($c2['success']) && !empty($c3['success']), '3 demo ballots cast');
+
+        // Cannot publish results before polls are formally closed
+        $pubBlocked = false;
+        try {
+            $engine->setResultsPublished(true);
+        } catch (ElectionRuleException $e) {
+            $pubBlocked = str_contains($e->getMessage(), 'formally closed');
+        }
+        assert_true($pubBlocked, 'Results publishing strictly blocked while polls are open');
+
+        // Close polls & build report data
+        $engine->setPollsClosed(true, false, true);
+        $report = ReportGenerator::buildReportData($demo, $engine);
+
+        assert_eq(3, $report['turnout']['ballots_cast'], 'Report records 3 cast ballots');
+        assert_true(count($report['winners']) >= 1, 'Winners dashboard populated');
+        assert_eq('Aaron Brady', $report['winners'][0]['candidate_name'], 'Aaron Brady is Chair winner');
+        assert_eq('Executive Chairperson', $report['winners'][0]['position_title'], 'Winner position title matches');
+        assert_eq(2, $report['winners'][0]['votes'], 'Aaron Brady vote count accurate');
+        assert_true(str_contains($report['narrative']['overview'], '3 cast valid secret ballots'), 'Executive overview prose cites exact ballots cast');
+        assert_true(str_contains($report['narrative']['positions'][0], 'Aaron Brady') && str_contains($report['narrative']['positions'][0], 'Halima Duchamps'), 'Written position prose covers both winner and runner-up');
+
+        // Render native PDF 1.4 binary
+        $pdfBytes = PdfBuilder::renderElectionReportPdf($demo, $report);
+        assert_true(str_starts_with($pdfBytes, '%PDF-1.4'), 'PDF starts with %PDF-1.4 header');
+        assert_true(str_contains($pdfBytes, 'xref') && str_ends_with(trim($pdfBytes), '%%EOF'), 'PDF has valid xref table and %%EOF trailer');
+        assert_true(str_contains($pdfBytes, "OFFICIAL WINNERS' DASHBOARD"), 'PDF includes Winners Dashboard section');
+        assert_true(str_contains($pdfBytes, 'EXECUTIVE WRITTEN REPORT'), 'PDF includes Executive Written Report section');
+        assert_true(str_contains($pdfBytes, 'Aaron Brady') && str_contains($pdfBytes, 'Halima Duchamps') && str_contains($pdfBytes, 'Diego Haaland'), 'PDF contains both winners and all-candidate results');
+        assert_true(str_contains($pdfBytes, 'Page 1 of '), 'PDF stamps Page X of Y footer');
+
+        // Publish results to members & verify reset clears publication flag
+        $engine->setResultsPublished(true);
+        assert_true($engine->isResultsPublished() === true, 'Results marked published after poll closure');
+        $engine->resetElectionState(true);
+        assert_true($engine->isResultsPublished() === false, 'Resetting election clears published flag');
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

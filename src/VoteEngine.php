@@ -1057,6 +1057,52 @@ class VoteEngine {
         }
     }
 
+    public function getPollsClosedAt(): string {
+        try {
+            $row = $this->db->query("SELECT setting_value, updated_at FROM election_settings WHERE setting_key = 'polls_closed' LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            if ($row && (string)$row['setting_value'] === '1') {
+                return (string)($row['updated_at'] ?? '');
+            }
+            return '';
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    public function isResultsPublished(): bool {
+        if (!$this->isPollsFormallyClosed()) {
+            return false;
+        }
+        try {
+            return $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'results_published'")->fetchColumn() === '1';
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public function setResultsPublished(bool $published): bool {
+        if ($published && !$this->isPollsFormallyClosed()) {
+            throw new ElectionRuleException('Results cannot be published to members until polls are formally closed.');
+        }
+        $now = date('Y-m-d H:i:s');
+        $val = $published ? '1' : '0';
+        $exists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'results_published'")->fetchColumn();
+        if ($exists) {
+            $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'results_published'");
+        } else {
+            $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('results_published', :val, :at)");
+        }
+        $stmt->execute([':val' => $val, ':at' => $now]);
+
+        $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+        $auditStmt->execute([
+            ':action'  => $published ? 'RESULTS_PUBLISHED' : 'RESULTS_UNPUBLISHED',
+            ':details' => json_encode(['results_published' => $published]),
+            ':at'      => $now,
+        ]);
+        return true;
+    }
+
     public function getVerifiedMeetingQuorum(int $requiredCount = 0): ?array {
         $q = $this->tenant->verifiedMeetingQuorum;
         if (!is_array($q)) {
@@ -1129,6 +1175,10 @@ class VoteEngine {
                 $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', :val, :at)");
             }
             $stmt->execute([':val' => $val, ':at' => $now]);
+            if (!$closed) {
+                $unpub = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
+                $unpub->execute([':at' => $now]);
+            }
 
             $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
             $auditStmt->execute([
@@ -1550,6 +1600,8 @@ class VoteEngine {
             $now = date('Y-m-d H:i:s');
             $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'polls_closed'");
             $stmt->execute([':at' => $now]);
+            $unpubStmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
+            $unpubStmt->execute([':at' => $now]);
             $this->commitExclusiveLock($sqliteManual);
             return true;
         } catch (\Throwable $e) {

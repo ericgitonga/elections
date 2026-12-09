@@ -12,7 +12,7 @@ class TenantConfig {
     public const RESERVED_SLUGS = [
         'demo', 'setup', 'admin', 'api', 'assets', 'src', 'data',
         'tenants', 'fixtures', 'tests', 'practice', 'test_poll',
-        'index', 'submit', 'receipt', 'results', 'telemetry',
+        'index', 'submit', 'receipt', 'results', 'report', 'telemetry',
         'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'media', 'health',
     ];
 

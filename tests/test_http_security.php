@@ -1190,6 +1190,88 @@ try {
         );
     });
 
+    // 13. RO Winners' Dashboard, Full Written Report Page, Native PDF Download & Member Publishing Gate
+    http_test('RO Winners Dashboard, full written report page, PDF download & member publishing gate', function () use ($baseUrl) {
+        // Ensure Demo is reset and sign in as RO
+        $roC = [];
+        $rGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $rLoginCsrf = extract_input($rGet['body'], 'login_csrf_token');
+        $rDash = http_req('POST', "{$baseUrl}/results", [
+            'login_csrf_token' => $rLoginCsrf,
+            'pin'              => '246810',
+        ], $roC);
+        $rCsrf = extract_input($rDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+
+        // 13a. While polls are open, /report and /report?download=pdf strictly return 403 (even for RO)
+        $sealedHtml = http_req('GET', "{$baseUrl}/report", [], $roC);
+        assert_ok($sealedHtml['status'] === 403 && str_contains($sealedHtml['body'], 'Sealed'), '/report returns 403 while polls are open');
+        $sealedPdf = http_req('GET', "{$baseUrl}/report?download=pdf", [], $roC);
+        assert_ok($sealedPdf['status'] === 403, '/report?download=pdf returns 403 while polls are open');
+
+        // Cast 2 votes on Demo so there is a clear winner
+        foreach (['DEMO-VOTR-0006', 'DEMO-VOTR-0007'] as $tok) {
+            $vc = [];
+            http_req('GET', "{$baseUrl}/?token={$tok}", [], $vc);
+            $ballotPage = http_req('GET', "{$baseUrl}/", [], $vc);
+            $vCsrf = extract_input($ballotPage['body'], 'csrf_token');
+            http_req('POST', "{$baseUrl}/submit", [
+                'csrf_token' => $vCsrf,
+                'choices'    => [
+                    'chairperson'       => ['Aaron Brady'],
+                    'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Sophia Perez'],
+                ],
+            ], $vc);
+        }
+
+        // 13b. RO closes polls -> Winners' Dashboard renders on /results
+        $closeRes = http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'close_polls'], $roC);
+        assert_ok($closeRes['status'] === 303, 'RO closed Demo polls');
+        $afterClose = http_req('GET', "{$baseUrl}/results", [], $roC);
+        assert_ok(str_contains($afterClose['body'], 'id="ro-winners-dashboard"') && str_contains($afterClose['body'], 'Aaron Brady') && str_contains($afterClose['body'], 'Download Report PDF'), 'RO dashboard renders Winners Dashboard with report & PDF links');
+
+        // 13c. Before RO clicks Publish, public members still get 403 on /report
+        $pub = [];
+        $pubUnpub = http_req('GET', "{$baseUrl}/report", [], $pub);
+        assert_ok($pubUnpub['status'] === 403, 'Unpublished report remains 403 for public visitors');
+        $pubUnpubPdf = http_req('GET', "{$baseUrl}/report?download=pdf", [], $pub);
+        assert_ok($pubUnpubPdf['status'] === 403, 'Unpublished PDF remains 403 for public visitors');
+
+        // 13d. Authenticated RO accesses /report HTML and downloads binary PDF
+        $roReport = http_req('GET', "{$baseUrl}/report", [], $roC);
+        assert_ok(
+            $roReport['status'] === 200
+            && str_contains($roReport['body'], 'id="winners-dashboard"')
+            && str_contains($roReport['body'], 'Executive Written Report')
+            && str_contains($roReport['body'], 'Full Results Breakdown')
+            && str_contains($roReport['body'], 'Aaron Brady')
+            && str_contains($roReport['body'], 'Halima Duchamps'),
+            'RO views full written report page including Winners Dashboard and all candidates'
+        );
+
+        $roPdf = http_req('GET', "{$baseUrl}/report?download=pdf", [], $roC);
+        assert_ok($roPdf['status'] === 200 && str_starts_with($roPdf['body'], '%PDF-1.4') && str_contains($roPdf['body'], 'Aaron Brady'), 'RO downloads valid binary PDF report');
+        assert_ok(stripos(implode("\n", $roPdf['headers']), 'Content-Type: application/pdf') !== false, 'Report PDF served as application/pdf');
+
+        // 13e. RO publishes results -> public member can view /report, download PDF & sees link on closed portal
+        $pubRes = http_req('POST', "{$baseUrl}/results", [
+            'csrf_token'    => $rCsrf,
+            'action'        => 'publish_results',
+            'publish_state' => '1',
+        ], $roC);
+        assert_ok($pubRes['status'] === 303, 'RO published results to members');
+
+        $memberReport = http_req('GET', "{$baseUrl}/report", [], $pub);
+        assert_ok($memberReport['status'] === 200 && str_contains($memberReport['body'], 'Published to Members') && !str_contains($memberReport['body'], 'ro-trigger-btn'), 'Public member views published report cleanly without RO header button');
+        $memberPdf = http_req('GET', "{$baseUrl}/report?download=pdf", [], $pub);
+        assert_ok($memberPdf['status'] === 200 && str_starts_with($memberPdf['body'], '%PDF-1.4'), 'Public member downloads published PDF report');
+        $closedPortal = http_req('GET', "{$baseUrl}/", [], $pub);
+        assert_ok($closedPortal['status'] === 200 && str_contains($closedPortal['body'], 'View Official Winners'), 'Closed voter portal shows direct link to published Winners & Report');
+
+        // Clean up Demo back to open state
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

@@ -193,6 +193,13 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    var reportPrintBtn = document.getElementById('report-print-btn');
+    if (reportPrintBtn) {
+        reportPrintBtn.addEventListener('click', function () {
+            window.print();
+        });
+    }
+
     var bindModal = function (openId, modalId, cancelId, closeXId) {
         var openBtn = document.getElementById(openId);
         var modal = document.getElementById(modalId);

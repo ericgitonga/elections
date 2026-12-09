@@ -97,6 +97,65 @@ function http_req(string $method, string $url, array $postFields = [], array &$c
     return ['status' => $status, 'body' => $respBody, 'location' => $location, 'csp' => $csp, 'headers' => $rawHeaders];
 }
 
+function http_multipart_post(string $url, array $fields, array $files, array &$cookies = []): array {
+    $boundary = '----EETestBoundary' . bin2hex(random_bytes(8));
+    $body = '';
+    foreach ($fields as $k => $v) {
+        $body .= "--{$boundary}\r\n";
+        $body .= "Content-Disposition: form-data; name=\"{$k}\"\r\n\r\n";
+        $body .= "{$v}\r\n";
+    }
+    foreach ($files as $fieldName => $fileSpec) {
+        $fname = $fileSpec['filename'] ?? 'upload.bin';
+        $ctype = $fileSpec['content_type'] ?? 'application/octet-stream';
+        $content = $fileSpec['content'] ?? '';
+        $body .= "--{$boundary}\r\n";
+        $body .= "Content-Disposition: form-data; name=\"{$fieldName}\"; filename=\"{$fname}\"\r\n";
+        $body .= "Content-Type: {$ctype}\r\n\r\n";
+        $body .= "{$content}\r\n";
+    }
+    $body .= "--{$boundary}--\r\n";
+
+    $headers = [
+        "Content-Type: multipart/form-data; boundary={$boundary}",
+        'Content-Length: ' . strlen($body),
+    ];
+    if (!empty($cookies)) {
+        $pairs = [];
+        foreach ($cookies as $k => $v) {
+            $pairs[] = "{$k}={$v}";
+        }
+        $headers[] = 'Cookie: ' . implode('; ', $pairs);
+    }
+
+    $ctx = stream_context_create([
+        'http' => [
+            'method'          => 'POST',
+            'header'          => implode("\r\n", $headers),
+            'content'         => $body,
+            'ignore_errors'   => true,
+            'follow_location' => 0,
+            'timeout'         => 10,
+        ],
+    ]);
+    $respBody = (string)@file_get_contents($url, false, $ctx);
+    $rawHeaders = $http_response_header ?? [];
+    $status = 0;
+    $location = '';
+    foreach ($rawHeaders as $h) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) {
+            $status = (int)$m[1];
+        } elseif (stripos($h, 'Set-Cookie:') === 0) {
+            if (preg_match('/Set-Cookie:\s*([^=;\s]+)=([^;\s]+)/i', $h, $cm)) {
+                $cookies[$cm[1]] = $cm[2];
+            }
+        } elseif (stripos($h, 'Location:') === 0) {
+            $location = trim(substr($h, 9));
+        }
+    }
+    return ['status' => $status, 'body' => $respBody, 'location' => $location, 'headers' => $rawHeaders];
+}
+
 function extract_input(string $html, string $name): string {
     if (preg_match('/name="' . preg_quote($name, '/') . '"[^>]*value="([^"]*)"/i', $html, $m)) {
         return html_entity_decode($m[1], ENT_QUOTES, 'UTF-8');
@@ -214,10 +273,12 @@ try {
         $bad = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $loginCsrf, 'platform_password' => 'wrong'], $c);
         assert_ok(str_contains($bad['body'], 'Invalid Platform Admin password'), 'Invalid admin password rejected');
 
-        // Valid login succeeds
+        // Valid login succeeds and redirects Super-Admin to dedicated /admin dashboard
         $okLogin = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $loginCsrf, 'platform_password' => $adminPass], $c);
-        assert_ok($okLogin['status'] === 200 && str_contains($okLogin['body'], 'Instantiate a New Organization Election'), 'Admin signed into /setup');
-        $setupCsrf = extract_input($okLogin['body'], 'csrf_token');
+        assert_ok($okLogin['status'] === 303 && $okLogin['location'] === '/admin', 'Super-Admin sign-in on /setup redirects 303 to /admin');
+        $setupAuthed = http_req('GET', "{$baseUrl}/setup", [], $c);
+        assert_ok($setupAuthed['status'] === 200 && str_contains($setupAuthed['body'], 'Instantiate a New Organization Election'), 'Admin can open /setup wizard');
+        $setupCsrf = extract_input($setupAuthed['body'], 'csrf_token');
 
         // Instantiate a new organization ("kilimani-hoa") via POST
         $create = http_req('POST', "{$baseUrl}/setup", [
@@ -335,7 +396,7 @@ try {
         ], $cc);
         assert_ok(str_contains($pendingLogin['body'], 'pending administrator approval'), 'Unapproved client blocked from signing in');
 
-        // 5c. Super-Admin signs in and approves Wanjiru
+        // 5c. Super-Admin signs in (lands on /admin) and sees & approves Wanjiru
         $ac = [];
         $aGet = http_req('GET', "{$baseUrl}/setup", [], $ac);
         $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
@@ -344,16 +405,18 @@ try {
             'auth_action'       => 'super_admin_login',
             'platform_password' => $adminPass,
         ], $ac);
-        assert_ok(str_contains($aLogin['body'], 'wanjiru@karengolf.ke'), 'Super-Admin sees pending self-registered user');
-        $aCsrf = extract_input($aLogin['body'], 'csrf_token');
+        assert_ok($aLogin['status'] === 303 && $aLogin['location'] === '/admin', 'Super-Admin login redirects to /admin');
+        $aDash = http_req('GET', "{$baseUrl}/admin", [], $ac);
+        assert_ok($aDash['status'] === 200 && str_contains($aDash['body'], 'wanjiru@karengolf.ke'), 'Super-Admin sees pending self-registered user on /admin');
+        $aCsrf = extract_input($aDash['body'], 'csrf_token');
 
-        $approve = http_req('POST', "{$baseUrl}/setup", [
+        $approve = http_req('POST', "{$baseUrl}/admin", [
             'csrf_token'   => $aCsrf,
-            'setup_action' => 'set_user_status',
+            'admin_action' => 'set_user_status',
             'user_id'      => '1',
             'status'       => 'approved',
         ], $ac);
-        assert_ok($approve['status'] === 303, 'Super-Admin approved client');
+        assert_ok($approve['status'] === 303 && str_starts_with($approve['location'], '/admin'), 'Super-Admin approved client on /admin');
 
         // 5d. Approved client signs in & creates org (attempting to spoof initial_billing_status=active MUST be ignored!)
         $cc2 = [];
@@ -490,7 +553,7 @@ try {
         $saGet = http_req('GET', "{$baseUrl}/setup", [], $saC);
         $saLoginCsrf = extract_input($saGet['body'], 'login_csrf_token');
         $saLogin = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $saLoginCsrf, 'platform_password' => $adminPass], $saC);
-        assert_ok($saLogin['status'] === 200 && str_contains($saLogin['body'], 'Instantiate a New Organization Election'), 'Super-Admin authenticated');
+        assert_ok($saLogin['status'] === 303 && $saLogin['location'] === '/admin', 'Super-Admin authenticated and redirected to /admin');
 
         $telAllowed = http_req('GET', "{$baseUrl}/telemetry", [], $saC);
         assert_ok($telAllowed['status'] === 200 && str_contains($telAllowed['body'], 'Portal Access Telemetry'), 'Super-Admin can view /telemetry');
@@ -507,7 +570,9 @@ try {
         $get = http_req('GET', "{$baseUrl}/setup", [], $ac);
         $lCsrf = extract_input($get['body'], 'login_csrf_token');
         $login = http_req('POST', "{$baseUrl}/setup", ['login_csrf_token' => $lCsrf, 'platform_password' => $adminPass], $ac);
-        $sCsrf = extract_input($login['body'], 'csrf_token');
+        assert_ok($login['status'] === 303 && $login['location'] === '/admin', 'Super-Admin login redirects to /admin');
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $ac);
+        $sCsrf = extract_input($setupPage['body'], 'csrf_token');
 
         $create = http_req('POST', "{$baseUrl}/setup", [
             'csrf_token' => $sCsrf,
@@ -604,6 +669,205 @@ try {
         // Custom org tenant pre-fills its own shortCode prefix (NGC for Nakuru Golf Club)
         $ngcPortal = http_req('GET', "{$baseUrl}/nakuru-golf/", [], $c2);
         assert_ok($ngcPortal['status'] === 200 && str_contains($ngcPortal['body'], 'data-token-prefix="NGC"'), 'Custom tenant portal pre-fills its own shortCode prefix');
+    });
+
+    // 9. Super-Admin Dashboard (/admin): RBAC isolation, org directory, filters & CSV exports
+    http_test('Super-Admin Dashboard (/admin) RBAC, signed-up orgs overview & CSV exports', function () use ($baseUrl, $adminPass) {
+        // 9a. Unauthenticated visitor sees sign-in gate (strict CSP) and gets 403 on CSV exports
+        $anon = [];
+        $unauth = http_req('GET', "{$baseUrl}/admin", [], $anon);
+        assert_ok($unauth['status'] === 200 && str_contains($unauth['body'], 'Platform Super-Admin Sign-In'), '/admin shows sign-in gate when unauthenticated');
+        assert_ok(str_contains($unauth['csp'], "script-src 'self'"), '/admin enforces strict script-src CSP');
+        $unauthCsv = http_req('GET', "{$baseUrl}/admin?export=orgs_csv", [], $anon);
+        assert_ok($unauthCsv['status'] === 403, 'Unauthenticated /admin?export=orgs_csv returns HTTP 403');
+        $unauthOrgCsv = http_req('GET', "{$baseUrl}/admin?export=organizers_csv", [], $anon);
+        assert_ok($unauthOrgCsv['status'] === 403, 'Unauthenticated /admin?export=organizers_csv returns HTTP 403');
+
+        // 9b. Client Organizer (wanjiru@karengolf.ke) is strictly blocked from /admin with HTTP 403
+        $clientC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $clientC);
+        $sCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        $cLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $sCsrf,
+            'auth_action'      => 'client_login',
+            'client_email'     => 'wanjiru@karengolf.ke',
+            'client_password'  => 'KarenPass#2027',
+        ], $clientC);
+        assert_ok($cLogin['status'] === 200 && str_contains($cLogin['body'], 'Organizer Workspace'), 'Client organizer signed in');
+
+        $clientAdmin = http_req('GET', "{$baseUrl}/admin", [], $clientC);
+        assert_ok($clientAdmin['status'] === 403 && str_contains($clientAdmin['body'], 'Super-Admin Dashboard Restricted'), 'Client organizer blocked from /admin with HTTP 403');
+        $clientExport = http_req('GET', "{$baseUrl}/admin?export=orgs_csv", [], $clientC);
+        assert_ok($clientExport['status'] === 403, 'Client organizer blocked from /admin?export=orgs_csv with HTTP 403');
+
+        // 9c. Direct Super-Admin sign-in on /admin shows all signed-up orgs, organizer instances & CSV exports
+        $adminC = [];
+        $aGet = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
+        $aPost = http_req('POST', "{$baseUrl}/admin", [
+            'login_csrf_token'  => $aLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        assert_ok($aPost['status'] === 303 && $aPost['location'] === '/admin', 'Direct POST /admin sign-in redirects 303 to /admin');
+
+        $dash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok($dash['status'] === 200 && str_contains($dash['body'], 'Signed-Up Organizations'), '/admin dashboard renders signed-up orgs heading');
+        assert_ok(str_contains($dash['body'], 'Kilimani Residents Association'), '/admin lists kilimani-hoa');
+        assert_ok(str_contains($dash['body'], 'Karen Golf Society'), '/admin lists karen-golf');
+        assert_ok(str_contains($dash['body'], 'Nakuru Golf Club'), '/admin lists nakuru-golf');
+        assert_ok(str_contains($dash['body'], 'Wanjiru Kamau') && str_contains($dash['body'], '/karen-golf'), '/admin cross-joins organizer name and provisioned instance slug');
+
+        // Export signed-up organizations CSV
+        $orgsCsv = http_req('GET', "{$baseUrl}/admin?export=orgs_csv", [], $adminC);
+        assert_ok($orgsCsv['status'] === 200 && str_contains($orgsCsv['body'], 'Organization Name') && str_contains($orgsCsv['body'], 'Karen Golf Society'), 'Super-Admin exports signed-up orgs CSV');
+
+        // Export organizer accounts CSV
+        $usersCsv = http_req('GET', "{$baseUrl}/admin?export=organizers_csv", [], $adminC);
+        assert_ok($usersCsv['status'] === 200 && str_contains($usersCsv['body'], 'Provisioned Instances') && str_contains($usersCsv['body'], 'wanjiru@karengolf.ke'), 'Super-Admin exports organizers CSV');
+
+        // Create organizer account via /admin POST
+        $adminCsrf = extract_input($dash['body'], 'csrf_token');
+        $newOrgUser = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'        => $adminCsrf,
+            'admin_action'      => 'create_user',
+            'new_user_name'     => 'David Mutiso',
+            'new_user_email'    => 'david@eldoretclub.ke',
+            'new_user_org'      => 'Eldoret Sports Club',
+            'new_user_password' => 'EldoretPass#2027',
+        ], $adminC);
+        assert_ok($newOrgUser['status'] === 303 && str_starts_with($newOrgUser['location'], '/admin'), 'Super-Admin created organizer via /admin');
+        $dashAfter = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($dashAfter['body'], 'david@eldoretclub.ke'), 'Newly created organizer listed on /admin');
+    });
+
+    // 10. Constitution / Election Rules Document Upload, Safe Streaming & Portal Links
+    http_test('Constitution / election rules upload, magic-byte rejection, streaming & portal links', function () use ($baseUrl, $adminPass) {
+        // 10a. Super-Admin uploads a valid PDF constitution for kilimani-hoa via /admin
+        $adminC = [];
+        $aGet = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'login_csrf_token'  => $aLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $dash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $aCsrf = extract_input($dash['body'], 'csrf_token');
+
+        $pdfBytes = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
+        $upPdf = http_multipart_post(
+            "{$baseUrl}/admin",
+            [
+                'csrf_token'     => $aCsrf,
+                'admin_action'   => 'upload_governing_doc',
+                'slug'           => 'kilimani-hoa',
+                'governing_rule' => 'KRA Constitution & 2027 Bylaws',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'KRA_Constitution_2027.pdf',
+                    'content_type' => 'application/pdf',
+                    'content'      => $pdfBytes,
+                ],
+            ],
+            $adminC
+        );
+        assert_ok($upPdf['status'] === 303 && str_starts_with($upPdf['location'], '/admin'), 'Constitution PDF uploaded via /admin');
+
+        // Verify portal & safeguards pages link to the uploaded PDF
+        $pub = [];
+        $portal = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $pub);
+        assert_ok($portal['status'] === 200 && str_contains($portal['body'], 'Election Rules'), 'Voter portal header displays Election Rules link');
+        assert_ok(preg_match('#(/kilimani-hoa/media/governing_rules_[a-zA-Z0-9_]+\.pdf)#', $portal['body'], $docMatch) === 1, 'Portal footer/header links to tenant constitution PDF');
+        $docUrl = $docMatch[1];
+
+        $safeguards = http_req('GET', "{$baseUrl}/kilimani-hoa/safeguards", [], $pub);
+        assert_ok($safeguards['status'] === 200 && str_contains($safeguards['body'], 'Governing Constitution &amp; Election Rules') && str_contains($safeguards['body'], $docUrl), 'Safeguards page links to uploaded constitution PDF');
+
+        // Stream the PDF and check headers
+        $stream = http_req('GET', "{$baseUrl}{$docUrl}", [], $pub);
+        assert_ok($stream['status'] === 200 && str_starts_with($stream['body'], '%PDF-'), 'Constitution PDF streams with 200 and intact PDF bytes');
+        $joinedHeaders = implode("\n", $stream['headers']);
+        assert_ok(stripos($joinedHeaders, 'Content-Type: application/pdf') !== false, 'PDF streamed with application/pdf Content-Type');
+        assert_ok(stripos($joinedHeaders, 'X-Content-Type-Options: nosniff') !== false, 'PDF streamed with X-Content-Type-Options: nosniff');
+
+        // 10b. Reject spoofed PHP payload disguised as PDF
+        $badUpload = http_multipart_post(
+            "{$baseUrl}/admin",
+            [
+                'csrf_token'   => $aCsrf,
+                'admin_action' => 'upload_governing_doc',
+                'slug'         => 'kilimani-hoa',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'malicious.pdf',
+                    'content_type' => 'application/pdf',
+                    'content'      => '<?php system($_GET["c"]); ?>',
+                ],
+            ],
+            $adminC
+        );
+        assert_ok($badUpload['status'] === 303, 'Malformed upload redirected with error flash');
+        $dashErr = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($dashErr['body'], 'Unsupported constitution') || str_contains($dashErr['body'], 'Invalid PDF'), 'Error flash explains invalid file rejection');
+
+        // 10c. Client Organizer can upload TXT rules to own org (karen-golf) and is blocked from kilimani-hoa
+        $clientC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $clientC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        $cDash = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $sLoginCsrf,
+            'auth_action'      => 'client_login',
+            'client_email'     => 'wanjiru@karengolf.ke',
+            'client_password'  => 'KarenPass#2027',
+        ], $clientC);
+        $cCsrf = extract_input($cDash['body'], 'csrf_token');
+
+        $ownUpload = http_multipart_post(
+            "{$baseUrl}/setup",
+            [
+                'csrf_token'   => $cCsrf,
+                'setup_action' => 'upload_governing_doc',
+                'slug'         => 'karen-golf',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'Karen_Golf_Rules.txt',
+                    'content_type' => 'text/plain',
+                    'content'      => "Rule 1: Paid-up club members get one secret ballot.\n",
+                ],
+            ],
+            $clientC
+        );
+        assert_ok($ownUpload['status'] === 303 && $ownUpload['location'] === '/setup', 'Client organizer uploaded TXT rules to own org');
+        $kgPortal = http_req('GET', "{$baseUrl}/karen-golf/", [], $pub);
+        assert_ok(preg_match('#(/karen-golf/media/governing_rules_[a-zA-Z0-9_]+\.txt)#', $kgPortal['body'], $txtMatch) === 1, 'Client org portal links to uploaded TXT rules');
+        $txtStream = http_req('GET', "{$baseUrl}{$txtMatch[1]}", [], $pub);
+        assert_ok($txtStream['status'] === 200 && str_contains($txtStream['body'], 'Paid-up club members'), 'TXT rules stream cleanly');
+        assert_ok(stripos(implode("\n", $txtStream['headers']), 'Content-Type: text/plain') !== false, 'TXT rules streamed strictly as text/plain');
+
+        // Attempt to upload to another org (kilimani-hoa) -> rejected!
+        $crossUpload = http_multipart_post(
+            "{$baseUrl}/setup",
+            [
+                'csrf_token'   => $cCsrf,
+                'setup_action' => 'upload_governing_doc',
+                'slug'         => 'kilimani-hoa',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'hijack.txt',
+                    'content_type' => 'text/plain',
+                    'content'      => "Hijacked rules\n",
+                ],
+            ],
+            $clientC
+        );
+        assert_ok($crossUpload['status'] === 303, 'Cross-tenant document upload redirected with permission error');
+        $kraCheck = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $pub);
+        assert_ok(str_contains($kraCheck['body'], $docUrl), 'Other org constitution document remained untouched after unauthorized upload attempt');
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

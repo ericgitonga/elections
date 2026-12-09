@@ -11,7 +11,13 @@
     <div class="header-container">
         <p>&copy; <?= date('Y') ?> <?= htmlspecialchars($tenant->orgName) ?>. All rights reserved.</p>
         <p style="margin-top: 0.25rem;">
-            <span class="footer-rule-badge"><?= htmlspecialchars($tenant->governingRule) ?></span>
+            <?php if ($tenant->governingDocumentUrl !== ''): ?>
+                <span class="footer-rule-badge">
+                    <a href="<?= htmlspecialchars($tenant->governingDocumentUrl) ?>" target="_blank" rel="noopener" class="footer-rule-link">&#128196; <?= htmlspecialchars($tenant->governingRule) ?></a>
+                </span>
+            <?php else: ?>
+                <span class="footer-rule-badge"><?= htmlspecialchars($tenant->governingRule) ?></span>
+            <?php endif; ?>
             <?php if ($tenant->registrationNumber !== ''): ?>
                 &bull; <span>Reg. <?= htmlspecialchars($tenant->registrationNumber) ?></span>
             <?php endif; ?>

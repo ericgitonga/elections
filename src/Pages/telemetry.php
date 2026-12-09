@@ -78,7 +78,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
         <a href="<?= htmlspecialchars($telemetryUrl . '?export=traffic') ?>" class="btn btn-primary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&#11015; Export Traffic CSV</a>
         <a href="<?= htmlspecialchars($resultsUrl) ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; RO Dashboard</a>
-        <a href="/setup" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; Setup Portal</a>
+        <a href="/admin" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">&larr; Super-Admin Dashboard</a>
+        <a href="/setup" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.85rem;">Setup Wizard</a>
     </div>
 </div>
 

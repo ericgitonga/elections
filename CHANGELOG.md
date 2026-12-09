@@ -2,6 +2,13 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.4.0] - 2026-12-09
+
+### Added
+- **Dedicated Platform Super-Admin Dashboard (`/admin`)** (#32): Added `src/Pages/admin.php`, strict-CSP `assets/js/admin.js`, responsive `.admin-*` styling in `assets/css/style.css`, and `/admin` routing in `router.php`. Platform Super-Admin sign-ins on `/setup` now land directly on `/admin` (with a quick `+ New Election Instance` button to `/setup`), displaying platform-wide KPI cards, live search and multi-facet status/mode filters across all signed-up organizations, enriched tenant metadata (`createdAt`, live/scheduled/closed poll status, turnout %, traffic hits, owner cross-join), the proof-of-payment verification queue, organizer signup approvals with provisioned instance badges, and formula-safe CSV exports (`?export=orgs_csv` and `?export=organizers_csv`). Client Organizers and anonymous visitors are strictly blocked from `/admin` and its exports with HTTP `403 Forbidden`.
+- **Constitution / Election Rules Document Upload** (#33): Added optional PDF, Word (`.docx`), and plain-text (`.txt`) Constitution / Election Rules file upload in `/setup` Step 1 alongside *Governing Rule / Bylaw Citation*, plus post-instantiation upload/update drawers on `/admin` and `/setup`. Implemented `TenantManager::storeGoverningDocument()` (10 MB cap, MIME + magic-byte `%PDF-` / DOCX `word/document.xml` / UTF-8 anti-HTML validation), `TenantManager::updateGoverningDocument()`, and safe streaming in `src/Pages/tenant_media.php`. Uploaded governing documents are linked automatically in the voter portal header (`Election Rules`), organization footer, Election Safeguards page, Super-Admin Dashboard, and Standalone Export ZIPs.
+- Expanded unit (`tests/test_voting.php`), HTTP security & RBAC (`tests/test_http_security.php`), and Playwright E2E (`tests/test_browsers.py`) test suites covering `/admin`, CSV exports, and constitution document upload/validation.
+
 ## [0.3.2] - 2026-12-08
 
 ### Changed

@@ -89,6 +89,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
             } elseif (ee_verify_platform_admin((string)$_POST['platform_password'])) {
                 VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
                 $establishSession('super_admin', null, 'super-admin', 'Platform Administrator');
+                header('Location: /admin', true, 303);
+                exit;
             } else {
                 $rem = (int)$res['remaining'];
                 if ($rem <= 0) {
@@ -374,6 +376,33 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             exit;
         }
 
+        // ---- Upload / Update Constitution or Election Rules Document (Owner or Super-Admin) ----
+        if ($act === 'upload_governing_doc') {
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $tenantObj = $slug !== '' ? TenantManager::loadTenant($slug) : null;
+            if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+                http_response_code(403);
+                throw new \RuntimeException('You do not have permission to update documents for that organization.');
+            }
+            if (
+                !isset($_FILES['governing_doc'])
+                || !is_array($_FILES['governing_doc'])
+                || ($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            ) {
+                throw new \InvalidArgumentException('Please choose a valid PDF, DOCX, or TXT constitution / election rules file to upload.');
+            }
+            $stored = TenantManager::storeGoverningDocument(
+                (string)$_FILES['governing_doc']['tmp_name'],
+                $slug,
+                (string)($_FILES['governing_doc']['name'] ?? '')
+            );
+            $ruleTitle = trim((string)($_POST['governing_rule'] ?? ''));
+            TenantManager::updateGoverningDocument($slug, $stored['url'], $stored['name'], $ruleTitle !== '' ? $ruleTitle : null);
+            ee_session_set('__platform__', 'setup_flash_ok', "Constitution / election rules document '{$stored['name']}' attached to {$tenantObj->orgName}.");
+            header('Location: /setup', true, 303);
+            exit;
+        }
+
         // ---- Submit Proof of Payment (Client Owner or Super-Admin) ----
         if ($act === 'submit_payment') {
             $slug = strtolower(trim((string)($_POST['tenant_slug'] ?? '')));
@@ -434,6 +463,21 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $logoUrl = '';
             if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
                 $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
+            }
+
+            $governingDocumentUrl = '';
+            $governingDocumentName = '';
+            if (isset($_FILES['governing_doc']) && is_array($_FILES['governing_doc']) && ($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                if (($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                    throw new \InvalidArgumentException('Constitution / election rules upload failed. Please try again with a file under 10 MB.');
+                }
+                $storedDoc = TenantManager::storeGoverningDocument(
+                    (string)$_FILES['governing_doc']['tmp_name'],
+                    $slug,
+                    (string)($_FILES['governing_doc']['name'] ?? '')
+                );
+                $governingDocumentUrl = $storedDoc['url'];
+                $governingDocumentName = $storedDoc['name'];
             }
 
             $pollsOpenRaw = trim((string)($_POST['polls_open_at'] ?? ''));
@@ -536,8 +580,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'timezone'           => $timezone,
                     'contactLabel'       => $contactLabel,
                     'registrationNumber' => $regNumber,
-                    'governingRule'      => $governingRule,
-                    'privacyLawName'     => $privacyLaw,
+                    'governingRule'         => $governingRule,
+                    'governingDocumentUrl'  => $governingDocumentUrl,
+                    'governingDocumentName' => $governingDocumentName,
+                    'privacyLawName'        => $privacyLaw,
                     'footerLinks'        => [],
                 ],
                 'schedule' => [
@@ -643,6 +689,9 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 : 'Organization Configuration &amp; Instantiation Portal' ?>
         </p>
         <div class="header-badges">
+            <?php if ($isSuperAdmin): ?>
+                <a href="/admin" class="ro-badge-btn" style="background:var(--brand-accent);color:var(--brand-primary-dark);border-color:var(--brand-accent);font-weight:700;">&larr; Super-Admin Dashboard</a>
+            <?php endif; ?>
             <a href="/" class="ro-badge-btn">&larr; Presentation Demo</a>
             <?php if ($isAuthenticated): ?>
                 <form method="POST" action="/setup" style="display:inline;margin:0;">
@@ -897,6 +946,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <input id="governing-rule" name="governing_rule" type="text" value="Society Constitution & Election Bylaws">
                     </div>
                     <div class="form-field">
+                        <label for="governing-doc">Constitution / Election Rules File (Optional PDF, DOCX, or TXT, max 10 MB)</label>
+                        <input id="governing-doc" name="governing_doc" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain">
+                    </div>
+                    <div class="form-field">
                         <label for="contact-label">Secretariat / Support Contact Label</label>
                         <input id="contact-label" name="contact_label" type="text" value="the Honorary Secretary or Returning Officer">
                     </div>
@@ -1098,6 +1151,9 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                 <td style="padding:0.55rem;">
                                     <strong><?= htmlspecialchars((string)$t['orgName']) ?></strong>
                                     <div style="font-size:0.78rem;color:var(--text-muted);font-family:monospace;">/<?= htmlspecialchars((string)$t['slug']) ?><?= $isSuperAdmin && !empty($t['ownerEmail']) ? (' &bull; ' . htmlspecialchars((string)$t['ownerEmail'])) : '' ?></div>
+                                    <?php if (!empty($t['governingDocumentUrl'])): ?>
+                                        <div style="margin-top:0.2rem;"><a href="<?= htmlspecialchars((string)$t['governingDocumentUrl']) ?>" target="_blank" rel="noopener" class="admin-doc-link">&#128196; <?= htmlspecialchars((string)($t['governingDocumentName'] ?: $t['governingRule'])) ?></a></div>
+                                    <?php endif; ?>
                                 </td>
                                 <td style="padding:0.55rem;">
                                     <span class="status-pill" style="font-size:0.74rem;padding:0.2rem 0.55rem;<?= $bStyle ?>"><?= $bLabel ?></span>
@@ -1117,6 +1173,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                     <?php else: ?>
                                         <span style="font-size:0.74rem;color:var(--text-muted);align-self:center;">CSV/ZIP locked until paid</span>
                                     <?php endif; ?>
+                                    <button type="button" class="btn btn-secondary toggle-doc-upload-btn" data-doc-target="setup-doc-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" style="padding:0.25rem 0.55rem;font-size:0.75rem;"><?= !empty($t['governingDocumentUrl']) ? 'Update Rules Doc' : '+ Rules Doc' ?></button>
 
                                     <?php if ($isSuperAdmin): ?>
                                         <form method="POST" action="/setup" style="display:inline;margin:0;">
@@ -1133,6 +1190,18 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                             <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;color:#b91c1c;border-color:#fca5a5;">Purge</button>
                                         </form>
                                     <?php endif; ?>
+                                    <div id="setup-doc-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" class="admin-doc-drawer" style="width:100%;" hidden>
+                                        <form method="POST" action="/setup" enctype="multipart/form-data" class="admin-doc-form">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="upload_governing_doc">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <div class="admin-doc-form-row">
+                                                <input type="text" name="governing_rule" value="<?= htmlspecialchars((string)($t['governingRule'] ?? '')) ?>" placeholder="Governing Rule / Bylaw Citation" aria-label="Governing rule citation">
+                                                <input type="file" name="governing_doc" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" required aria-label="Constitution or election rules file">
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">Upload Rules File</button>
+                                            </div>
+                                        </form>
+                                    </div>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
@@ -1198,157 +1267,14 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
     </div>
 
     <?php if ($isSuperAdmin): ?>
-    <!-- Super-Admin Panel 1: Proof-of-Payment Review Queue -->
-    <div class="card card-gold" style="margin-bottom: 1.75rem;">
-        <h3 class="ballot-title" style="margin-bottom:0.75rem;">
-            Proof-of-Payment Verification Queue
-            <?php if ($pendingPaymentsCount > 0): ?>
-                <span class="status-pill" style="background:#fef2f2;color:#b91c1c;font-size:0.78rem;margin-left:0.5rem;"><?= $pendingPaymentsCount ?> Pending</span>
-            <?php endif; ?>
-        </h3>
-        <?php if (empty($allPayments)): ?>
-            <p style="color:var(--text-muted);font-size:0.9rem;">No payment proofs submitted yet.</p>
-        <?php else: ?>
-            <div style="overflow-x:auto;">
-                <table style="width:100%;border-collapse:collapse;font-size:0.85rem;">
-                    <thead>
-                        <tr>
-                            <th style="text-align:left;padding:0.5rem;">Org / Submitted By</th>
-                            <th style="text-align:left;padding:0.5rem;">Method &amp; Ref</th>
-                            <th style="text-align:left;padding:0.5rem;">Amount &amp; Payer</th>
-                            <th style="text-align:left;padding:0.5rem;">Status</th>
-                            <th style="text-align:left;padding:0.5rem;">Review</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($allPayments as $p): ?>
-                            <tr style="border-top:1px solid var(--border-color);">
-                                <td style="padding:0.5rem;">
-                                    <strong>/<?= htmlspecialchars((string)$p['tenant_slug']) ?></strong>
-                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$p['submitted_by_email']) ?></div>
-                                </td>
-                                <td style="padding:0.5rem;">
-                                    <?= htmlspecialchars((string)$p['payment_method']) ?>: <code><?= htmlspecialchars((string)$p['transaction_ref']) ?></code>
-                                    <?php if (!empty($p['receipt_filename'])): ?>
-                                        <div><a href="/setup?download=payment_receipt&amp;id=<?= (int)$p['id'] ?>" target="_blank" rel="noopener" style="font-size:0.76rem;color:var(--brand-primary);font-weight:600;">View Uploaded Receipt &rarr;</a></div>
-                                    <?php endif; ?>
-                                </td>
-                                <td style="padding:0.5rem;">
-                                    <strong><?= htmlspecialchars((string)$p['amount_kes']) ?></strong>
-                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$p['payer_name']) ?></div>
-                                </td>
-                                <td style="padding:0.5rem;font-weight:600;"><?= htmlspecialchars(ucfirst((string)$p['status'])) ?></td>
-                                <td style="padding:0.5rem;">
-                                    <?php if ($p['status'] === 'pending'): ?>
-                                        <form method="POST" action="/setup" style="display:inline;margin-right:0.35rem;">
-                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                            <input type="hidden" name="setup_action" value="review_payment">
-                                            <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
-                                            <input type="hidden" name="decision" value="approved">
-                                            <button type="submit" class="btn btn-primary" style="padding:0.25rem 0.6rem;font-size:0.76rem;">&#10003; Confirm &amp; Activate</button>
-                                        </form>
-                                        <form method="POST" action="/setup" style="display:inline;">
-                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                            <input type="hidden" name="setup_action" value="review_payment">
-                                            <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
-                                            <input type="hidden" name="decision" value="rejected">
-                                            <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.76rem;color:#b91c1c;">Reject</button>
-                                        </form>
-                                    <?php else: ?>
-                                        <span style="font-size:0.78rem;color:var(--text-muted);">Reviewed <?= htmlspecialchars((string)($p['reviewed_at'] ?? '')) ?></span>
-                                    <?php endif; ?>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        <?php endif; ?>
-    </div>
-
-    <!-- Super-Admin Panel 2: Client Organizer User Accounts (Create + Approve/Suspend + Reset Password) -->
-    <div class="card">
-        <h3 class="ballot-title" style="margin-bottom:0.75rem;">
-            Client Organizer Accounts (<?= count($allUsers) ?>)
-            <?php if ($pendingUsersCount > 0): ?>
-                <span class="status-pill" style="background:#fffbeb;color:#b45309;font-size:0.78rem;margin-left:0.5rem;"><?= $pendingUsersCount ?> Pending Approval</span>
-            <?php endif; ?>
-        </h3>
-
-        <form method="POST" action="/setup" style="background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-md);padding:1rem;margin-bottom:1.25rem;">
-            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-            <input type="hidden" name="setup_action" value="create_user">
-            <strong style="display:block;margin-bottom:0.65rem;color:var(--brand-primary-dark);">Create New Organizer Account (Approved Immediately)</strong>
-            <div class="wizard-grid-2">
-                <div class="form-field"><label for="new-user-name">Full Name *</label><input id="new-user-name" name="new_user_name" type="text" required placeholder="e.g. Mary Wanjiku"></div>
-                <div class="form-field"><label for="new-user-email">Email Address *</label><input id="new-user-email" name="new_user_email" type="email" required placeholder="mary@society.org"></div>
-                <div class="form-field"><label for="new-user-org">Organization</label><input id="new-user-org" name="new_user_org" type="text" placeholder="e.g. AGAA"></div>
-                <div class="form-field">
-                    <label for="new-user-password">Initial Password * (min 8 chars)</label>
-                    <div class="password-input-wrap">
-                        <input id="new-user-password" name="new_user_password" type="password" required minlength="8" autocomplete="new-password" placeholder="Set initial password">
-                        <button type="button" class="password-toggle-btn" data-target="new-user-password" aria-pressed="false" aria-label="Show password">Show</button>
-                    </div>
-                </div>
-            </div>
-            <button type="submit" class="btn btn-primary" style="padding:0.45rem 1rem;font-size:0.86rem;">+ Create Organizer Account</button>
-        </form>
-
-        <?php if (!empty($allUsers)): ?>
-            <div style="overflow-x:auto;">
-                <table style="width:100%;border-collapse:collapse;font-size:0.85rem;">
-                    <thead>
-                        <tr>
-                            <th style="text-align:left;padding:0.5rem;">Organizer</th>
-                            <th style="text-align:left;padding:0.5rem;">Organization</th>
-                            <th style="text-align:left;padding:0.5rem;">Status</th>
-                            <th style="text-align:left;padding:0.5rem;">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($allUsers as $u): ?>
-                            <tr style="border-top:1px solid var(--border-color);">
-                                <td style="padding:0.5rem;">
-                                    <strong><?= htmlspecialchars((string)$u['full_name']) ?></strong>
-                                    <div style="font-size:0.76rem;color:var(--text-muted);"><?= htmlspecialchars((string)$u['email']) ?> (<?= htmlspecialchars((string)$u['created_by']) ?>)</div>
-                                </td>
-                                <td style="padding:0.5rem;"><?= htmlspecialchars((string)$u['organization_hint']) ?></td>
-                                <td style="padding:0.5rem;font-weight:600;"><?= htmlspecialchars(ucfirst((string)$u['status'])) ?></td>
-                                <td style="padding:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center;">
-                                    <?php if ($u['status'] !== 'approved'): ?>
-                                        <form method="POST" action="/setup" style="display:inline;margin:0;">
-                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                            <input type="hidden" name="setup_action" value="set_user_status">
-                                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
-                                            <input type="hidden" name="status" value="approved">
-                                            <button type="submit" class="btn btn-primary" style="padding:0.22rem 0.55rem;font-size:0.75rem;">Approve</button>
-                                        </form>
-                                    <?php else: ?>
-                                        <form method="POST" action="/setup" style="display:inline;margin:0;">
-                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                            <input type="hidden" name="setup_action" value="set_user_status">
-                                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
-                                            <input type="hidden" name="status" value="suspended">
-                                            <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.55rem;font-size:0.75rem;color:#b91c1c;">Suspend</button>
-                                        </form>
-                                    <?php endif; ?>
-                                    <form method="POST" action="/setup" style="display:inline-flex;gap:0.25rem;align-items:center;margin:0;">
-                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
-                                        <input type="hidden" name="setup_action" value="reset_user_password">
-                                        <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
-                                        <div class="password-input-wrap">
-                                            <input id="reset-pw-<?= (int)$u['id'] ?>" name="new_password" type="password" minlength="8" required placeholder="New pass (8+)" style="width:165px;padding:0.22rem 0.4rem;font-size:0.75rem;border:1px solid var(--border-color);border-radius:4px;">
-                                            <button type="button" class="password-toggle-btn" data-target="reset-pw-<?= (int)$u['id'] ?>" aria-pressed="false" aria-label="Show password" style="font-size:0.68rem;padding:0.15rem 0.4rem;">Show</button>
-                                        </div>
-                                        <button type="submit" class="btn btn-secondary" style="padding:0.22rem 0.5rem;font-size:0.74rem;">Set Pass</button>
-                                    </form>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        <?php endif; ?>
+    <div class="card card-gold" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.85rem;">
+        <div>
+            <h3 class="ballot-title" style="margin-bottom:0.25rem;">Platform Oversight &amp; Approvals</h3>
+            <p style="font-size:0.88rem;color:var(--text-secondary);margin:0;">
+                View all signed-up organizations, search &amp; filter instances, verify proof-of-payment submissions (<strong><?= $pendingPaymentsCount ?> pending</strong>), manage organizer signups (<strong><?= $pendingUsersCount ?> pending</strong>), and export CSV reports on the dedicated Super-Admin Dashboard.
+            </p>
+        </div>
+        <a href="/admin" class="btn btn-primary" style="white-space:nowrap;">Open Super-Admin Dashboard &rarr;</a>
     </div>
     <?php endif; ?>
 

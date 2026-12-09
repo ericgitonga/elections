@@ -1077,6 +1077,117 @@ PHP;
         TenantManager::purgeTenant('pos-only-setup');
     });
 
+    // 19. Super-Admin Freeze Deadline Recovery (Issue #60)
+    test_case('Super-Admin Adjust Freeze Deadline recovers early-frozen unfinalized portal before ballots are cast', function () {
+        $pastDeadline = date('c', time() - 3600);
+        $futureOpen   = date('c', time() + 86400 * 5);
+        $laterDeadline = date('c', time() + 86400 * 10);
+        $validNewDeadline = date('c', time() + 86400 * 2);
+
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'freeze-recover-test',
+                'isDemo'       => false,
+                'organization' => [
+                    'name'          => 'Freeze Recovery Society',
+                    'shortCode'     => 'FRZ',
+                    'electionTitle' => '2027 Recovery Test',
+                    'timezone'      => 'Africa/Nairobi',
+                ],
+                'schedule' => [
+                    'pollsOpenAt'             => $futureOpen,
+                    'tallyRevealDelaySeconds' => 0,
+                ],
+                'governance' => [
+                    'electionMode'  => 'standalone',
+                    'quorumEnabled' => false,
+                ],
+                'design' => [
+                    'editDeadlineAt'   => $pastDeadline,
+                    'editDeadlineNote' => 'Early rehearsal freeze',
+                ],
+                'positions' => [
+                    [
+                        'id'            => 'chair',
+                        'title'         => 'Chairperson',
+                        'seats'         => 1,
+                        'minSelections' => 1,
+                        'maxSelections' => 1,
+                        'candidates'    => [
+                            ['id' => 'c1', 'name' => 'Alice Chair'],
+                            ['id' => 'c2', 'name' => 'Bob Chair'],
+                        ],
+                    ],
+                ],
+            ],
+            'FRZ-PIN-9999',
+            "Alice Chair,alice@frz.org,Y\nBob Chair,bob@frz.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+
+        $t = TenantManager::loadTenant('freeze-recover-test');
+        assert_true(!$t->isDesignEditable(), 'Portal with past freeze deadline starts edit-locked');
+
+        // Reject deadline later than pollsOpenAt with helpful timestamps
+        $caughtLater = '';
+        try {
+            TenantManager::adminAdjustEditDeadline('freeze-recover-test', $laterDeadline);
+        } catch (InvalidArgumentException $e) {
+            $caughtLater = $e->getMessage();
+        }
+        assert_true(str_contains($caughtLater, 'cannot be later than Polls Opening'), 'adminAdjustEditDeadline rejects deadline later than pollsOpenAt');
+
+        // Reject deadline still in the past
+        $caughtPast = '';
+        try {
+            TenantManager::adminAdjustEditDeadline('freeze-recover-test', date('c', time() - 60));
+        } catch (InvalidArgumentException $e) {
+            $caughtPast = $e->getMessage();
+        }
+        assert_true(str_contains($caughtPast, 'still in the past'), 'adminAdjustEditDeadline rejects deadline still in the past');
+
+        // Valid future deadline unlocks the portal and logs audit entry
+        $updated = TenantManager::adminAdjustEditDeadline('freeze-recover-test', $validNewDeadline);
+        assert_true($updated->isDesignEditable(), 'adminAdjustEditDeadline unlocks Review Mode edits');
+
+        $pdo = Database::forTenant($updated);
+        $auditCount = (int)$pdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'ADMIN_DEADLINE_ADJUSTED'")->fetchColumn();
+        assert_true($auditCount === 1, 'ADMIN_DEADLINE_ADJUSTED audit log entry recorded');
+
+        // Adding a voter now succeeds
+        $addRes = TenantManager::addVotersToTenant('freeze-recover-test', "Carol New,carol@frz.org,Y", 'https://elections.ericgitonga.com');
+        assert_true(($addRes['added'] ?? 0) === 1, 'Voter addition succeeds after freeze deadline recovery');
+
+        // Once a ballot is cast, adminAdjustEditDeadline refuses
+        $eng = new VoteEngine($updated, $pdo);
+        $cast = $eng->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['Alice Chair']], false);
+        assert_true(!empty($cast['success']), 'Official vote cast cleanly');
+
+        $caughtCast = '';
+        try {
+            TenantManager::adminAdjustEditDeadline('freeze-recover-test', date('c', time() + 86400 * 3));
+        } catch (\RuntimeException $e) {
+            $caughtCast = $e->getMessage();
+        }
+        assert_true(str_contains($caughtCast, 'already been cast'), 'adminAdjustEditDeadline blocks changes once ballots are cast');
+
+        // Once finalized (clearing rehearsal ballots), adminAdjustEditDeadline still refuses
+        TenantManager::finalizeTenantDesign('freeze-recover-test', 'RO', true);
+        $caughtFin = '';
+        try {
+            TenantManager::adminAdjustEditDeadline('freeze-recover-test', date('c', time() + 86400 * 3));
+        } catch (\RuntimeException $e) {
+            $caughtFin = $e->getMessage();
+        }
+        assert_true(str_contains($caughtFin, 'baked in stone'), 'adminAdjustEditDeadline blocks changes once design is finalized');
+
+        TenantManager::purgeTenant('freeze-recover-test');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

@@ -184,6 +184,14 @@ $setupCsrf = ee_csrf_token('__platform__', 'setup_csrf');
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
 $lastCreated = ee_session_get('__platform__', 'last_created_tenant', null);
+if (
+    !is_array($lastCreated)
+    || empty($lastCreated['slug'])
+    || !TenantManager::tenantExists((string)$lastCreated['slug'])
+) {
+    $lastCreated = null;
+    ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
+}
 ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err');
 
 $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
@@ -320,7 +328,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
         }
 
         // ---- Super-Admin Only Actions ----
-        if (in_array($act, ['purge_tenant', 'create_user', 'set_user_status', 'reset_user_password', 'review_payment', 'toggle_billing'], true)) {
+        if (in_array($act, ['purge_tenant', 'create_user', 'set_user_status', 'reset_user_password', 'review_payment', 'toggle_billing', 'adjust_deadline'], true)) {
             if (!$isSuperAdmin) {
                 http_response_code(403);
                 throw new \RuntimeException('Administrator privilege required for this action.');
@@ -331,7 +339,21 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if (!TenantManager::purgeTenant($slug)) {
                     throw new \RuntimeException("Tenant '{$slug}' could not be found or purged.");
                 }
+                $cachedCreated = ee_session_get('__platform__', 'last_created_tenant', null);
+                if (is_array($cachedCreated) && strtolower((string)($cachedCreated['slug'] ?? '')) === $slug) {
+                    ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
+                }
                 ee_session_set('__platform__', 'setup_flash_ok', "Organization '{$slug}' and all of its election records have been permanently purged.");
+            } elseif ($act === 'adjust_deadline') {
+                $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+                $newDeadline = trim((string)($_POST['edit_deadline_at'] ?? ''));
+                $newOpen = trim((string)($_POST['polls_open_at'] ?? ''));
+                $updated = TenantManager::adminAdjustEditDeadline($slug, $newDeadline, $newOpen !== '' ? $newOpen : null, null);
+                ee_session_set('__platform__', 'setup_flash_ok', sprintf(
+                    'Updated modification freeze deadline for %s (%s). Review Mode edits are now unlocked.',
+                    $updated->orgName,
+                    $updated->editDeadlineLabel()
+                ));
             } elseif ($act === 'create_user') {
                 $created = PlatformAuth::createUser(
                     (string)($_POST['new_user_email'] ?? ''),
@@ -501,6 +523,34 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $regNumber = trim((string)($_POST['registration_number'] ?? ''));
             $privacyLaw = trim((string)($_POST['privacy_law'] ?? 'Kenya Data Protection Act, 2019 (Sections 29 & 32)'));
 
+            $pollsOpenRaw = trim((string)($_POST['polls_open_at'] ?? ''));
+            $tzObj = new \DateTimeZone($timezone);
+            if ($pollsOpenRaw !== '') {
+                $dt = new \DateTimeImmutable($pollsOpenRaw, $tzObj);
+                $pollsOpenIso = $dt->format('c');
+            } else {
+                $pollsOpenIso = (new \DateTimeImmutable('+1 hour', $tzObj))->format('c');
+            }
+            $tallyDelayMin = max(0, min(1440, (int)($_POST['tally_reveal_delay_min'] ?? 30)));
+            $statusOverride = trim((string)($_POST['polls_status_override'] ?? ''));
+
+            $editDeadlineRaw = trim((string)($_POST['edit_deadline_at'] ?? ''));
+            $editDeadlineIso = '';
+            if ($editDeadlineRaw !== '') {
+                $dDt = new \DateTimeImmutable($editDeadlineRaw, $tzObj);
+                $editDeadlineIso = $dDt->format('c');
+                $openCheckTs = strtotime($pollsOpenIso);
+                if ($openCheckTs !== false && $dDt->getTimestamp() > $openCheckTs && $statusOverride !== 'open') {
+                    $openDtLocal = (new \DateTimeImmutable('@' . $openCheckTs))->setTimezone($tzObj);
+                    throw new \InvalidArgumentException(sprintf(
+                        'Constitutional modification deadline (%s) cannot be later than the scheduled Polls Opening time (%s). Move Polls Opening later, select "Open Immediately Upon Activation", or leave the freeze deadline blank.',
+                        $dDt->format('j M Y H:i T'),
+                        $openDtLocal->format('j M Y H:i T')
+                    ));
+                }
+            }
+            $editDeadlineNote = mb_substr(trim((string)($_POST['edit_deadline_note'] ?? '')), 0, 220);
+
             $logoUrl = '';
             if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
                 $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
@@ -520,25 +570,6 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $governingDocumentUrl = $storedDoc['url'];
                 $governingDocumentName = $storedDoc['name'];
             }
-
-            $pollsOpenRaw = trim((string)($_POST['polls_open_at'] ?? ''));
-            $tzObj = new \DateTimeZone($timezone);
-            if ($pollsOpenRaw !== '') {
-                $dt = new \DateTimeImmutable($pollsOpenRaw, $tzObj);
-                $pollsOpenIso = $dt->format('c');
-            } else {
-                $pollsOpenIso = (new \DateTimeImmutable('+1 hour', $tzObj))->format('c');
-            }
-            $tallyDelayMin = max(0, min(1440, (int)($_POST['tally_reveal_delay_min'] ?? 30)));
-            $statusOverride = trim((string)($_POST['polls_status_override'] ?? ''));
-
-            $editDeadlineRaw = trim((string)($_POST['edit_deadline_at'] ?? ''));
-            $editDeadlineIso = '';
-            if ($editDeadlineRaw !== '') {
-                $dDt = new \DateTimeImmutable($editDeadlineRaw, $tzObj);
-                $editDeadlineIso = $dDt->format('c');
-            }
-            $editDeadlineNote = mb_substr(trim((string)($_POST['edit_deadline_note'] ?? '')), 0, 220);
 
             $quorumPreset = trim((string)($_POST['quorum_preset'] ?? '2/3'));
             $quorumEnabled = ($quorumPreset !== 'none');
@@ -711,6 +742,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             exit;
         }
     } catch (\Throwable $e) {
+        if ($act === 'instantiate_tenant') {
+            ee_session_unset('__platform__', 'last_created_tenant');
+        }
         ee_session_set('__platform__', 'setup_flash_err', $e->getMessage());
         header('Location: /setup', true, 303);
         exit;
@@ -1072,7 +1106,8 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <div class="form-field">
                         <label for="edit-deadline-at">Constitutional Design Freeze Deadline (Optional)</label>
                         <input id="edit-deadline-at" name="edit_deadline_at" type="datetime-local" value="">
-                        <div class="form-help">Last date/time voters, candidates, or timings may be changed per your constitution/election rules (defaults to polls opening if left blank).</div>
+                        <div class="form-help">Last date/time voters, candidates, or timings may be changed per your constitution/election rules (must be on or before Polls Opening; leave blank to allow edits until polls open or design is confirmed).</div>
+                        <div id="edit-deadline-error" class="form-help" style="color:#b91c1c;font-weight:600;" hidden></div>
                     </div>
                     <div class="form-field">
                         <label for="edit-deadline-note">Freeze Deadline Rule Citation (Optional)</label>
@@ -1244,6 +1279,8 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                     <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">RO</a>
                                     <?php if ($dEditable): ?>
                                         <button type="button" class="btn btn-secondary toggle-doc-upload-btn" data-doc-target="setup-voter-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" style="padding:0.25rem 0.55rem;font-size:0.75rem;">+ Add Voters</button>
+                                    <?php elseif ($isSuperAdmin && $dStatus !== 'finalized' && empty($t['pollsClosed']) && (int)$t['ballotsCast'] === 0): ?>
+                                        <button type="button" class="btn btn-secondary toggle-doc-upload-btn" data-doc-target="setup-deadline-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Adjust Freeze</button>
                                     <?php endif; ?>
                                     <?php if ($dStatus !== 'finalized' && empty($t['pollsClosed'])): ?>
                                         <form method="POST" action="/setup" data-confirm="Confirm design and bake <?= htmlspecialchars((string)$t['orgName']) ?> in stone? Any rehearsal ballots will be cleared and all future edits to voters, candidates, and timings will be permanently locked." style="display:inline;margin:0;">
@@ -1289,6 +1326,20 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                             <div class="admin-doc-form-row" style="align-items:flex-start;">
                                                 <textarea name="voter_csv_text" rows="2" required placeholder="E.G,egmgem@gmail.com,Y&#10;or Name,Email,Phone,Group,Y" style="flex:1;min-width:220px;font-size:0.8rem;" aria-label="Voter rows to add"></textarea>
                                                 <button type="submit" class="btn btn-primary admin-btn-xs">Add Voter(s)</button>
+                                            </div>
+                                        </form>
+                                    </div>
+                                    <?php endif; ?>
+                                    <?php if ($isSuperAdmin && !$dEditable && $dStatus !== 'finalized' && empty($t['pollsClosed']) && (int)$t['ballotsCast'] === 0): ?>
+                                    <div id="setup-deadline-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" class="admin-doc-drawer" style="width:100%;" hidden>
+                                        <form method="POST" action="/setup" class="admin-doc-form">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="adjust_deadline">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <div class="admin-doc-form-row">
+                                                <input type="datetime-local" name="edit_deadline_at" aria-label="New constitutional freeze deadline (leave blank to clear)" title="New Freeze Deadline (leave blank to allow edits until confirmation)">
+                                                <input type="datetime-local" name="polls_open_at" aria-label="Optional updated Polls Opening time" title="Optional new Polls Opening time">
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">Save Freeze Deadline</button>
                                             </div>
                                         </form>
                                     </div>

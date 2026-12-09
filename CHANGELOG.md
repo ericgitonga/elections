@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.9.1] - 2026-12-09
+
+### Changed
+- **Committee Nomination Entry Placement** (#58): Moved the **Record Committee / Floor Nomination** bar (`Position`, searchable `Member in Good Standing`, `+ Add Nomination`) to the top of Section 1 (`1. Confidential Nominations Register`) in `src/Pages/nominations_committee.php` for immediate access above the per-position nomination blocks.
+
 ## [0.9.0] - 2026-12-09
 
 ### Changed

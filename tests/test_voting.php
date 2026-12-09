@@ -576,6 +576,122 @@ PHP;
         TenantManager::purgeTenant('standalone-guild');
     });
 
+    // 14. Tenant createdAt enrichment & Constitution / Election Rules upload validation
+    test_case('Tenant createdAt enrichment & Constitution / Election Rules document validation', function () use ($tmpBase) {
+        $payload = [
+            'tenantId'     => 'rules-society',
+            'isDemo'       => false,
+            'organization' => [
+                'name'          => 'Kenya Rules Society',
+                'shortCode'     => 'KRS',
+                'electionTitle' => 'Annual Council Elections',
+                'governingRule' => 'KRS Constitution 2026',
+            ],
+            'schedule' => ['pollsOpenAt' => date('c', time() - 600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'governance' => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+            'positions' => [[
+                'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                'candidates' => [['id' => 'c1', 'name' => 'Grace O'], ['id' => 'c2', 'name' => 'Peter K']],
+            ]],
+        ];
+        $csv = "Name,Email,Phone,Group,Eligible\nMember One,m1@krs.ke,+254700001,Full,Y\nMember Two,m2@krs.ke,+254700002,Full,Y\n";
+        $created = TenantManager::instantiateTenant($payload, 'KRS-PIN-123', $csv, 'https://elections.test');
+        $tenant = $created['tenant'];
+        assert_true($tenant->createdAt !== '' && strtotime($tenant->createdAt) !== false, 'createdAt ISO timestamp persisted');
+
+        // Valid PDF upload
+        $pdfTmp = $tmpBase . '/sample_constitution.pdf';
+        file_put_contents($pdfTmp, "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");
+        $storedPdf = TenantManager::storeGoverningDocument($pdfTmp, 'rules-society', 'KRS Constitution 2026.pdf');
+        assert_true(str_starts_with($storedPdf['url'], '/rules-society/media/governing_rules_') && str_ends_with($storedPdf['url'], '.pdf'), 'Valid PDF stored under tenant media');
+        assert_eq('KRS Constitution 2026.pdf', $storedPdf['name'], 'Sanitized PDF display name preserved');
+
+        // Valid DOCX upload (ZIP containing word/document.xml)
+        $docxTmp = $tmpBase . '/bylaws.docx';
+        $zip = new ZipArchive();
+        $zip->open($docxTmp, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $zip->addFromString('word/document.xml', '<w:document><w:body><w:p>Election Bylaws</w:p></w:body></w:document>');
+        $zip->close();
+        $storedDocx = TenantManager::storeGoverningDocument($docxTmp, 'rules-society', 'Election Bylaws.docx');
+        assert_true(str_ends_with($storedDocx['url'], '.docx'), 'Valid DOCX stored cleanly');
+
+        // Valid TXT upload
+        $txtTmp = $tmpBase . '/rules.txt';
+        file_put_contents($txtTmp, "Article 1: All accredited members may vote once.\n");
+        $storedTxt = TenantManager::storeGoverningDocument($txtTmp, 'rules-society', 'Rules Summary.txt');
+        assert_true(str_ends_with($storedTxt['url'], '.txt'), 'Valid UTF-8 TXT stored cleanly');
+
+        // Reject spoofed PHP disguised as .pdf
+        $spoofPdf = $tmpBase . '/evil.pdf';
+        file_put_contents($spoofPdf, "<?php echo 'pwned'; ?>");
+        $rejectedPdf = false;
+        try {
+            TenantManager::storeGoverningDocument($spoofPdf, 'rules-society', 'evil.pdf');
+        } catch (InvalidArgumentException $e) {
+            $rejectedPdf = true;
+        }
+        assert_true($rejectedPdf, 'Spoofed PHP disguised as PDF rejected');
+
+        // Reject plain ZIP disguised as .docx (missing word/document.xml)
+        $fakeDocx = $tmpBase . '/fake.docx';
+        $fzip = new ZipArchive();
+        $fzip->open($fakeDocx, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $fzip->addFromString('evil.txt', 'not a word doc');
+        $fzip->close();
+        $rejectedDocx = false;
+        try {
+            TenantManager::storeGoverningDocument($fakeDocx, 'rules-society', 'fake.docx');
+        } catch (InvalidArgumentException $e) {
+            $rejectedDocx = true;
+        }
+        assert_true($rejectedDocx, 'ZIP missing word/document.xml rejected as DOCX');
+
+        // Reject HTML/script payload disguised as .txt
+        $htmlTxt = $tmpBase . '/xss.txt';
+        file_put_contents($htmlTxt, "<html><body><script>alert(1)</script></body></html>");
+        $rejectedTxt = false;
+        try {
+            TenantManager::storeGoverningDocument($htmlTxt, 'rules-society', 'xss.txt');
+        } catch (InvalidArgumentException $e) {
+            $rejectedTxt = true;
+        }
+        assert_true($rejectedTxt, 'HTML/script payload disguised as TXT rejected');
+
+        // Update tenant config with PDF and verify listTenants enrichment + Standalone ZIP inclusion
+        $reloaded = TenantManager::updateGoverningDocument('rules-society', $storedPdf['url'], $storedPdf['name'], 'KRS Constitution (Amended 2026)');
+        assert_eq($storedPdf['url'], $reloaded->governingDocumentUrl, 'Reloaded TenantConfig exposes governingDocumentUrl');
+        assert_eq('KRS Constitution (Amended 2026)', $reloaded->governingRule, 'Reloaded TenantConfig exposes updated governingRule');
+
+        $listed = TenantManager::listTenants(null);
+        $match = array_values(array_filter($listed, static fn($row) => ($row['slug'] ?? '') === 'rules-society'));
+        assert_eq(1, count($match), 'Tenant appears in listTenants');
+        assert_eq('open', $match[0]['pollsStatus'], 'listTenants reports live pollsStatus');
+        assert_eq($storedPdf['url'], $match[0]['governingDocumentUrl'], 'listTenants includes governingDocumentUrl');
+        assert_true(!empty($match[0]['createdAt']), 'listTenants includes createdAt');
+
+        // TenantConfig rejects cross-tenant or javascript: governingDocumentUrl
+        $badCfg = TenantConfig::fromArray([
+            'tenantId' => 'rules-society',
+            'organization' => [
+                'name' => 'Kenya Rules Society',
+                'governingDocumentUrl' => '/other-org/media/rules.pdf',
+            ],
+            'positions' => $payload['positions'],
+        ]);
+        assert_eq('', $badCfg->governingDocumentUrl, 'Cross-tenant governingDocumentUrl rejected by TenantConfig');
+
+        // Standalone export ZIP includes uploaded governing document
+        $zipPath = TenantManager::buildStandaloneExportZip('rules-society', true);
+        $checkZip = new ZipArchive();
+        $checkZip->open($zipPath);
+        $pdfBasename = basename($storedPdf['url']);
+        assert_true($checkZip->locateName("tenants/rules-society/uploads/{$pdfBasename}") !== false, 'Standalone ZIP includes uploaded constitution PDF');
+        $checkZip->close();
+        @unlink($zipPath);
+
+        TenantManager::purgeTenant('rules-society');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

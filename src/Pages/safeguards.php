@@ -37,6 +37,16 @@ require EE_ROOT . '/src/Views/layout_top.php';
         Every election held on this portal enforces three concrete guarantees under <strong><?= htmlspecialchars($tenant->governingRule) ?></strong>:
     </p>
 
+    <?php if ($tenant->governingDocumentUrl !== ''): ?>
+    <div class="governing-doc-callout">
+        <div>
+            <strong style="color:var(--brand-primary-dark);display:block;font-size:0.92rem;">Governing Constitution &amp; Election Rules</strong>
+            <span style="font-size:0.82rem;color:var(--text-secondary);"><?= htmlspecialchars($tenant->governingRule) ?><?= $tenant->governingDocumentName !== '' ? (' &mdash; ' . htmlspecialchars($tenant->governingDocumentName)) : '' ?></span>
+        </div>
+        <a href="<?= htmlspecialchars($tenant->governingDocumentUrl) ?>" target="_blank" rel="noopener" class="btn btn-primary" style="padding:0.42rem 0.9rem;font-size:0.84rem;">&#128196; View / Download Rules &rarr;</a>
+    </div>
+    <?php endif; ?>
+
     <div style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-md); padding: 1.25rem; margin-bottom: 1.5rem;">
         <ol style="padding-left: 1.25rem; line-height: 1.7;">
             <li><strong>Only accredited members can vote</strong> &mdash; no outsiders, no forwarded-link reuse, and no double voting.</li>

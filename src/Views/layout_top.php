@@ -139,6 +139,12 @@ if ($demoFlash !== '') {
                         <span>Safeguards</span>
                     </a>
                 <?php endif; ?>
+                <?php if ($tenant->governingDocumentUrl !== ''): ?>
+                    <a href="<?= htmlspecialchars($tenant->governingDocumentUrl) ?>" target="_blank" rel="noopener" class="ro-badge-btn" title="<?= htmlspecialchars($tenant->governingRule) ?>">
+                        <span>&#128220;</span>
+                        <span>Election Rules</span>
+                    </a>
+                <?php endif; ?>
                 <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="ro-badge-btn ro-trigger-btn">
                     <span>&#9878;</span>
                     <span>Returning Officer</span>

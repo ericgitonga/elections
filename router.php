@@ -49,6 +49,12 @@ if ($trimmedPath === 'setup' || str_starts_with($trimmedPath, 'setup/')) {
     exit;
 }
 
+// 4b. Platform Super-Admin Dashboard (/admin)
+if ($trimmedPath === 'admin' || str_starts_with($trimmedPath, 'admin/')) {
+    require __DIR__ . '/src/Pages/admin.php';
+    exit;
+}
+
 // 5. Resolve active tenant & sub-route
 $segments = $trimmedPath === '' ? [] : explode('/', $trimmedPath);
 $firstSeg = $segments[0] ?? '';

@@ -7,7 +7,7 @@
 /** @var \ElectionEngine\TenantConfig $tenant */
 /** @var string $mediaFile */
 
-if (!preg_match('/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf)$/i', $mediaFile)) {
+if (!preg_match('/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf|docx|txt)$/i', $mediaFile)) {
     http_response_code(400);
     exit('Invalid media filename.');
 }
@@ -27,6 +27,8 @@ $mimeMap = [
     'jpeg' => 'image/jpeg',
     'webp' => 'image/webp',
     'pdf'  => 'application/pdf',
+    'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'txt'  => 'text/plain; charset=utf-8',
 ];
 $mime = $mimeMap[$ext] ?? 'application/octet-stream';
 
@@ -34,5 +36,10 @@ header('Content-Type: ' . $mime);
 header('Content-Length: ' . (string)filesize($fullPath));
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: public, max-age=86400');
+if (in_array($ext, ['pdf', 'docx', 'txt'], true)) {
+    $disposition = $ext === 'docx' ? 'attachment' : 'inline';
+    $safeDownloadName = preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($fullPath));
+    header('Content-Disposition: ' . $disposition . '; filename="' . $safeDownloadName . '"');
+}
 readfile($fullPath);
 exit;

@@ -179,11 +179,19 @@ def main() -> int:
 
             page.fill("#platform-password", admin_pass)
             page.click("div[data-auth-panel='admin'] button[type='submit']")
+            # Super-Admin lands on dedicated /admin dashboard, then clicks + New Election Instance
+            page.wait_for_url("**/admin", timeout=5000)
+            assert "Signed-Up Organizations" in page.inner_text("body")
+            page.click("a[href='/setup']:has-text('New Election Instance')")
             page.wait_for_selector("#setup-wizard-form", timeout=5000)
 
             page.fill("#org-name", "Nairobi Book Club")
             page.fill("#tenant-slug", "nairobi-books")
             page.fill("#short-code", "NBC")
+            # Upload an optional Constitution / Election Rules PDF during Step 1
+            sample_pdf = tmp_dir / "NBC_Constitution_2026.pdf"
+            sample_pdf.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
+            page.set_input_files("#governing-doc", str(sample_pdf))
             page.click("button.wizard-next-btn[data-next='2']")
 
             page.select_option("#polls-status-override", "open")
@@ -195,13 +203,24 @@ def main() -> int:
             page.fill("input[name='positions[0][candidates][0][name]']", "Wambui Njoroge")
             page.fill("input[name='positions[0][candidates][1][name]']", "Kiprono Sang")
             page.click("button.wizard-next-btn[data-next='4']")
+            assert "NBC_Constitution_2026.pdf" in page.inner_text("#wizard-review-summary")
             page.click("button[type='submit']:has-text('Instantiate Election Portal')")
             page.wait_for_selector("text=Live Election Ready: Nairobi Book Club", timeout=8000)
 
-            # Verify new tenant portal renders with custom branding and pre-filled NBC prefix
+            # Verify /admin lists Nairobi Book Club with its Constitution PDF & live search works
+            page.goto(f"{base_url}/admin", wait_until="domcontentloaded")
+            assert "Nairobi Book Club" in page.inner_text("#orgs-directory-table")
+            assert "NBC_Constitution_2026.pdf" in page.inner_text("#orgs-directory-table")
+            page.fill("#org-search-input", "nonexistent-club-zzz")
+            assert page.is_visible("#orgs-empty-filter-msg")
+            page.fill("#org-search-input", "Nairobi Book")
+            assert not page.is_visible("#orgs-empty-filter-msg")
+
+            # Verify new tenant portal renders with custom branding, pre-filled NBC prefix & Election Rules link
             page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")
             assert "Nairobi Book Club" in page.inner_text("body")
             assert page.inner_text(".token-code-prefix").strip() == "NBC"
+            assert page.locator("a:has-text('Election Rules')").count() >= 1
             ctx.close()
             print("PASSED")
 
@@ -284,6 +303,8 @@ def main() -> int:
             page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
             page.fill("#platform-password", admin_pass)
             page.click("div[data-auth-panel='admin'] button[type='submit']")
+            page.wait_for_url("**/admin", timeout=5000)
+            page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
             page.wait_for_selector("#setup-wizard-form", timeout=5000)
 
             page.click("label.election-mode-option[data-mode='standalone']")

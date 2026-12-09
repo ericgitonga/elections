@@ -19,6 +19,7 @@ class TenantConfig {
     public string $tenantId;
     public bool $isDemo;
     public string $baseUrlPath;
+    public string $createdAt;
 
     // Billing / Activation Lifecycle ('demo' | 'sandbox' | 'pending_verification' | 'active')
     public string $billingStatus;
@@ -42,6 +43,8 @@ class TenantConfig {
     public string $contactEmail;
     public string $registrationNumber;
     public string $governingRule;
+    public string $governingDocumentUrl;
+    public string $governingDocumentName;
     public string $privacyLawName;
     public array $footerLinks;
 
@@ -146,6 +149,16 @@ class TenantConfig {
         $cfg->baseUrlPath = rtrim($baseUrlPath, '/');
         $cfg->tenantDir = $tenantDir !== '' ? rtrim($tenantDir, '/') : (EE_TENANTS_DIR . '/' . $slug);
 
+        $rawCreatedAt = trim((string)($data['createdAt'] ?? ''));
+        if ($rawCreatedAt !== '' && strtotime($rawCreatedAt) !== false) {
+            $cfg->createdAt = $rawCreatedAt;
+        } elseif (!$isDemo && is_file($cfg->tenantDir . '/config.json')) {
+            $mtime = @filemtime($cfg->tenantDir . '/config.json');
+            $cfg->createdAt = $mtime ? date('c', $mtime) : '';
+        } else {
+            $cfg->createdAt = '';
+        }
+
         // Billing & ownership state (backward compatible: legacy non-demo configs without billing block default to 'active')
         $billing = is_array($data['billing'] ?? null) ? $data['billing'] : [];
         if ($isDemo) {
@@ -189,6 +202,16 @@ class TenantConfig {
         $cfg->contactEmail = trim((string)($org['contactEmail'] ?? ''));
         $cfg->registrationNumber = trim((string)($org['registrationNumber'] ?? ''));
         $cfg->governingRule = trim((string)($org['governingRule'] ?? 'Society Constitution & Election Bylaws')) ?: 'Society Constitution & Election Bylaws';
+        $rawGovDocUrl = trim((string)($org['governingDocumentUrl'] ?? ''));
+        if ($rawGovDocUrl !== '' && preg_match('#^/' . preg_quote($slug, '#') . '/media/[a-zA-Z0-9_-]+\.(pdf|docx|txt)$#i', $rawGovDocUrl)) {
+            $cfg->governingDocumentUrl = $rawGovDocUrl;
+        } else {
+            $cfg->governingDocumentUrl = '';
+        }
+        $rawGovDocName = preg_replace('/[\x00-\x1F\x7F]+/', '', trim((string)($org['governingDocumentName'] ?? '')));
+        $cfg->governingDocumentName = $cfg->governingDocumentUrl !== ''
+            ? (mb_substr($rawGovDocName !== '' ? $rawGovDocName : basename($cfg->governingDocumentUrl), 0, 120))
+            : '';
         $cfg->privacyLawName = trim((string)($org['privacyLawName'] ?? 'Kenya Data Protection Act, 2019 (Sections 29 & 32)'));
         $cfg->footerLinks = is_array($org['footerLinks'] ?? null) ? $org['footerLinks'] : [];
 

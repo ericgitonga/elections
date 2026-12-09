@@ -112,33 +112,65 @@ class TenantManager {
                 $pdo = Database::forTenant($tenant);
                 $engine = new VoteEngine($tenant, $pdo);
                 $turnout = $engine->getAggregateTurnout();
+                $totalVoters = (int)$turnout['total_voters'];
+                $ballotsCast = (int)$turnout['ballots_cast'];
+                $turnoutPercent = $totalVoters > 0 ? round(($ballotsCast / $totalVoters) * 100, 1) : 0.0;
+                $pollsClosed = $engine->isPollsFormallyClosed();
+                $pollsStatus = $pollsClosed ? 'closed' : ($tenant->isPollsOpenBySchedule(false) ? 'open' : 'scheduled');
+                $trafficHits = 0;
+                try {
+                    $trafficHits = (int)$pdo->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
+                } catch (\Throwable $ignored) {
+                }
+                $createdTs = $tenant->createdAt !== '' ? (int)(strtotime($tenant->createdAt) ?: 0) : 0;
+                $createdLabel = $createdTs > 0 ? $tenant->formatTimestamp($createdTs, 'j M Y, H:i') : 'Legacy';
+
                 $out[] = [
-                    'slug'             => $tenant->tenantId,
-                    'orgName'          => $tenant->orgName,
-                    'shortCode'        => $tenant->shortCode,
-                    'electionTitle'    => $tenant->electionTitle,
-                    'primaryColor'     => $tenant->primaryColor,
-                    'pollsOpenLabel'   => $tenant->electionDateLabel(),
-                    'positionsCount'   => count($tenant->positions),
-                    'candidatesCount'  => count($tenant->getAllCandidates()),
-                    'votersCount'      => $turnout['total_voters'],
-                    'ballotsCast'      => $turnout['ballots_cast'],
-                    'pollsClosed'      => $engine->isPollsFormallyClosed(),
-                    'billingStatus'    => $tenant->billingStatus,
-                    'isSandbox'        => $tenant->isSandbox(),
-                    'electionMode'     => $tenant->electionMode,
-                    'ownerUserId'      => $tenant->ownerUserId,
-                    'ownerEmail'       => $tenant->ownerEmail,
-                    'paymentReference' => $tenant->paymentReference,
-                    'url'              => $tenant->url(),
-                    'resultsUrl'       => $tenant->url('results'),
-                    'telemetryUrl'     => $tenant->url('telemetry'),
-                    'practiceUrl'      => $tenant->url('practice'),
+                    'slug'                  => $tenant->tenantId,
+                    'orgName'               => $tenant->orgName,
+                    'shortCode'             => $tenant->shortCode,
+                    'electionTitle'         => $tenant->electionTitle,
+                    'primaryColor'          => $tenant->primaryColor,
+                    'createdAt'             => $tenant->createdAt,
+                    'createdTimestamp'      => $createdTs,
+                    'createdLabel'          => $createdLabel,
+                    'pollsOpenAt'           => $tenant->pollsOpenAt,
+                    'pollsOpenTimestamp'    => $tenant->pollsOpenTimestamp,
+                    'pollsOpenLabel'        => $tenant->electionDateLabel(),
+                    'pollsStatus'           => $pollsStatus,
+                    'positionsCount'        => count($tenant->positions),
+                    'candidatesCount'       => count($tenant->getAllCandidates()),
+                    'votersCount'           => $totalVoters,
+                    'ballotsCast'           => $ballotsCast,
+                    'turnoutPercent'        => $turnoutPercent,
+                    'trafficHits'           => $trafficHits,
+                    'pollsClosed'           => $pollsClosed,
+                    'billingStatus'         => $tenant->billingStatus,
+                    'isSandbox'             => $tenant->isSandbox(),
+                    'electionMode'          => $tenant->electionMode,
+                    'ownerUserId'           => $tenant->ownerUserId,
+                    'ownerEmail'            => $tenant->ownerEmail,
+                    'paymentReference'      => $tenant->paymentReference,
+                    'paymentVerifiedAt'     => $tenant->paymentVerifiedAt,
+                    'governingRule'         => $tenant->governingRule,
+                    'governingDocumentUrl'  => $tenant->governingDocumentUrl,
+                    'governingDocumentName' => $tenant->governingDocumentName,
+                    'url'                   => $tenant->url(),
+                    'resultsUrl'            => $tenant->url('results'),
+                    'telemetryUrl'          => $tenant->url('telemetry'),
+                    'practiceUrl'           => $tenant->url('practice'),
                 ];
             } catch (\Throwable $e) {
                 error_log("Skipping corrupt tenant '{$entry}': " . $e->getMessage());
             }
         }
+        usort($out, static function (array $a, array $b): int {
+            $tsCmp = ((int)($b['createdTimestamp'] ?? 0)) <=> ((int)($a['createdTimestamp'] ?? 0));
+            if ($tsCmp !== 0) {
+                return $tsCmp;
+            }
+            return strcasecmp((string)($a['orgName'] ?? ''), (string)($b['orgName'] ?? ''));
+        });
         return $out;
     }
 
@@ -216,6 +248,134 @@ class TenantManager {
             throw new RuntimeException('Failed to store uploaded image.');
         }
         return '/' . $slug . '/media/' . $fileName;
+    }
+
+    /**
+     * Validate and store a Constitution / Election Rules document (PDF, DOCX, or UTF-8 TXT)
+     * inside tenants/<slug>/uploads/ with magic-byte and structure verification.
+     *
+     * @return array{url: string, name: string}
+     */
+    public static function storeGoverningDocument(string $tmpPath, string $slug, string $originalName = ''): array {
+        $slug = strtolower(trim($slug));
+        if (!TenantConfig::isValidSlug($slug, false)) {
+            throw new InvalidArgumentException('Invalid organization slug for document upload.');
+        }
+        if (!is_file($tmpPath) || !is_readable($tmpPath)) {
+            throw new InvalidArgumentException('Uploaded constitution / rules file could not be read.');
+        }
+        $size = (int)filesize($tmpPath);
+        if ($size <= 0) {
+            throw new InvalidArgumentException('Uploaded constitution / rules file is empty.');
+        }
+        $maxBytes = 10 * 1024 * 1024;
+        if ($size > $maxBytes) {
+            throw new InvalidArgumentException('Constitution / rules file exceeds the 10 MB upload limit.');
+        }
+
+        $finfo = new \finfo(FILEINFO_MIME_TYPE);
+        $mime = strtolower(trim((string)$finfo->file($tmpPath)));
+        $origExt = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+        $head = (string)file_get_contents($tmpPath, false, null, 0, 8);
+        $targetExt = '';
+
+        if ($mime === 'application/pdf' || ($origExt === 'pdf' && str_starts_with($head, '%PDF-'))) {
+            if (!str_starts_with($head, '%PDF-')) {
+                throw new InvalidArgumentException('Invalid PDF file: missing %PDF header.');
+            }
+            $targetExt = 'pdf';
+        } elseif (
+            $mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            || ($origExt === 'docx' && str_starts_with($head, "PK\x03\x04"))
+        ) {
+            if (!str_starts_with($head, "PK\x03\x04")) {
+                throw new InvalidArgumentException('Invalid Word (.docx) document.');
+            }
+            if (!class_exists(ZipArchive::class)) {
+                throw new RuntimeException('Server ZIP support is required to validate DOCX uploads.');
+            }
+            $zip = new ZipArchive();
+            if ($zip->open($tmpPath) !== true) {
+                throw new InvalidArgumentException('Uploaded .docx archive could not be opened.');
+            }
+            $hasWordXml = $zip->locateName('word/document.xml') !== false;
+            $zip->close();
+            if (!$hasWordXml) {
+                throw new InvalidArgumentException('Uploaded .docx file is missing required Word document structure.');
+            }
+            $targetExt = 'docx';
+        } elseif (
+            str_starts_with($mime, 'text/plain')
+            || ($origExt === 'txt' && (str_starts_with($mime, 'text/') || str_starts_with($mime, 'message/') || $mime === 'application/octet-stream'))
+        ) {
+            $content = (string)file_get_contents($tmpPath);
+            if (str_contains($content, "\0") || !mb_check_encoding($content, 'UTF-8')) {
+                throw new InvalidArgumentException('Plain-text rules file must be valid UTF-8 text.');
+            }
+            if (preg_match('/<\?php|<\s*script\b|<!doctype\s+html|<\s*html\b/i', $content)) {
+                throw new InvalidArgumentException('Executable or HTML markup is not allowed in a text rules file.');
+            }
+            $targetExt = 'txt';
+        } else {
+            throw new InvalidArgumentException('Unsupported constitution / rules file format. Please upload a PDF, Word (.docx), or plain-text (.txt) file.');
+        }
+
+        $uploadsDir = self::tenantDir($slug) . '/uploads';
+        if (!is_dir($uploadsDir)) {
+            mkdir($uploadsDir, 0755, true);
+        }
+
+        $fileName = 'governing_rules_' . date('YmdHis') . '_' . bin2hex(random_bytes(4)) . '.' . $targetExt;
+        $dest = $uploadsDir . '/' . $fileName;
+        if (!copy($tmpPath, $dest)) {
+            throw new RuntimeException('Failed to store constitution / rules document.');
+        }
+
+        $cleanName = preg_replace('/[\x00-\x1F\x7F]+/', '', basename(trim($originalName)));
+        if ($cleanName === '' || $cleanName === '.' || $cleanName === '..') {
+            $cleanName = 'Election_Rules.' . $targetExt;
+        }
+        $cleanName = mb_substr($cleanName, 0, 120);
+
+        return [
+            'url'  => '/' . $slug . '/media/' . $fileName,
+            'name' => $cleanName,
+        ];
+    }
+
+    /**
+     * Persist updated Constitution / Election Rules document metadata on an existing organization.
+     */
+    public static function updateGoverningDocument(
+        string $slug,
+        string $documentUrl,
+        string $documentName,
+        ?string $governingRule = null
+    ): TenantConfig {
+        $slug = strtolower(trim($slug));
+        if (!self::tenantExists($slug)) {
+            throw new InvalidArgumentException("Organization '{$slug}' does not exist.");
+        }
+        $cfgFile = self::tenantDir($slug) . '/config.json';
+        $raw = json_decode((string)file_get_contents($cfgFile), true);
+        if (!is_array($raw)) {
+            throw new RuntimeException('Unable to read tenant configuration.');
+        }
+        if (!isset($raw['organization']) || !is_array($raw['organization'])) {
+            $raw['organization'] = [];
+        }
+        $raw['organization']['governingDocumentUrl'] = trim($documentUrl);
+        $raw['organization']['governingDocumentName'] = mb_substr(trim($documentName), 0, 120);
+        if ($governingRule !== null && trim($governingRule) !== '') {
+            $raw['organization']['governingRule'] = trim($governingRule);
+        }
+
+        file_put_contents($cfgFile, json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", LOCK_EX);
+        $reloaded = self::loadTenant($slug);
+        if ($reloaded === null) {
+            throw new RuntimeException('Failed to reload organization configuration after updating governing document.');
+        }
+        return $reloaded;
     }
 
     /**
@@ -499,6 +659,16 @@ class TenantManager {
         $pinHash = password_hash($registrarPin, PASSWORD_DEFAULT);
         $configPayload['tenantId'] = $slug;
         $configPayload['isDemo'] = false;
+        if (empty($configPayload['createdAt'])) {
+            $existingCreatedAt = '';
+            if ($overwrite && is_file($dir . '/config.json')) {
+                $existingCfg = json_decode((string)@file_get_contents($dir . '/config.json'), true);
+                if (is_array($existingCfg) && !empty($existingCfg['createdAt']) && is_string($existingCfg['createdAt'])) {
+                    $existingCreatedAt = $existingCfg['createdAt'];
+                }
+            }
+            $configPayload['createdAt'] = $existingCreatedAt !== '' ? $existingCreatedAt : date('c');
+        }
         $safeBillingStatus = in_array($initialBillingStatus, ['sandbox', 'pending_verification', 'active'], true) ? $initialBillingStatus : 'sandbox';
         $configPayload['billing'] = [
             'status'           => $safeBillingStatus,

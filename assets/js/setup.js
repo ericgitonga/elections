@@ -280,11 +280,16 @@ document.addEventListener('DOMContentLoaded', function () {
         const modeLabel = mode === 'standalone'
             ? 'Standalone Election (No AGM / Attendance Register)'
             : 'Part of an AGM / General Meeting (Attendance, Proxies & Quorum)';
+        const govDocInput = document.getElementById('governing-doc');
+        const govDocName = (govDocInput && govDocInput.files && govDocInput.files[0]) ? govDocInput.files[0].name : '';
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
         const lines = [];
         lines.push('<strong>Organization:</strong> ' + (org || '(not set)'));
         lines.push('<strong>Election Format:</strong> ' + modeLabel);
         lines.push('<strong>Portal URL:</strong> /' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
+        if (govDocName) {
+            lines.push('<strong>Constitution / Rules File:</strong> ' + govDocName.replace(/[<>&"']/g, ''));
+        }
         lines.push('<strong>Positions Configured:</strong> ' + posCards.length);
         posCards.forEach(function (card, idx) {
             const titleEl = card.querySelector('input[name$="[title]"]');
@@ -293,6 +298,16 @@ document.addEventListener('DOMContentLoaded', function () {
         });
         reviewSummary.innerHTML = lines.join('<br>');
     }
+
+    document.querySelectorAll('.toggle-doc-upload-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            const targetId = btn.getAttribute('data-doc-target');
+            const drawer = targetId ? document.getElementById(targetId) : null;
+            if (drawer) {
+                drawer.hidden = !drawer.hidden;
+            }
+        });
+    });
 
     document.querySelectorAll('form[data-confirm]').forEach(function (formEl) {
         formEl.addEventListener('submit', function (e) {

@@ -2,6 +2,11 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.8.1] - 2026-12-09
+
+### Added
+- **Smart Header `Admin` Button** (#54): Added an `Admin` button to the shared portal header (`src/Views/layout_top.php`) that links to `/<slug>/nominations` (Electoral Committee Console, which provides access to Nominations & Returning Officer) on instantiated organization portals and to `/admin` (Platform Super-Admin Dashboard) on the root Presentation Demo portal, while keeping the `Returning Officer` button strictly inside the Committee Console.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

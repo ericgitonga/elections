@@ -1069,10 +1069,12 @@ try {
         ], $adminC);
         assert_ok($createRes['status'] === 303, 'Created agaa-nom-http tenant with nominations enabled');
 
-        // 12a. Regular member pages must NOT expose Returning Officer button
+        // 12a. Regular member pages must NOT expose Returning Officer button, and show smart Admin link -> /<slug>/nominations (and /admin on Demo)
         $pub = [];
+        $demoRootHtml = http_req('GET', "{$baseUrl}/", [], $pub);
+        assert_ok($demoRootHtml['status'] === 200 && str_contains($demoRootHtml['body'], 'href="/admin" class="ro-badge-btn admin-header-btn"'), 'Demo root header displays smart Admin link -> /admin');
         $portalHtml = http_req('GET', "{$baseUrl}/agaa-nom-http/", [], $pub);
-        assert_ok($portalHtml['status'] === 200 && !str_contains($portalHtml['body'], 'ro-trigger-btn'), 'Regular member ballot portal hides Returning Officer button');
+        assert_ok($portalHtml['status'] === 200 && !str_contains($portalHtml['body'], 'ro-trigger-btn') && str_contains($portalHtml['body'], 'href="/agaa-nom-http/nominations" class="ro-badge-btn admin-header-btn"'), 'Regular member ballot portal hides Returning Officer button and links Admin -> /<slug>/nominations');
         $nomFormGate = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $pub);
         assert_ok($nomFormGate['status'] === 200 && !str_contains($nomFormGate['body'], 'ro-trigger-btn') && !str_contains($nomFormGate['body'], 'Electoral Committee View'), 'Member nomination form hides Returning Officer & Committee buttons');
 

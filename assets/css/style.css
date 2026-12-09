@@ -2588,3 +2588,19 @@ body {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
+
+/* Portal Review Mode & Pre-Finalization Editor */
+.review-console-card {
+    background: #ffffff;
+}
+.review-subpanel {
+    margin-top: 1.1rem;
+    padding-top: 1.1rem;
+    border-top: 1px solid var(--border-color);
+}
+.review-subpanel-title {
+    font-family: var(--font-heading);
+    font-size: 1rem;
+    color: var(--brand-primary-dark);
+    margin: 0 0 0.65rem;
+}

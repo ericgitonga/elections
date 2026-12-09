@@ -692,6 +692,124 @@ PHP;
         TenantManager::purgeTenant('rules-society');
     });
 
+    // 15. Portal Review Mode, 3-column CSV, voter/candidate/timing edits, constitutional deadline & permanent finalization
+    test_case('Portal Review Mode, 3-column CSV, edits, constitutional freeze deadline & finalization', function () {
+        $futureOpen = date('c', time() + 86400 * 14);
+        $futureDeadline = date('c', time() + 86400 * 7);
+        $payload = [
+            'tenantId'     => 'agaa-review-test',
+            'isDemo'       => false,
+            'organization' => [
+                'name'          => 'AGAA Review Test',
+                'shortCode'     => 'AGAA',
+                'electionTitle' => '2027 Committee Elections',
+                'timezone'      => 'Africa/Nairobi',
+                'governingRule' => 'AGAA Constitution Art. 5',
+            ],
+            'schedule' => [
+                'pollsOpenAt'             => $futureOpen,
+                'tallyRevealDelaySeconds' => 0,
+                'statusOverride'          => '',
+            ],
+            'design' => [
+                'editDeadlineAt'   => $futureDeadline,
+                'editDeadlineNote' => 'Constitution Art. 5.2 — freezes 7 days prior',
+            ],
+            'governance' => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+            'positions' => [[
+                'id' => 'chair', 'title' => 'Chairperson', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                'candidates' => [
+                    ['id' => 'c1', 'name' => 'Grace W'],
+                    ['id' => 'c2', 'name' => 'Faith K'],
+                ],
+            ]],
+        ];
+
+        // 3-column headerless CSV (Name,Email,Y/N)
+        $csv = "C.N.,cnyabz@gmail.com,Y\nA.K.,angelakiriga@gmail.com,Y\nObs One,obs@agaa.org,N\n";
+        $created = TenantManager::instantiateTenant($payload, 'AGAA-PIN-999', $csv, 'https://elections.test');
+        $tenant = $created['tenant'];
+        assert_true($tenant->isInReviewMode(), 'New tenant starts in Review Mode');
+        assert_true($tenant->isDesignEditable(), 'New tenant is editable before constitutional deadline');
+        assert_eq(2, $created['voters_seeded'], '3-column CSV seeds 2 eligible voters and skips N observer');
+        assert_eq('', $created['dispatch_rows'][0]['telephone'], '3-column CSV does not treat Y as telephone');
+
+        $cnOriginalCode = $created['dispatch_rows'][0]['access_code'];
+
+        // Add E.G,egmgem@gmail.com,Y during Review Mode
+        $added = TenantManager::addVotersToTenant('agaa-review-test', "E.G,egmgem@gmail.com,Y\n", 'https://elections.test');
+        assert_eq(1, $added['added'], 'Added E.G voter cleanly');
+        assert_eq(3, $added['voters_total'], 'Total accredited roll is now 3');
+        $egToken = $added['added_dispatch_rows'][0]['access_code'];
+        assert_true(str_starts_with($egToken, 'AGAA-'), 'New voter received AGAA-prefixed access code');
+
+        // Verify C.N.'s deterministic code did NOT change
+        $reloadedAfterAdd = TenantManager::loadTenant('agaa-review-test');
+        $allDispatch = TenantManager::rebuildDispatchRows($reloadedAfterAdd, 'https://elections.test');
+        assert_eq($cnOriginalCode, $allDispatch[0]['access_code'], 'Existing voter deterministic access code preserved');
+        assert_eq('egmgem@gmail.com', $allDispatch[2]['email'], 'Added voter email persisted for dispatch');
+
+        // Cast rehearsal ballot with E.G's code even though pollsOpenAt is 14 days away (allowed in Review Mode)
+        $engine = new VoteEngine($reloadedAfterAdd);
+        assert_true($reloadedAfterAdd->isPollsOpenBySchedule(false), 'Review Mode permits rehearsal voting before scheduled open');
+        $cast = $engine->castBallot($egToken, ['chair' => ['Grace W']], false);
+        assert_true(!empty($cast['success']), 'Rehearsal ballot succeeded using added voter token');
+        assert_eq(1, (int)$engine->getAggregateTurnout()['ballots_cast'], 'Rehearsal ballot recorded');
+
+        // Update candidate list and timings in Review Mode
+        $updatedCands = TenantManager::updateTenantPositionsAndCandidates('agaa-review-test', [[
+            'id' => 'chair', 'title' => 'National Chairperson', 'seats' => 1, 'min' => 1, 'max' => 1,
+            'candidates' => [
+                ['id' => 'c1', 'name' => 'Grace Wanjiku', 'subtitle' => 'Incumbent'],
+                ['id' => 'c2', 'name' => 'Faith Kamau', 'subtitle' => 'Treasurer'],
+                ['id' => '', 'name' => 'Mercy Otieno', 'subtitle' => 'New Nominee'],
+            ],
+        ]]);
+        assert_eq(3, count($updatedCands->positions[0]['candidates']), 'Candidate list updated to 3 nominees');
+        assert_eq('National Chairperson', $updatedCands->positions[0]['title'], 'Position title updated');
+
+        $updatedTiming = TenantManager::updateTenantTimingsAndRules('agaa-review-test', [
+            'edit_deadline_note' => 'Constitution Art. 5.2 (Revised)',
+            'tally_reveal_delay_min' => '15',
+        ]);
+        assert_eq(900, $updatedTiming->tallyRevealDelaySeconds, 'Tally reveal delay updated');
+        assert_eq('Constitution Art. 5.2 (Revised)', $updatedTiming->editDeadlineNote, 'Deadline note updated');
+
+        // Test constitutional deadline enforcement by setting deadline in the past
+        $expiredTenant = TenantManager::updateTenantTimingsAndRules('agaa-review-test', [
+            'edit_deadline_at' => date('Y-m-d\TH:i', time() - 3600),
+        ]);
+        assert_true($expiredTenant->isEditDeadlinePassed(), 'Past constitutional deadline detected');
+        assert_true(!$expiredTenant->isDesignEditable(), 'Design automatically locks once constitutional deadline passes');
+
+        $blockedByDeadline = false;
+        try {
+            TenantManager::addVotersToTenant('agaa-review-test', "Late Voter,late@agaa.org,Y", 'https://elections.test');
+        } catch (ElectionRuleException $e) {
+            $blockedByDeadline = str_contains($e->getMessage(), 'Constitutional modification deadline');
+        }
+        assert_true($blockedByDeadline, 'Adding voter blocked server-side after constitutional deadline');
+
+        // Confirm Design & Finalize Portal (wipes rehearsal ballots & bakes in stone)
+        $finalized = TenantManager::finalizeTenantDesign('agaa-review-test', 'Returning Officer', true);
+        assert_true($finalized->isDesignFinalized(), 'Tenant marked finalized');
+        assert_true(!$finalized->isDesignEditable(), 'Finalized tenant is immutable');
+        assert_true(!$finalized->isPollsOpenBySchedule(false), 'Finalized future election enforces scheduled time-bar');
+
+        $freshEngine = new VoteEngine($finalized);
+        assert_eq(0, (int)$freshEngine->getAggregateTurnout()['ballots_cast'], 'Finalization cleared rehearsal test ballots');
+
+        $blockedAfterFinalize = false;
+        try {
+            TenantManager::updateTenantTimingsAndRules('agaa-review-test', ['org_name' => 'Tampered']);
+        } catch (ElectionRuleException $e) {
+            $blockedAfterFinalize = str_contains($e->getMessage(), 'baked in stone');
+        }
+        assert_true($blockedAfterFinalize, 'Finalized portal permanently blocks timing/config edits');
+
+        TenantManager::purgeTenant('agaa-review-test');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

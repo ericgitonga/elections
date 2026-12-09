@@ -88,7 +88,8 @@ $isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authentica
 $isSuperAdmin = ee_is_super_admin_session();
 $isAgmMode = $tenant->isAgmMode();
 $roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
-$canResetElection = ($tenant->isDemo || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
+$isDesignEditable = (!$tenant->isDemo && !$engine->isPollsFormallyClosed() && $tenant->isDesignEditable());
+$canResetElection = ($tenant->isDemo || $tenant->isSandbox() || $isDesignEditable || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
 
 $isAjaxRequest = (
     strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
@@ -160,13 +161,98 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 break;
 
             case 'reset_election':
-                $engine->resetElectionState($tenant->isDemo);
+                $engine->resetElectionState($tenant->isDemo || $tenant->isSandbox() || $isDesignEditable);
                 ee_session_set(
                     $tenant->tenantId,
                     'ro_flash_msg',
                     $isAgmMode
                         ? 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.'
                         : 'All test votes, turnout, and run-offs have been reset cleanly.'
+                );
+                break;
+
+            case 'add_voters':
+                $redirectAnchor = (string)($_POST['return_anchor'] ?? '#voter-dispatch');
+                if (!preg_match('/^#[a-z0-9_-]+$/i', $redirectAnchor)) {
+                    $redirectAnchor = '#voter-dispatch';
+                }
+                $csvInput = trim((string)($_POST['voter_csv_text'] ?? ''));
+                if ($csvInput === '') {
+                    $singleName = trim((string)($_POST['voter_name'] ?? ''));
+                    $singleEmail = trim((string)($_POST['voter_email'] ?? ''));
+                    $singlePhone = trim((string)($_POST['voter_phone'] ?? ''));
+                    $singleGroup = trim((string)($_POST['voter_group'] ?? 'Member')) ?: 'Member';
+                    $singleElig = trim((string)($_POST['voter_eligible'] ?? 'Y')) ?: 'Y';
+                    if ($singleName !== '') {
+                        $buf = fopen('php://temp', 'r+');
+                        fputcsv($buf, [$singleName, $singleEmail, $singlePhone, $singleGroup, $singleElig]);
+                        rewind($buf);
+                        $csvInput = trim((string)stream_get_contents($buf));
+                        fclose($buf);
+                    }
+                }
+                $addedRes = TenantManager::addVotersToTenant($tenant->tenantId, $csvInput, $portalOrigin);
+                $addedMsg = sprintf(
+                    'Added %d accredited voter%s (total roll: %d). Existing voter access codes were unchanged.',
+                    $addedRes['added'],
+                    $addedRes['added'] === 1 ? '' : 's',
+                    $addedRes['voters_total']
+                );
+                if ($addedRes['skipped'] > 0) {
+                    $addedMsg .= sprintf(' (%d duplicate%s skipped.)', $addedRes['skipped'], $addedRes['skipped'] === 1 ? '' : 's');
+                }
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', $addedMsg);
+                break;
+
+            case 'remove_voter':
+                $redirectAnchor = '#portal-review';
+                $targetId = (int)($_POST['voter_id'] ?? 0);
+                $remRes = TenantManager::removeVoterFromTenant($tenant->tenantId, $targetId);
+                ee_session_set(
+                    $tenant->tenantId,
+                    'ro_flash_msg',
+                    sprintf('Removed "%s" from the accredited voter roll (remaining voters: %d).', $remRes['removed_name'], $remRes['voters_total'])
+                );
+                break;
+
+            case 'update_timings':
+                $redirectAnchor = '#portal-review';
+                TenantManager::updateTenantTimingsAndRules($tenant->tenantId, [
+                    'org_name'               => (string)($_POST['org_name'] ?? ''),
+                    'election_title'         => (string)($_POST['election_title'] ?? ''),
+                    'governing_rule'         => (string)($_POST['governing_rule'] ?? ''),
+                    'timezone'               => (string)($_POST['timezone'] ?? $tenant->timezone),
+                    'polls_open_at'          => (string)($_POST['polls_open_at'] ?? ''),
+                    'tally_reveal_delay_min' => (string)($_POST['tally_reveal_delay_min'] ?? ''),
+                    'polls_status_override'  => (string)($_POST['polls_status_override'] ?? ''),
+                    'edit_deadline_at'       => (string)($_POST['edit_deadline_at'] ?? ''),
+                    'edit_deadline_note'     => (string)($_POST['edit_deadline_note'] ?? ''),
+                    'quorum_preset'          => (string)($_POST['quorum_preset'] ?? ''),
+                    'allow_early_voting'     => !empty($_POST['allow_early_voting']),
+                    'enable_runoffs'         => !empty($_POST['enable_runoffs']),
+                ]);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Election timings, schedule, and constitutional modification deadline updated.');
+                break;
+
+            case 'update_candidates':
+                $redirectAnchor = '#portal-review';
+                $rawPositions = isset($_POST['positions']) && is_array($_POST['positions']) ? $_POST['positions'] : [];
+                $posFiles = isset($_FILES['positions']) && is_array($_FILES['positions']) ? $_FILES['positions'] : [];
+                TenantManager::updateTenantPositionsAndCandidates($tenant->tenantId, $rawPositions, $posFiles);
+                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Ballot positions and candidates updated successfully.');
+                break;
+
+            case 'finalize_design':
+                $redirectAnchor = '#portal-review';
+                $resetTest = !isset($_POST['reset_test_data']) || $_POST['reset_test_data'] !== '0';
+                $actor = $isSuperAdmin ? 'Platform Administrator' : 'Returning Officer';
+                TenantManager::finalizeTenantDesign($tenant->tenantId, $actor, $resetTest);
+                ee_session_set(
+                    $tenant->tenantId,
+                    'ro_flash_msg',
+                    $resetTest
+                        ? 'Portal design formally confirmed and baked in stone! Rehearsal ballots and counts were reset cleanly, and all pre-election edits are now permanently locked.'
+                        : 'Portal design formally confirmed and baked in stone! All pre-election edits are now permanently locked.'
                 );
                 break;
 
@@ -644,6 +730,241 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <?php endif; ?>
     </div>
 
+    <?php if (!$tenant->isDemo): ?>
+    <?php
+        $tzObjUi = new \DateTimeZone($tenant->timezone);
+        $pollsOpenInputVal = (new \DateTimeImmutable('@' . $tenant->pollsOpenTimestamp))->setTimezone($tzObjUi)->format('Y-m-d\TH:i');
+        $editDeadlineInputVal = $tenant->editDeadlineTimestamp !== null
+            ? (new \DateTimeImmutable('@' . $tenant->editDeadlineTimestamp))->setTimezone($tzObjUi)->format('Y-m-d\TH:i')
+            : '';
+        $currentQuorumPreset = !$tenant->quorumEnabled ? 'none' : ($tenant->quorumNumerator . '/' . $tenant->quorumDenominator);
+    ?>
+    <section id="portal-review" class="card review-console-card" style="margin-bottom: 1.5rem; border-left: 4px solid <?= $tenant->isDesignFinalized() ? 'var(--success)' : ($isDesignEditable ? '#2563eb' : '#d97706') ?>;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:0.75rem;">
+            <div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin-bottom:0.3rem;">
+                    <h2 class="ballot-title" style="margin:0;font-size:1.1rem;">
+                        <?php if ($tenant->isDesignFinalized()): ?>
+                            &#128274; Portal Design Confirmed &amp; Baked in Stone
+                        <?php elseif ($isDesignEditable): ?>
+                            &#128221; Portal in Review Mode &mdash; Pre-Finalization Testing &amp; Edits
+                        <?php else: ?>
+                            &#128274; Design Edits Locked &mdash; Constitutional Freeze Active
+                        <?php endif; ?>
+                    </h2>
+                    <span class="status-pill" style="font-size:0.74rem;padding:0.2rem 0.6rem;<?= $tenant->isDesignFinalized() ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;' : ($isDesignEditable ? 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;' : 'background:#fff7ed;color:#c2410c;border:1px solid #fdba74;') ?>">
+                        <?= $tenant->isDesignFinalized() ? 'Finalized (Immutable)' : ($isDesignEditable ? 'Review Mode' : 'Deadline Locked') ?>
+                    </span>
+                </div>
+                <p style="font-size:0.86rem;color:var(--text-secondary);margin:0;line-height:1.5;">
+                    <?php if ($tenant->isDesignFinalized()): ?>
+                        <?= htmlspecialchars($tenant->designLockReason()) ?> Voter roll, candidates, and election timings are permanently locked.
+                    <?php elseif ($isDesignEditable): ?>
+                        Test email dispatch and voting freely, add or remove voters, update candidate profiles, or adjust election timings before finalizing.
+                        <?php if ($tenant->effectiveEditDeadlineTimestamp() !== null): ?>
+                            <br><strong>Constitutional Modification Deadline:</strong> <?= htmlspecialchars($tenant->editDeadlineLabel()) ?><?= $tenant->editDeadlineNote !== '' ? (' &mdash; <em>' . htmlspecialchars($tenant->editDeadlineNote) . '</em>') : '' ?>
+                        <?php elseif ($tenant->editDeadlineNote !== ''): ?>
+                            <br><strong>Rule Citation:</strong> <em><?= htmlspecialchars($tenant->editDeadlineNote) ?></em>
+                        <?php endif; ?>
+                    <?php else: ?>
+                        <?= htmlspecialchars($tenant->designLockReason() ?: 'Pre-election edits are locked.') ?>
+                    <?php endif; ?>
+                </p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;">
+                <?php if ($isDesignEditable): ?>
+                    <button type="button" class="btn btn-secondary review-panel-toggle-btn" data-review-target="review-add-voter-panel" style="padding:0.4rem 0.78rem;font-size:0.82rem;">+ Add Voter(s)</button>
+                    <button type="button" class="btn btn-secondary review-panel-toggle-btn" data-review-target="review-timings-panel" style="padding:0.4rem 0.78rem;font-size:0.82rem;">&#9200; Edit Timings &amp; Rules</button>
+                    <button type="button" class="btn btn-secondary review-panel-toggle-btn" data-review-target="review-candidates-panel" style="padding:0.4rem 0.78rem;font-size:0.82rem;">&#128101; Edit Candidates</button>
+                <?php endif; ?>
+                <?php if ($tenant->isInReviewMode() && !$pollsFormallyClosed): ?>
+                    <button type="button" id="open-finalize-design-modal-btn" class="btn btn-primary" style="padding:0.42rem 0.88rem;font-size:0.82rem;background:#15803d;border-color:#15803d;">
+                        &#10003; Confirm Design &amp; Finalize Portal
+                    </button>
+                <?php endif; ?>
+            </div>
+        </div>
+
+        <?php if ($isDesignEditable): ?>
+            <!-- Panel 1: Add Voter(s) -->
+            <div id="review-add-voter-panel" class="review-subpanel" hidden>
+                <h3 class="review-subpanel-title">Add Accredited Voter(s)</h3>
+                <p style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:0.75rem;">
+                    Add a single voter below or paste one or more CSV lines (e.g. <code>E.G,egmgem@gmail.com,Y</code>). Existing voters keep their original access codes unchanged.
+                </p>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="add_voters">
+                    <input type="hidden" name="return_anchor" value="#voter-dispatch">
+                    <div class="form-field" style="margin-bottom:0.75rem;">
+                        <label for="ro-add-voter-csv">Paste Voter CSV Line(s) (Quick Entry)</label>
+                        <textarea id="ro-add-voter-csv" name="voter_csv_text" rows="2" placeholder="E.G,egmgem@gmail.com,Y&#10;or Name,Email,Phone,Group,Y"></textarea>
+                    </div>
+                    <div style="font-size:0.78rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:0.5rem;">Or fill in a single voter</div>
+                    <div class="wizard-grid-2" style="gap:0.65rem;">
+                        <div class="form-field" style="margin-bottom:0.45rem;">
+                            <label for="ro-single-voter-name">Member Name</label>
+                            <input id="ro-single-voter-name" name="voter_name" type="text" placeholder="e.g. E.G">
+                        </div>
+                        <div class="form-field" style="margin-bottom:0.45rem;">
+                            <label for="ro-single-voter-email">Email Address</label>
+                            <input id="ro-single-voter-email" name="voter_email" type="email" placeholder="e.g. egmgem@gmail.com">
+                        </div>
+                        <div class="form-field" style="margin-bottom:0.45rem;">
+                            <label for="ro-single-voter-phone">Telephone (Optional)</label>
+                            <input id="ro-single-voter-phone" name="voter_phone" type="text" placeholder="+254700000000">
+                        </div>
+                        <div class="form-field" style="margin-bottom:0.45rem;">
+                            <label for="ro-single-voter-group">Member Group</label>
+                            <input id="ro-single-voter-group" name="voter_group" type="text" value="Member">
+                        </div>
+                    </div>
+                    <input type="hidden" name="voter_eligible" value="Y">
+                    <div style="display:flex;justify-content:flex-end;margin-top:0.75rem;">
+                        <button type="submit" class="btn btn-primary" style="padding:0.42rem 0.9rem;font-size:0.84rem;">+ Add Voter(s) to Roll</button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Panel 2: Edit Timings, Schedule & Constitutional Freeze Deadline -->
+            <div id="review-timings-panel" class="review-subpanel" hidden>
+                <h3 class="review-subpanel-title">Edit Election Timings, Schedule &amp; Constitutional Deadline</h3>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="update_timings">
+                    <div class="wizard-grid-2" style="gap:0.75rem;">
+                        <div class="form-field">
+                            <label for="ro-edit-org-name">Organization Name</label>
+                            <input id="ro-edit-org-name" name="org_name" type="text" required value="<?= htmlspecialchars($tenant->orgName) ?>">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-election-title">Election Title</label>
+                            <input id="ro-edit-election-title" name="election_title" type="text" required value="<?= htmlspecialchars($tenant->electionTitle) ?>">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-polls-open">Polls Opening Date &amp; Time</label>
+                            <input id="ro-edit-polls-open" name="polls_open_at" type="datetime-local" required value="<?= htmlspecialchars($pollsOpenInputVal) ?>">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-tally-delay">Ballot Box Seal Delay (Minutes)</label>
+                            <input id="ro-edit-tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="<?= (int)round($tenant->tallyRevealDelaySeconds / 60) ?>">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-deadline">Constitutional Modification Deadline</label>
+                            <input id="ro-edit-deadline" name="edit_deadline_at" type="datetime-local" value="<?= htmlspecialchars($editDeadlineInputVal) ?>">
+                            <div class="form-help">All design edits auto-lock at this date/time per your constitution (must be on or before polls opening).</div>
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-deadline-note">Constitutional Freeze Rule Citation</label>
+                            <input id="ro-edit-deadline-note" name="edit_deadline_note" type="text" maxlength="220" value="<?= htmlspecialchars($tenant->editDeadlineNote) ?>" placeholder="e.g. Constitution Art. 5.2 — 7 days before polls">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-status-override">Poll Activation Mode</label>
+                            <select id="ro-edit-status-override" name="polls_status_override">
+                                <option value="" <?= $tenant->pollsStatusOverride === '' ? 'selected' : '' ?>>Automatic Time-Bar (Opens at Scheduled Time)</option>
+                                <option value="open" <?= $tenant->pollsStatusOverride === 'open' ? 'selected' : '' ?>>Open Immediately Upon Activation</option>
+                                <option value="coming_soon" <?= $tenant->pollsStatusOverride === 'coming_soon' ? 'selected' : '' ?>>Hold Closed (Coming Soon)</option>
+                            </select>
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-quorum">Quorum Threshold</label>
+                            <select id="ro-edit-quorum" name="quorum_preset">
+                                <?php foreach (['2/3' => 'Two-Thirds (2/3)', '1/2' => 'Simple Majority (1/2)', '1/3' => 'One-Third (1/3)', '1/4' => 'One-Quarter (1/4)', 'none' => 'No Quorum Gate'] as $qKey => $qLbl): ?>
+                                    <option value="<?= $qKey ?>" <?= $currentQuorumPreset === $qKey ? 'selected' : '' ?>><?= $qLbl ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-timezone">Timezone</label>
+                            <select id="ro-edit-timezone" name="timezone">
+                                <?php foreach (['Africa/Nairobi', 'UTC', 'Europe/London', 'America/New_York', 'Africa/Johannesburg', 'Africa/Lagos', 'Asia/Dubai'] as $tzOpt): ?>
+                                    <option value="<?= $tzOpt ?>" <?= $tenant->timezone === $tzOpt ? 'selected' : '' ?>><?= $tzOpt ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-rule">Governing Rule / Bylaw Citation</label>
+                            <input id="ro-edit-rule" name="governing_rule" type="text" value="<?= htmlspecialchars($tenant->governingRule) ?>">
+                        </div>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:1rem;margin:0.5rem 0 0.85rem;font-size:0.85rem;">
+                        <label style="display:inline-flex;align-items:center;gap:0.35rem;"><input type="checkbox" name="allow_early_voting" value="1" <?= $tenant->allowEarlyVoting ? 'checked' : '' ?>> Allow Early Voting</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.35rem;"><input type="checkbox" name="enable_runoffs" value="1" <?= $tenant->enableRunoffs ? 'checked' : '' ?>> Enable Tie-Break Run-Offs</label>
+                    </div>
+                    <div style="display:flex;justify-content:flex-end;">
+                        <button type="submit" class="btn btn-primary" style="padding:0.42rem 0.9rem;font-size:0.84rem;">Save Timings &amp; Rules</button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Panel 3: Edit Positions & Candidates -->
+            <div id="review-candidates-panel" class="review-subpanel" hidden>
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.75rem;">
+                    <h3 class="review-subpanel-title" style="margin:0;">Edit Ballot Positions &amp; Candidates</h3>
+                    <button type="button" id="ro-add-position-btn" class="btn btn-secondary" style="padding:0.3rem 0.7rem;font-size:0.78rem;">+ Add Position</button>
+                </div>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" enctype="multipart/form-data">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="update_candidates">
+                    <div id="ro-positions-editor-list">
+                        <?php foreach ($tenant->positions as $pIdx => $pos): ?>
+                            <div class="builder-position-card ro-pos-card" data-pos-idx="<?= (int)$pIdx ?>">
+                                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.65rem;">
+                                    <strong style="color:var(--brand-primary-dark);">Position #<?= (int)$pIdx + 1 ?></strong>
+                                    <button type="button" class="btn btn-secondary ro-remove-pos-btn" style="padding:0.18rem 0.5rem;font-size:0.74rem;">Remove Position</button>
+                                </div>
+                                <input type="hidden" name="positions[<?= (int)$pIdx ?>][id]" value="<?= htmlspecialchars((string)$pos['id']) ?>">
+                                <div class="wizard-grid-2" style="gap:0.65rem;">
+                                    <div class="form-field"><label>Position Title *</label><input name="positions[<?= (int)$pIdx ?>][title]" type="text" required value="<?= htmlspecialchars((string)$pos['title']) ?>"></div>
+                                    <div class="form-field"><label>Description</label><input name="positions[<?= (int)$pIdx ?>][description]" type="text" value="<?= htmlspecialchars((string)($pos['description'] ?? '')) ?>"></div>
+                                </div>
+                                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.65rem;">
+                                    <div class="form-field"><label>Seats</label><input name="positions[<?= (int)$pIdx ?>][seats]" type="number" min="1" value="<?= (int)$pos['seats'] ?>"></div>
+                                    <div class="form-field"><label>Min Selections</label><input name="positions[<?= (int)$pIdx ?>][min]" type="number" min="0" value="<?= (int)$pos['minSelections'] ?>"></div>
+                                    <div class="form-field"><label>Max Selections</label><input name="positions[<?= (int)$pIdx ?>][max]" type="number" min="1" value="<?= (int)$pos['maxSelections'] ?>"></div>
+                                </div>
+                                <div class="ro-candidates-list" data-pos-idx="<?= (int)$pIdx ?>">
+                                    <?php foreach ($pos['candidates'] as $cIdx => $cand): ?>
+                                        <div class="builder-candidate-row ro-cand-row" data-cand-idx="<?= (int)$cIdx ?>">
+                                            <input type="hidden" name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][id]" value="<?= htmlspecialchars((string)$cand['id']) ?>">
+                                            <input type="hidden" name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][existing_photo]" value="<?= htmlspecialchars((string)($cand['photo'] ?? '')) ?>">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+                                                <span style="font-size:0.78rem;font-weight:600;color:var(--text-secondary);">Candidate</span>
+                                                <button type="button" class="btn btn-secondary ro-remove-cand-btn" style="padding:0.15rem 0.45rem;font-size:0.72rem;">Remove</button>
+                                            </div>
+                                            <div class="wizard-grid-2" style="gap:0.55rem;">
+                                                <div class="form-field" style="margin-bottom:0.45rem;"><label>Candidate Name *</label><input name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][name]" type="text" required value="<?= htmlspecialchars((string)$cand['name']) ?>"></div>
+                                                <div class="form-field" style="margin-bottom:0.45rem;"><label>Subtitle / Role (Optional)</label><input name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][subtitle]" type="text" value="<?= htmlspecialchars((string)($cand['subtitle'] ?? '')) ?>"></div>
+                                            </div>
+                                            <div class="wizard-grid-2" style="gap:0.55rem;">
+                                                <div class="form-field" style="margin-bottom:0.45rem;">
+                                                    <label>Replace Portrait Photo (Optional)</label>
+                                                    <input name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][photo]" type="file" accept="image/png,image/jpeg,image/webp">
+                                                    <?php if (!empty($cand['photo'])): ?>
+                                                        <div class="form-help">Current photo kept if none uploaded.</div>
+                                                    <?php endif; ?>
+                                                </div>
+                                                <div class="form-field" style="margin-bottom:0.45rem;">
+                                                    <label>Manifesto / Statement</label>
+                                                    <textarea name="positions[<?= (int)$pIdx ?>][candidates][<?= (int)$cIdx ?>][manifesto]" rows="2"><?= htmlspecialchars(implode("\n\n", is_array($cand['statements'] ?? null) ? $cand['statements'] : [])) ?></textarea>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                                <button type="button" class="btn btn-secondary ro-add-cand-btn" data-pos-idx="<?= (int)$pIdx ?>" style="margin-top:0.55rem;padding:0.3rem 0.7rem;font-size:0.78rem;">+ Add Candidate</button>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                    <div style="display:flex;justify-content:flex-end;margin-top:0.85rem;">
+                        <button type="submit" class="btn btn-primary" style="padding:0.42rem 0.9rem;font-size:0.84rem;">Save Positions &amp; Candidates</button>
+                    </div>
+                </form>
+            </div>
+        <?php endif; ?>
+    </section>
+    <?php endif; ?>
+
     <!-- Candidate Standings (Sealed vs Revealed) -->
     <?php if ($isTallySealed): ?>
         <div class="card card-gold" style="margin-bottom: 1.5rem; text-align: center;">
@@ -792,6 +1113,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <?php if ($showEarlyVoteCol): ?>
                             <th>Early Vote</th>
                         <?php endif; ?>
+                        <?php if ($isDesignEditable): ?>
+                            <th style="text-align:right;">Review</th>
+                        <?php endif; ?>
                     </tr>
                 </thead>
                 <tbody>
@@ -837,6 +1161,16 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                     <?php else: ?>
                                         <span class="roster-early-na">&mdash;</span>
                                     <?php endif; ?>
+                                </td>
+                            <?php endif; ?>
+                            <?php if ($isDesignEditable): ?>
+                                <td class="roster-cell" data-label="Review" style="text-align:right;">
+                                    <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" data-confirm="Remove <?= htmlspecialchars((string)$m['member_name']) ?> from the accredited voter roll?" style="display:inline;margin:0;">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                        <input type="hidden" name="action" value="remove_voter">
+                                        <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
+                                        <button type="submit" class="btn btn-secondary" style="padding:0.18rem 0.5rem;font-size:0.72rem;color:#b91c1c;border-color:#fca5a5;">Remove</button>
+                                    </form>
                                 </td>
                             <?php endif; ?>
                         </tr>
@@ -888,6 +1222,15 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <strong>Locked in Unpaid Sandbox:</strong> Official Voter Codes CSV download and 1-click Email Dispatch unlock immediately once your organization is activated to Live Production. Use your sandbox code <code><?= htmlspecialchars($tenant->testVoterToken) ?></code> to rehearse voting.
             </div>
         <?php else: ?>
+            <?php if ($isDesignEditable): ?>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;padding:0.65rem 0.85rem;background:#eff6ff;border:1px solid #bfdbfe;border-radius:var(--radius-sm);margin-bottom:0.85rem;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="add_voters">
+                    <input type="hidden" name="return_anchor" value="#voter-dispatch">
+                    <input type="text" name="voter_csv_text" required placeholder="Quick add voter: E.G,egmgem@gmail.com,Y" aria-label="Quick add voter CSV row" style="flex:1;min-width:220px;padding:0.38rem 0.65rem;font-size:0.83rem;border:1px solid #93c5fd;border-radius:6px;background:#ffffff;">
+                    <button type="submit" class="btn btn-primary" style="padding:0.38rem 0.8rem;font-size:0.8rem;">+ Add Voter</button>
+                </form>
+            <?php endif; ?>
             <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.65rem;padding:0.75rem 0.9rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-sm);margin-bottom:1rem;">
                 <div style="font-size:0.85rem;color:var(--text-secondary);">
                     <strong><?= $dispatchedCount ?></strong> of <strong><?= $emailableCount ?></strong> accredited voters with email dispatched
@@ -983,6 +1326,31 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </section>
 
     <div id="ro-toast" class="ro-toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- Confirm Design & Finalize Portal Modal -->
+    <?php if (!$tenant->isDemo && $tenant->isInReviewMode() && !$pollsFormallyClosed): ?>
+    <div id="finalize-design-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="finalize-design-title">
+        <div class="modal-content">
+            <h3 id="finalize-design-title" class="ballot-title" style="margin-bottom: 0.5rem;">Confirm Design &amp; Bake Portal in Stone</h3>
+            <p style="color: var(--text-secondary); margin-bottom: 0.85rem; line-height: 1.55;">
+                Once you confirm design for <strong><?= htmlspecialchars($tenant->orgName) ?></strong>, your <strong>voter roll (<?= (int)$results['total_voters'] ?> voters)</strong>, <strong>ballot candidates</strong>, and <strong>election timings</strong> will be permanently locked and can no longer be edited.
+            </p>
+            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                <input type="hidden" name="action" value="finalize_design">
+                <input type="hidden" name="reset_test_data" value="0">
+                <label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.65rem 0.75rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:6px;margin-bottom:1rem;font-size:0.84rem;color:var(--text-primary);">
+                    <input type="checkbox" name="reset_test_data" value="1" checked style="margin-top:0.2rem;">
+                    <span>Clear any rehearsal/test ballots, attendance marks, and test dispatch logs before locking (Recommended).</span>
+                </label>
+                <div style="display:flex;gap:0.75rem;justify-content:flex-end;">
+                    <button type="button" id="finalize-design-modal-cancel" class="btn btn-secondary">Cancel</button>
+                    <button type="submit" class="btn btn-primary" style="background:#15803d;border-color:#15803d;">&#128274; Confirm &amp; Finalize Portal</button>
+                </div>
+            </form>
+        </div>
+    </div>
+    <?php endif; ?>
 
     <!-- Close Polls Confirmation Modal -->
     <div id="close-polls-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="close-polls-title">

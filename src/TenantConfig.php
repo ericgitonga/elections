@@ -28,6 +28,14 @@ class TenantConfig {
     public string $paymentReference;
     public string $paymentVerifiedAt;
 
+    // Portal Design Review & Constitutional Freeze Lifecycle ('demo' | 'review' | 'finalized')
+    public string $designStatus;
+    public string $designFinalizedAt;
+    public string $designFinalizedBy;
+    public string $editDeadlineAt;
+    public ?int $editDeadlineTimestamp;
+    public string $editDeadlineNote;
+
     // Organization identity & branding
     public string $orgName;
     public string $shortCode;
@@ -234,6 +242,32 @@ class TenantConfig {
         $cfg->tallyRevealTimestamp = $cfg->pollsOpenTimestamp + $delaySec;
         $cfg->pollsStatusOverride = trim((string)($sched['statusOverride'] ?? ''));
 
+        // Portal Design Review & Constitutional Modification Deadline
+        $design = is_array($data['design'] ?? null) ? $data['design'] : [];
+        if ($isDemo) {
+            $cfg->designStatus = 'demo';
+            $cfg->designFinalizedAt = '';
+            $cfg->designFinalizedBy = '';
+            $cfg->editDeadlineAt = '';
+            $cfg->editDeadlineTimestamp = null;
+            $cfg->editDeadlineNote = '';
+        } else {
+            $rawDesignStatus = strtolower(trim((string)($design['status'] ?? 'review')));
+            $cfg->designStatus = in_array($rawDesignStatus, ['review', 'finalized'], true) ? $rawDesignStatus : 'review';
+            $cfg->designFinalizedAt = trim((string)($design['finalizedAt'] ?? ''));
+            $cfg->designFinalizedBy = mb_substr(trim((string)($design['finalizedBy'] ?? '')), 0, 120);
+            $rawDeadline = trim((string)($design['editDeadlineAt'] ?? ''));
+            $parsedDeadline = $rawDeadline !== '' ? strtotime($rawDeadline) : false;
+            if ($parsedDeadline !== false && $parsedDeadline >= $minValidTs) {
+                $cfg->editDeadlineAt = $rawDeadline;
+                $cfg->editDeadlineTimestamp = $parsedDeadline;
+            } else {
+                $cfg->editDeadlineAt = '';
+                $cfg->editDeadlineTimestamp = null;
+            }
+            $cfg->editDeadlineNote = mb_substr(trim((string)($design['editDeadlineNote'] ?? '')), 0, 220);
+        }
+
         // Governance
         $cfg->quorumEnabled = array_key_exists('quorumEnabled', $gov) ? (bool)$gov['quorumEnabled'] : true;
         $num = max(1, (int)($gov['quorumNumerator'] ?? 2));
@@ -394,15 +428,77 @@ class TenantConfig {
         return $this->electionMode === 'standalone';
     }
 
+    public function isInReviewMode(): bool {
+        return !$this->isDemo && $this->designStatus === 'review';
+    }
+
+    public function isDesignFinalized(): bool {
+        return !$this->isDemo && $this->designStatus === 'finalized';
+    }
+
+    public function effectiveEditDeadlineTimestamp(): ?int {
+        if ($this->isDemo) {
+            return null;
+        }
+        if ($this->editDeadlineTimestamp !== null) {
+            return $this->editDeadlineTimestamp;
+        }
+        if ($this->pollsStatusOverride === 'open') {
+            return null;
+        }
+        return $this->pollsOpenTimestamp;
+    }
+
+    public function isEditDeadlinePassed(?int $nowTs = null): bool {
+        if ($this->isDemo) {
+            return false;
+        }
+        $deadline = $this->effectiveEditDeadlineTimestamp();
+        if ($deadline === null) {
+            return false;
+        }
+        $now = $nowTs ?? time();
+        return $now >= $deadline;
+    }
+
+    public function isDesignEditable(?int $nowTs = null): bool {
+        return $this->isInReviewMode() && !$this->isEditDeadlinePassed($nowTs);
+    }
+
+    public function editDeadlineLabel(): string {
+        $ts = $this->effectiveEditDeadlineTimestamp();
+        if ($ts === null) {
+            return 'Until design is confirmed';
+        }
+        return $this->formatTimestamp($ts);
+    }
+
+    public function designLockReason(?int $nowTs = null): string {
+        if ($this->isDesignFinalized()) {
+            $who = $this->designFinalizedBy !== '' ? (' by ' . $this->designFinalizedBy) : '';
+            $when = '';
+            if ($this->designFinalizedAt !== '') {
+                $ts = strtotime($this->designFinalizedAt);
+                $when = $ts !== false ? (' on ' . $this->formatTimestamp($ts)) : (' on ' . $this->designFinalizedAt);
+            }
+            return "Portal design was formally confirmed and baked in stone{$when}{$who}.";
+        }
+        if ($this->isEditDeadlinePassed($nowTs)) {
+            $note = $this->editDeadlineNote !== '' ? (' (' . $this->editDeadlineNote . ')') : '';
+            return 'Constitutional modification deadline passed on ' . $this->editDeadlineLabel() . $note . '.';
+        }
+        return '';
+    }
+
     public function isPollsOpenBySchedule(bool $isPractice = false): bool {
         if ($isPractice || $this->isDemo || $this->isSandbox() || EE_APP_ENV === 'preview') {
             return true;
         }
-        if ($this->pollsStatusOverride === 'open') {
-            return true;
-        }
         if ($this->pollsStatusOverride === 'coming_soon') {
             return false;
+        }
+        if ($this->pollsStatusOverride === 'open' || $this->isDesignEditable()) {
+            return true;
         }
         return time() >= $this->pollsOpenTimestamp;
     }

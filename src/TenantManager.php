@@ -147,6 +147,15 @@ class TenantManager {
                     'pollsClosed'           => $pollsClosed,
                     'billingStatus'         => $tenant->billingStatus,
                     'isSandbox'             => $tenant->isSandbox(),
+                    'designStatus'          => $tenant->designStatus,
+                    'designFinalizedAt'     => $tenant->designFinalizedAt,
+                    'designFinalizedBy'     => $tenant->designFinalizedBy,
+                    'editDeadlineAt'        => $tenant->editDeadlineAt,
+                    'editDeadlineLabel'     => $tenant->editDeadlineLabel(),
+                    'editDeadlineNote'      => $tenant->editDeadlineNote,
+                    'isDesignEditable'      => !$pollsClosed && $tenant->isDesignEditable(),
+                    'isEditDeadlinePassed'  => $tenant->isEditDeadlinePassed(),
+                    'designLockReason'      => $tenant->designLockReason(),
                     'electionMode'          => $tenant->electionMode,
                     'ownerUserId'           => $tenant->ownerUserId,
                     'ownerEmail'            => $tenant->ownerEmail,
@@ -386,7 +395,8 @@ class TenantManager {
         string $csvContent,
         string $shortCode,
         string $appSecret,
-        string $portalBaseUrl
+        string $portalBaseUrl,
+        int $startRowNum = 0
     ): array {
         $lines = preg_split('/\R/', trim($csvContent)) ?: [];
         if (empty($lines)) {
@@ -433,8 +443,9 @@ class TenantManager {
         $dispatchRows = [];
         $publicRegister = [];
         $seenKeys = [];
-        $rowNum = 0;
+        $rowNum = max(0, $startRowNum);
         $portalBaseUrl = rtrim($portalBaseUrl, '/');
+        $eligTokens = ['y', 'n', 'yes', 'no', '1', '0', 'true', 'false', 'observer', 'non-voting'];
 
         while (($row = fgetcsv($stream)) !== false) {
             if (!is_array($row)) {
@@ -448,11 +459,25 @@ class TenantManager {
             $email = ($idxEmail >= 0 && isset($row[$idxEmail])) ? trim((string)$row[$idxEmail]) : '';
             $phone = ($idxPhone >= 0 && isset($row[$idxPhone])) ? trim((string)$row[$idxPhone]) : '';
             $group = ($idxGroup >= 0 && isset($row[$idxGroup])) ? trim((string)$row[$idxGroup]) : 'Member';
+            $eligRaw = ($idxEligible >= 0 && isset($row[$idxEligible])) ? strtolower(trim((string)$row[$idxEligible])) : 'y';
+
+            // Smart 3-column / 4-column headerless CSV support (e.g. "E.G,egmgem@gmail.com,Y")
+            if (!$hasHeader) {
+                $colCount = count($row);
+                if ($colCount === 3 && in_array(strtolower($phone), $eligTokens, true)) {
+                    $eligRaw = strtolower($phone);
+                    $phone = '';
+                    $group = 'Member';
+                } elseif ($colCount === 4 && in_array(strtolower($group), $eligTokens, true)) {
+                    $eligRaw = strtolower($group);
+                    $group = 'Member';
+                }
+            }
+
             if ($group === '') {
                 $group = 'Member';
             }
 
-            $eligRaw = ($idxEligible >= 0 && isset($row[$idxEligible])) ? strtolower(trim((string)$row[$idxEligible])) : 'y';
             $isEligible = !in_array($eligRaw, ['n', 'no', '0', 'false', 'observer', 'non-voting'], true);
 
             $publicRegister[] = [
@@ -714,6 +739,27 @@ class TenantManager {
             'verifiedAt'       => $safeBillingStatus === 'active' ? date('c') : '',
         ];
 
+        $incomingDesign = is_array($configPayload['design'] ?? null) ? $configPayload['design'] : [];
+        $rawDesignDeadline = trim((string)($incomingDesign['editDeadlineAt'] ?? ''));
+        $rawDesignNote = mb_substr(trim((string)($incomingDesign['editDeadlineNote'] ?? '')), 0, 220);
+        if ($rawDesignDeadline !== '') {
+            $deadlineTs = strtotime($rawDesignDeadline);
+            $openTs = strtotime((string)($configPayload['schedule']['pollsOpenAt'] ?? ''));
+            if ($deadlineTs === false) {
+                throw new InvalidArgumentException('Invalid constitutional modification deadline format.');
+            }
+            if ($openTs !== false && $deadlineTs > $openTs && (($configPayload['schedule']['statusOverride'] ?? '') !== 'open')) {
+                throw new InvalidArgumentException('Constitutional modification deadline cannot be later than the scheduled polls opening time.');
+            }
+        }
+        $configPayload['design'] = [
+            'status'           => 'review',
+            'finalizedAt'      => '',
+            'finalizedBy'      => '',
+            'editDeadlineAt'   => $rawDesignDeadline,
+            'editDeadlineNote' => $rawDesignNote,
+        ];
+
         $shortCode = TenantConfig::sanitizeShortCode((string)($configPayload['organization']['shortCode'] ?? $slug), 'VOTE');
         $configPayload['organization']['shortCode'] = $shortCode;
 
@@ -769,6 +815,583 @@ class TenantManager {
             'voters_seeded' => count($parsedVoters['seed_rows']),
             'dispatch_rows' => $parsedVoters['dispatch_rows'],
         ];
+    }
+
+    /**
+     * Assert that a tenant is still in Review Mode and before its constitutional modification deadline.
+     */
+    public static function assertDesignEditable(TenantConfig $tenant, ?VoteEngine $engine = null): void {
+        if ($tenant->isDemo) {
+            throw new ElectionRuleException('The bundled Presentation Demo cannot be permanently modified.');
+        }
+        if ($engine !== null && $engine->isPollsFormallyClosed()) {
+            throw new ElectionRuleException('Election design cannot be modified after polls have formally closed.');
+        }
+        if (!$tenant->isDesignEditable()) {
+            $reason = $tenant->designLockReason();
+            throw new ElectionRuleException(
+                $reason !== '' ? ('Election design is locked. ' . $reason) : 'Election design is locked and cannot be modified.'
+            );
+        }
+    }
+
+    /**
+     * Load raw config.json and secrets.php for an existing tenant.
+     * @return array{tenant: TenantConfig, raw: array, secrets: array, dir: string}
+     */
+    private static function loadMutableTenantBundle(string $slug): array {
+        $slug = strtolower(trim($slug));
+        if (!self::tenantExists($slug)) {
+            throw new InvalidArgumentException("Tenant '{$slug}' does not exist.");
+        }
+        $tenant = self::loadTenant($slug);
+        if ($tenant === null) {
+            throw new RuntimeException("Unable to load tenant '{$slug}'.");
+        }
+        $dir = self::tenantDir($slug);
+        $raw = json_decode((string)file_get_contents($dir . '/config.json'), true);
+        if (!is_array($raw)) {
+            throw new RuntimeException('Corrupt tenant config.json.');
+        }
+        $secrets = is_file($dir . '/secrets.php') ? include $dir . '/secrets.php' : [];
+        if (!is_array($secrets)) {
+            $secrets = [];
+        }
+        return ['tenant' => $tenant, 'raw' => $raw, 'secrets' => $secrets, 'dir' => $dir];
+    }
+
+    /**
+     * Append one or more voters (CSV rows) to a tenant in Review Mode without mutating existing voters' access codes.
+     *
+     * @return array{added: int, skipped: int, voters_total: int, added_dispatch_rows: array<int, array<string, string>>}
+     */
+    public static function addVotersToTenant(string $slug, string $csvInput, string $portalOrigin): array {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $dir = $bundle['dir'];
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        self::assertDesignEditable($tenant, $engine);
+
+        $csvInput = trim($csvInput);
+        if ($csvInput === '') {
+            throw new InvalidArgumentException('Please provide at least one voter entry to add.');
+        }
+
+        $seedFile = $dir . '/seed_voters.json';
+        $existingSeeds = [];
+        if (is_file($seedFile) && is_readable($seedFile)) {
+            $decoded = json_decode((string)file_get_contents($seedFile), true);
+            if (is_array($decoded)) {
+                $existingSeeds = array_values($decoded);
+            }
+        }
+        if (empty($existingSeeds)) {
+            $dbRows = $pdo->query('SELECT token_hash, member_name, member_group, voting_eligible, email, telephone FROM voters ORDER BY id ASC')->fetchAll(\PDO::FETCH_ASSOC);
+            foreach ($dbRows as $idx => $r) {
+                $existingSeeds[] = [
+                    'row_num'         => $idx + 1,
+                    'token_hash'      => (string)$r['token_hash'],
+                    'member_name'     => (string)$r['member_name'],
+                    'member_group'    => (string)($r['member_group'] ?? 'Member'),
+                    'voting_eligible' => (int)($r['voting_eligible'] ?? 1),
+                    'email'           => $r['email'] ?? null,
+                    'telephone'       => $r['telephone'] ?? null,
+                ];
+            }
+        }
+
+        $maxRowNum = 0;
+        $existingKeys = [];
+        $existingHashes = [];
+        foreach ($existingSeeds as $idx => $s) {
+            $rn = isset($s['row_num']) ? (int)$s['row_num'] : ($idx + 1);
+            if ($rn > $maxRowNum) {
+                $maxRowNum = $rn;
+            }
+            $sName = strtolower(trim((string)($s['member_name'] ?? '')));
+            $sEmail = strtolower(trim((string)($s['email'] ?? '')));
+            $sPhone = strtolower(trim((string)($s['telephone'] ?? '')));
+            $existingKeys[$sName . '|' . $sEmail . '|' . $sPhone] = true;
+            if ($sEmail !== '') {
+                $existingKeys['email:' . $sEmail] = true;
+            }
+            if (!empty($s['token_hash'])) {
+                $existingHashes[strtolower((string)$s['token_hash'])] = true;
+            }
+        }
+
+        $portalBaseUrl = rtrim($portalOrigin, '/') . '/' . $tenant->tenantId;
+        $parsed = self::parseVoterCsvAndGenerateTokens(
+            $csvInput,
+            $tenant->shortCode,
+            $tenant->appSecret,
+            $portalBaseUrl,
+            $maxRowNum
+        );
+
+        if (empty($parsed['seed_rows']) && empty($parsed['public_register'])) {
+            throw new InvalidArgumentException('No valid voter rows were detected in the input.');
+        }
+
+        $mergedSeeds = $existingSeeds;
+        $addedCount = 0;
+        $skippedCount = 0;
+        $addedDispatch = [];
+        $dispatchByIndex = [];
+        foreach ($parsed['dispatch_rows'] as $dr) {
+            if (($dr['voting_eligible'] ?? '') === 'Yes') {
+                $dispatchByIndex[] = $dr;
+            }
+        }
+
+        $existingRegMembers = is_array($raw['publicRegister']['members'] ?? null) ? $raw['publicRegister']['members'] : [];
+        $existingRegNames = [];
+        foreach ($existingRegMembers as $rm) {
+            $existingRegNames[strtolower(trim((string)($rm['name'] ?? '')))] = true;
+        }
+
+        foreach ($parsed['seed_rows'] as $i => $newSeed) {
+            $nName = strtolower(trim((string)($newSeed['member_name'] ?? '')));
+            $nEmail = strtolower(trim((string)($newSeed['email'] ?? '')));
+            $nPhone = strtolower(trim((string)($newSeed['telephone'] ?? '')));
+            $idKey = $nName . '|' . $nEmail . '|' . $nPhone;
+            $hashKey = strtolower((string)($newSeed['token_hash'] ?? ''));
+
+            if (
+                isset($existingKeys[$idKey])
+                || ($nEmail !== '' && isset($existingKeys['email:' . $nEmail]))
+                || isset($existingHashes[$hashKey])
+            ) {
+                $skippedCount++;
+                continue;
+            }
+
+            $existingKeys[$idKey] = true;
+            if ($nEmail !== '') {
+                $existingKeys['email:' . $nEmail] = true;
+            }
+            $existingHashes[$hashKey] = true;
+            $mergedSeeds[] = $newSeed;
+            $addedCount++;
+            if (isset($dispatchByIndex[$i])) {
+                $addedDispatch[] = $dispatchByIndex[$i];
+            }
+            if (!isset($existingRegNames[$nName])) {
+                $existingRegMembers[] = [
+                    'name'            => (string)$newSeed['member_name'],
+                    'member_group'    => (string)($newSeed['member_group'] ?? 'Member'),
+                    'voting_eligible' => true,
+                ];
+                $existingRegNames[$nName] = true;
+            }
+        }
+
+        if ($addedCount === 0) {
+            throw new ElectionRuleException(
+                $skippedCount > 0
+                    ? 'All supplied voter entries are already present on the accredited voter roll.'
+                    : 'No eligible voters were added (entries marked ineligible/observer are not issued voting keys).'
+            );
+        }
+
+        file_put_contents(
+            $seedFile,
+            json_encode($mergedSeeds, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        $raw['publicRegister'] = [
+            'updatedLabel' => date('j F Y'),
+            'members'      => $existingRegMembers,
+        ];
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        $engine->syncVoterRoll($mergedSeeds, false);
+
+        return [
+            'added'               => $addedCount,
+            'skipped'             => $skippedCount,
+            'voters_total'        => count($mergedSeeds),
+            'added_dispatch_rows' => $addedDispatch,
+        ];
+    }
+
+    /**
+     * Remove a single voter from a tenant while in Review Mode (preserving all remaining voters' row_num & access codes).
+     *
+     * @return array{removed_name: string, voters_total: int}
+     */
+    public static function removeVoterFromTenant(string $slug, int $voterId): array {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $dir = $bundle['dir'];
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        self::assertDesignEditable($tenant, $engine);
+
+        $stmt = $pdo->prepare('SELECT id, token_hash, member_name, email FROM voters WHERE id = :id');
+        $stmt->execute([':id' => $voterId]);
+        $target = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if (!$target) {
+            throw new InvalidArgumentException('Voter record not found.');
+        }
+
+        $targetHash = strtolower((string)$target['token_hash']);
+        $targetName = (string)$target['member_name'];
+
+        $seedFile = $dir . '/seed_voters.json';
+        $existingSeeds = [];
+        if (is_file($seedFile) && is_readable($seedFile)) {
+            $decoded = json_decode((string)file_get_contents($seedFile), true);
+            if (is_array($decoded)) {
+                $existingSeeds = array_values($decoded);
+            }
+        }
+        $remainingSeeds = [];
+        foreach ($existingSeeds as $s) {
+            if (strtolower((string)($s['token_hash'] ?? '')) === $targetHash) {
+                continue;
+            }
+            $remainingSeeds[] = $s;
+        }
+        if (empty($remainingSeeds)) {
+            throw new ElectionRuleException('Cannot remove the last remaining accredited voter from the organization.');
+        }
+
+        file_put_contents(
+            $seedFile,
+            json_encode($remainingSeeds, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        if (is_array($raw['publicRegister']['members'] ?? null)) {
+            $removedOnce = false;
+            $newReg = [];
+            foreach ($raw['publicRegister']['members'] as $rm) {
+                if (!$removedOnce && strcasecmp(trim((string)($rm['name'] ?? '')), trim($targetName)) === 0) {
+                    $removedOnce = true;
+                    continue;
+                }
+                $newReg[] = $rm;
+            }
+            $raw['publicRegister'] = [
+                'updatedLabel' => date('j F Y'),
+                'members'      => $newReg,
+            ];
+            file_put_contents(
+                $dir . '/config.json',
+                json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+                LOCK_EX
+            );
+        }
+
+        $engine->syncVoterRoll($remainingSeeds, true);
+        try {
+            $delLog = $pdo->prepare('DELETE FROM dispatch_log WHERE voter_id = :vid');
+            $delLog->execute([':vid' => $voterId]);
+        } catch (\Throwable $ignored) {
+        }
+
+        return [
+            'removed_name' => $targetName,
+            'voters_total' => count($remainingSeeds),
+        ];
+    }
+
+    /**
+     * Update timings, constitutional modification deadline, and organization/governance settings while in Review Mode.
+     */
+    public static function updateTenantTimingsAndRules(string $slug, array $updates): TenantConfig {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        self::assertDesignEditable($tenant, $engine);
+
+        $tzName = trim((string)($updates['timezone'] ?? ($raw['organization']['timezone'] ?? $tenant->timezone)));
+        try {
+            $tzObj = new \DateTimeZone($tzName);
+        } catch (\Throwable $e) {
+            $tzName = $tenant->timezone;
+            $tzObj = new \DateTimeZone($tzName);
+        }
+
+        $parseLocalDt = static function (string $val) use ($tzObj): string {
+            $val = trim($val);
+            if ($val === '') {
+                return '';
+            }
+            try {
+                $dt = new \DateTimeImmutable($val, $tzObj);
+                return $dt->format('c');
+            } catch (\Throwable $e) {
+                throw new InvalidArgumentException("Invalid date/time value: '{$val}'.");
+            }
+        };
+
+        if (isset($updates['org_name']) && trim((string)$updates['org_name']) !== '') {
+            $raw['organization']['name'] = trim((string)$updates['org_name']);
+        }
+        if (isset($updates['election_title']) && trim((string)$updates['election_title']) !== '') {
+            $raw['organization']['electionTitle'] = trim((string)$updates['election_title']);
+        }
+        if (isset($updates['tagline']) && trim((string)$updates['tagline']) !== '') {
+            $raw['organization']['tagline'] = trim((string)$updates['tagline']);
+        }
+        if (isset($updates['governing_rule']) && trim((string)$updates['governing_rule']) !== '') {
+            $raw['organization']['governingRule'] = trim((string)$updates['governing_rule']);
+        }
+        $raw['organization']['timezone'] = $tzName;
+
+        $sched = is_array($raw['schedule'] ?? null) ? $raw['schedule'] : [];
+        if (isset($updates['polls_open_at']) && trim((string)$updates['polls_open_at']) !== '') {
+            $sched['pollsOpenAt'] = $parseLocalDt((string)$updates['polls_open_at']);
+        }
+        if (isset($updates['tally_reveal_delay_min']) && $updates['tally_reveal_delay_min'] !== '') {
+            $delayMin = max(0, min(1440, (int)$updates['tally_reveal_delay_min']));
+            $sched['tallyRevealDelaySeconds'] = $delayMin * 60;
+        }
+        if (array_key_exists('polls_status_override', $updates)) {
+            $ov = trim((string)$updates['polls_status_override']);
+            $sched['statusOverride'] = in_array($ov, ['', 'open', 'coming_soon'], true) ? $ov : '';
+        }
+        $raw['schedule'] = $sched;
+
+        if (array_key_exists('quorum_preset', $updates)) {
+            $qp = trim((string)$updates['quorum_preset']);
+            $qEnabled = ($qp !== 'none');
+            $qNum = 2;
+            $qDen = 3;
+            if (preg_match('/^(\d+)\/(\d+)$/', $qp, $qm)) {
+                $qNum = max(1, (int)$qm[1]);
+                $qDen = max($qNum, (int)$qm[2]);
+            }
+            $mode = (string)($raw['governance']['electionMode'] ?? $tenant->electionMode);
+            $raw['governance']['quorumEnabled'] = $qEnabled;
+            $raw['governance']['quorumNumerator'] = $qNum;
+            $raw['governance']['quorumDenominator'] = $qDen;
+            $raw['governance']['quorumRuleLabel'] = $qEnabled
+                ? ($mode === 'standalone' ? "{$qNum}/{$qDen} minimum voter turnout" : "{$qNum}/{$qDen} of accredited voting members")
+                : 'No quorum threshold';
+        }
+        if (array_key_exists('allow_early_voting', $updates)) {
+            $raw['governance']['allowEarlyVoting'] = !empty($updates['allow_early_voting']);
+        }
+        if (array_key_exists('enable_runoffs', $updates)) {
+            $raw['governance']['enableRunoffs'] = !empty($updates['enable_runoffs']);
+        }
+
+        $design = is_array($raw['design'] ?? null) ? $raw['design'] : [
+            'status'           => 'review',
+            'finalizedAt'      => '',
+            'finalizedBy'      => '',
+            'editDeadlineAt'   => '',
+            'editDeadlineNote' => '',
+        ];
+        if (array_key_exists('edit_deadline_at', $updates)) {
+            $newDeadlineRaw = trim((string)$updates['edit_deadline_at']);
+            $newDeadlineIso = $newDeadlineRaw !== '' ? $parseLocalDt($newDeadlineRaw) : '';
+            if ($newDeadlineIso !== '') {
+                $dTs = strtotime($newDeadlineIso);
+                $oTs = strtotime((string)($raw['schedule']['pollsOpenAt'] ?? ''));
+                if ($dTs !== false && $oTs !== false && $dTs > $oTs && (($raw['schedule']['statusOverride'] ?? '') !== 'open')) {
+                    throw new InvalidArgumentException('Constitutional modification deadline cannot be later than the scheduled polls opening time.');
+                }
+            }
+            $design['editDeadlineAt'] = $newDeadlineIso;
+        }
+        if (array_key_exists('edit_deadline_note', $updates)) {
+            $design['editDeadlineNote'] = mb_substr(trim((string)$updates['edit_deadline_note']), 0, 220);
+        }
+        $raw['design'] = $design;
+
+        // Validate full schema before persisting
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+        Database::resetConnections();
+        return $validated;
+    }
+
+    /**
+     * Update ballot positions and candidates (including optional replacement photos) while in Review Mode.
+     */
+    public static function updateTenantPositionsAndCandidates(string $slug, array $rawPositions, array $uploadedFiles = []): TenantConfig {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        self::assertDesignEditable($tenant, $engine);
+
+        if (empty($rawPositions)) {
+            throw new InvalidArgumentException('Please define at least one election position.');
+        }
+
+        $positions = [];
+        foreach ($rawPositions as $pIdx => $pData) {
+            if (!is_array($pData)) {
+                continue;
+            }
+            $pTitle = trim((string)($pData['title'] ?? ''));
+            if ($pTitle === '') {
+                continue;
+            }
+            $pId = trim((string)($pData['id'] ?? ''));
+            if ($pId === '') {
+                $pId = strtolower(preg_replace('/[^a-z0-9]+/i', '_', $pTitle));
+                $pId = trim($pId, '_') ?: ('pos_' . ($pIdx + 1));
+            }
+            $pDesc = trim((string)($pData['description'] ?? ''));
+            $pSeats = max(1, (int)($pData['seats'] ?? 1));
+            $pMin = max(0, (int)($pData['min'] ?? 1));
+            $pMax = max(1, (int)($pData['max'] ?? $pSeats));
+
+            $cands = [];
+            $rawCands = is_array($pData['candidates'] ?? null) ? $pData['candidates'] : [];
+            foreach ($rawCands as $cIdx => $cData) {
+                if (!is_array($cData)) {
+                    continue;
+                }
+                $cName = trim((string)($cData['name'] ?? ''));
+                if ($cName === '') {
+                    continue;
+                }
+                $cId = trim((string)($cData['id'] ?? '')) ?: ($pId . '_cand_' . (count($cands) + 1));
+                $cSubtitle = trim((string)($cData['subtitle'] ?? ''));
+                $cManifesto = trim((string)($cData['manifesto'] ?? ''));
+                $photoUrl = trim((string)($cData['existing_photo'] ?? ''));
+                // Restrict preserved photoUrl to safe tenant media or bundled asset paths
+                if ($photoUrl !== '' && !preg_match('#^/(?:' . preg_quote($slug, '#') . '/media/|assets/photos/)[a-zA-Z0-9_./-]+$#', $photoUrl)) {
+                    $photoUrl = '';
+                }
+
+                if (
+                    isset($uploadedFiles['tmp_name'][$pIdx]['candidates'][$cIdx]['photo'])
+                    && ($uploadedFiles['error'][$pIdx]['candidates'][$cIdx]['photo'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK
+                ) {
+                    $tmpPhoto = (string)$uploadedFiles['tmp_name'][$pIdx]['candidates'][$cIdx]['photo'];
+                    $photoUrl = self::storeSanitizedImage($tmpPhoto, $slug, "cand_{$pIdx}_{$cIdx}");
+                }
+
+                $cands[] = [
+                    'id'         => $cId,
+                    'name'       => $cName,
+                    'subtitle'   => $cSubtitle,
+                    'photoUrl'   => $photoUrl,
+                    'statements' => $cManifesto !== '' ? array_values(array_filter(array_map('trim', preg_split('/\R{2,}/', $cManifesto) ?: []))) : [],
+                ];
+            }
+
+            if (empty($cands)) {
+                throw new InvalidArgumentException("Position '{$pTitle}' must have at least one candidate.");
+            }
+            $positions[] = [
+                'id'            => $pId,
+                'title'         => $pTitle,
+                'description'   => $pDesc,
+                'seats'         => min($pSeats, count($cands)),
+                'minSelections' => min($pMin, min($pMax, count($cands))),
+                'maxSelections' => min($pMax, count($cands)),
+                'candidates'    => $cands,
+            ];
+        }
+
+        if (empty($positions)) {
+            throw new InvalidArgumentException('Please define at least one valid position with at least one candidate.');
+        }
+
+        $raw['positions'] = $positions;
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+        Database::resetConnections();
+        return $validated;
+    }
+
+    /**
+     * Permanently confirm and bake the portal design in stone (review -> finalized).
+     * Optionally clears all rehearsal/test ballots, attendance, run-offs, and test dispatch logs before locking.
+     */
+    public static function finalizeTenantDesign(
+        string $slug,
+        string $actorLabel = 'Administrator',
+        bool $resetTestData = true
+    ): TenantConfig {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        if ($tenant->isDemo) {
+            throw new ElectionRuleException('The bundled Presentation Demo cannot be permanently finalized.');
+        }
+        if ($tenant->isDesignFinalized()) {
+            throw new ElectionRuleException('Portal design is already finalized and baked in stone.');
+        }
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        if ($engine->isPollsFormallyClosed()) {
+            throw new ElectionRuleException('Cannot finalize design after polls have formally closed.');
+        }
+
+        if ($resetTestData) {
+            $engine->resetElectionState(true, true);
+        }
+
+        $design = is_array($raw['design'] ?? null) ? $raw['design'] : [];
+        $design['status'] = 'finalized';
+        $design['finalizedAt'] = date('c');
+        $design['finalizedBy'] = mb_substr(trim($actorLabel) ?: 'Administrator', 0, 120);
+        $raw['design'] = $design;
+
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        try {
+            $stmt = $pdo->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+            $stmt->execute([
+                ':action'  => 'DESIGN_FINALIZED',
+                ':details' => json_encode([
+                    'finalized_by'    => $design['finalizedBy'],
+                    'finalized_at'    => $design['finalizedAt'],
+                    'reset_test_data' => $resetTestData,
+                ]),
+                ':at'      => date('Y-m-d H:i:s'),
+            ]);
+        } catch (\Throwable $ignored) {
+        }
+
+        Database::resetConnections();
+        return $validated;
     }
 
     /**

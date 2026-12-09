@@ -79,11 +79,36 @@ if ($demoFlash !== '') {
         </div>
         <div class="demo-banner-actions">
             <a href="<?= htmlspecialchars($tenant->url('?token=' . urlencode($tenant->testVoterToken))) ?>" class="demo-action-btn demo-action-btn-accent">Test Sandbox Ballot</a>
+            <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn">Review &amp; Edit</a>
             <a href="/setup" class="demo-action-btn">Submit Proof of Payment</a>
             <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
                 <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
                 <button type="submit" class="demo-action-btn">&#8635; Reset Sandbox</button>
             </form>
+        </div>
+    </div>
+</div>
+<?php elseif ($tenant->isInReviewMode()): ?>
+<?php $reviewEditable = $tenant->isDesignEditable(); ?>
+<div class="demo-banner no-print" style="background:<?= $reviewEditable ? '#1e3a8a;border-bottom-color:#93c5fd;' : '#7c2d12;border-bottom-color:#fdba74;' ?>" role="region" aria-label="Portal Review Mode Notice">
+    <div class="demo-banner-inner">
+        <div class="demo-banner-tag">
+            <span class="demo-pill" style="background:<?= $reviewEditable ? '#dbeafe;color:#1e3a8a;' : '#ffedd5;color:#7c2d12;' ?>">
+                <?= $reviewEditable ? 'Review Mode' : 'Edit Deadline Reached' ?>
+            </span>
+            <span>
+                <?php if ($reviewEditable): ?>
+                    Testing &amp; pre-finalization edits open<?= $tenant->effectiveEditDeadlineTimestamp() !== null ? (' until ' . htmlspecialchars($tenant->editDeadlineLabel())) : '' ?> &mdash; confirm design in the RO Console to lock in stone.
+                <?php else: ?>
+                    <?= htmlspecialchars($tenant->designLockReason()) ?>
+                <?php endif; ?>
+            </span>
+        </div>
+        <div class="demo-banner-actions">
+            <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn demo-action-btn-accent">RO &amp; Review Console</a>
+            <?php if (!empty($tenant->modules['practice'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="demo-action-btn">Practice Sandbox</a>
+            <?php endif; ?>
         </div>
     </div>
 </div>

@@ -899,6 +899,130 @@ try {
         assert_ok(str_contains($kraCheck['body'], $docUrl), 'Other org constitution document remained untouched after unauthorized upload attempt');
     });
 
+    // 11. Portal Review Mode HTTP workflow: add voter, edit candidates/timings, constitutional deadline & Confirm Design lock
+    http_test('Portal Review Mode: add voter, edit candidates/timings, constitutional deadline & Confirm Design lock', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 10);
+        $futureDeadline = date('Y-m-d\TH:i', time() + 86400 * 5);
+
+        $createRes = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'AGAA Alumni Test',
+            'tenant_slug'            => 'agaa-http-test',
+            'short_code'             => 'AGAA',
+            'election_title'         => 'AGAA 2027 Elections',
+            'polls_open_at'          => $futureOpen,
+            'edit_deadline_at'       => $futureDeadline,
+            'edit_deadline_note'     => 'Constitution Art. 5.2',
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'AGAA-RO-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "C.N.,cnyabz@gmail.com,Y\nA.K.,angelakiriga@gmail.com,Y",
+            'mod_nominees'           => '1',
+            'mod_register'           => '1',
+            'mod_safeguards'         => '1',
+            'mod_practice'           => '1',
+            'positions'              => [
+                [
+                    'title' => 'Chairperson',
+                    'seats' => '1',
+                    'min'   => '1',
+                    'max'   => '1',
+                    'candidates' => [
+                        ['name' => 'Jane Original', 'manifesto' => 'Initial bio'],
+                        ['name' => 'Mary Second', 'manifesto' => 'Second bio'],
+                    ],
+                ],
+            ],
+        ], $adminC);
+        assert_ok($createRes['status'] === 303 && $createRes['location'] === '/setup', 'Instantiated AGAA test portal in Review Mode');
+
+        // Review Mode banner visible on public portal
+        $pub = [];
+        $portalPage = http_req('GET', "{$baseUrl}/agaa-http-test/", [], $pub);
+        assert_ok($portalPage['status'] === 200 && str_contains($portalPage['body'], 'Review Mode'), 'Portal renders Review Mode banner before finalization');
+
+        // Sign in as RO on /agaa-http-test/results
+        $roC = [];
+        $roGet = http_req('GET', "{$baseUrl}/agaa-http-test/results", [], $roC);
+        $roLoginCsrf = extract_input($roGet['body'], 'login_csrf_token');
+        $roLogin = http_req('POST', "{$baseUrl}/agaa-http-test/results", [
+            'login_csrf_token' => $roLoginCsrf,
+            'pin'              => 'AGAA-RO-2027',
+        ], $roC);
+        assert_ok($roLogin['status'] === 200 && str_contains($roLogin['body'], 'Portal in Review Mode'), 'RO dashboard shows Review Mode Console');
+        $roCsrf = extract_input($roLogin['body'], 'csrf_token');
+
+        // Add E.G,egmgem@gmail.com,Y via RO console
+        $addRes = http_req('POST', "{$baseUrl}/agaa-http-test/results", [
+            'csrf_token'     => $roCsrf,
+            'action'         => 'add_voters',
+            'voter_csv_text' => 'E.G,egmgem@gmail.com,Y',
+        ], $roC);
+        assert_ok($addRes['status'] === 303, 'RO add_voters succeeded with 303');
+        $roAfterAdd = http_req('GET', "{$baseUrl}/agaa-http-test/results", [], $roC);
+        assert_ok(str_contains($roAfterAdd['body'], 'egmgem@gmail.com') && str_contains($roAfterAdd['body'], 'E.G'), 'E.G appears in RO roster and Email Dispatch console');
+
+        // Verify Dispatch CSV includes E.G with an AGAA- access code
+        $csvRes = http_req('GET', "{$baseUrl}/agaa-http-test/results?export=dispatch", [], $roC);
+        assert_ok($csvRes['status'] === 200 && str_contains($csvRes['body'], 'egmgem@gmail.com') && str_contains($csvRes['body'], 'AGAA-'), 'Dispatch CSV includes newly added voter and deterministic code');
+
+        // Update candidate name via RO console
+        $candRes = http_req('POST', "{$baseUrl}/agaa-http-test/results", [
+            'csrf_token' => $roCsrf,
+            'action'     => 'update_candidates',
+            'positions'  => [
+                [
+                    'id'    => 'chairperson',
+                    'title' => 'Executive Chairperson',
+                    'seats' => '1',
+                    'min'   => '1',
+                    'max'   => '1',
+                    'candidates' => [
+                        ['id' => 'c1', 'name' => 'Jane Updated', 'subtitle' => 'Updated Subtitle', 'manifesto' => 'Updated bio'],
+                        ['id' => 'c2', 'name' => 'Mary Second', 'manifesto' => 'Second bio'],
+                    ],
+                ],
+            ],
+        ], $roC);
+        assert_ok($candRes['status'] === 303, 'RO update_candidates succeeded');
+        $nominees = http_req('GET', "{$baseUrl}/agaa-http-test/nominees", [], $pub);
+        assert_ok(str_contains($nominees['body'], 'Jane Updated') && str_contains($nominees['body'], 'Executive Chairperson'), 'Updated candidate and position title reflected on /nominees');
+
+        // Confirm Design & Finalize Portal
+        $finRes = http_req('POST', "{$baseUrl}/agaa-http-test/results", [
+            'csrf_token'      => $roCsrf,
+            'action'          => 'finalize_design',
+            'reset_test_data' => '1',
+        ], $roC);
+        assert_ok($finRes['status'] === 303, 'RO finalize_design succeeded');
+        $roLocked = http_req('GET', "{$baseUrl}/agaa-http-test/results", [], $roC);
+        assert_ok(str_contains($roLocked['body'], 'Portal Design Confirmed') && !str_contains($roLocked['body'], 'Quick add voter:'), 'Finalized RO dashboard locks and hides edit forms');
+
+        // Attempt to add another voter after finalization -> blocked!
+        $blockedAdd = http_req('POST', "{$baseUrl}/agaa-http-test/results", [
+            'csrf_token'     => $roCsrf,
+            'action'         => 'add_voters',
+            'voter_csv_text' => 'Sneaky Voter,sneaky@example.org,Y',
+        ], $roC);
+        assert_ok($blockedAdd['status'] === 303, 'Post-finalization add_voters redirects with lock error');
+        $roErr = http_req('GET', "{$baseUrl}/agaa-http-test/results", [], $roC);
+        assert_ok(str_contains($roErr['body'], 'baked in stone') && !str_contains($roErr['body'], 'sneaky@example.org'), 'Finalized portal strictly blocks post-lock voter additions');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

@@ -455,6 +455,28 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
             $ruleTitle = trim((string)($_POST['governing_rule'] ?? ''));
             TenantManager::updateGoverningDocument($slug, $stored['url'], $stored['name'], $ruleTitle !== '' ? $ruleTitle : null);
             ee_session_set('__platform__', 'admin_flash_ok', "Constitution / election rules document '{$stored['name']}' attached to /{$slug}/.");
+        } elseif ($act === 'add_voters') {
+            $redirectHash = '#organizations';
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $csvLines = trim((string)($_POST['voter_csv_text'] ?? ''));
+            $addedRes = TenantManager::addVotersToTenant($slug, $csvLines, $portalOrigin);
+            $msg = sprintf(
+                'Added %d accredited voter%s to /%s/ (total roll: %d).',
+                $addedRes['added'],
+                $addedRes['added'] === 1 ? '' : 's',
+                $slug,
+                $addedRes['voters_total']
+            );
+            if ($addedRes['skipped'] > 0) {
+                $msg .= sprintf(' (%d duplicate%s skipped.)', $addedRes['skipped'], $addedRes['skipped'] === 1 ? '' : 's');
+            }
+            ee_session_set('__platform__', 'admin_flash_ok', $msg);
+        } elseif ($act === 'finalize_design') {
+            $redirectHash = '#organizations';
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $resetTest = !isset($_POST['reset_test_data']) || $_POST['reset_test_data'] !== '0';
+            TenantManager::finalizeTenantDesign($slug, 'Platform Administrator', $resetTest);
+            ee_session_set('__platform__', 'admin_flash_ok', "Design confirmed and baked in stone for /{$slug}/. Pre-election edits are now permanently locked.");
         } elseif ($act === 'review_payment') {
             $redirectHash = '#payments';
             $pid = (int)($_POST['payment_id'] ?? 0);
@@ -887,8 +909,24 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                     <div class="admin-pill-stack">
                                         <span class="status-pill admin-pill <?= $bClass ?>"><?= $bLabel ?></span>
                                         <span class="status-pill admin-pill <?= $pClass ?>"><?= $pLabel ?></span>
+                                        <?php
+                                            $dStatus = (string)($t['designStatus'] ?? 'review');
+                                            $dEditable = !empty($t['isDesignEditable']);
+                                            $dPillStyle = $dStatus === 'finalized'
+                                                ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;'
+                                                : ($dEditable
+                                                    ? 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;'
+                                                    : 'background:#fff7ed;color:#c2410c;border:1px solid #fdba74;');
+                                            $dPillLabel = $dStatus === 'finalized'
+                                                ? 'Finalized'
+                                                : ($dEditable ? 'Review Mode' : 'Deadline Locked');
+                                        ?>
+                                        <span class="status-pill admin-pill" style="<?= $dPillStyle ?>"><?= $dPillLabel ?></span>
                                         <span class="status-pill admin-pill admin-pill-mode"><?= $tMode === 'standalone' ? 'Standalone' : 'AGM' ?></span>
                                     </div>
+                                    <?php if (!empty($t['editDeadlineAt']) && $dStatus !== 'finalized'): ?>
+                                        <div class="admin-org-meta" style="margin-top:0.2rem;">Freeze: <?= htmlspecialchars((string)$t['editDeadlineLabel']) ?></div>
+                                    <?php endif; ?>
                                     <?php if (!empty($t['paymentReference'])): ?>
                                         <div class="admin-org-meta" style="margin-top:0.25rem;">Ref: <code><?= htmlspecialchars((string)$t['paymentReference']) ?></code></div>
                                     <?php endif; ?>
@@ -907,6 +945,18 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                         <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Portal</a>
                                         <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">RO</a>
                                         <a href="<?= htmlspecialchars((string)$t['telemetryUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary admin-btn-xs">Telemetry</a>
+                                        <?php if ($dEditable): ?>
+                                            <button type="button" class="btn btn-secondary admin-btn-xs toggle-doc-upload-btn" data-doc-target="voter-drawer-<?= htmlspecialchars($slugSafe) ?>">+ Add Voters</button>
+                                        <?php endif; ?>
+                                        <?php if ($dStatus !== 'finalized' && empty($t['pollsClosed'])): ?>
+                                            <form method="POST" action="/admin" data-confirm="Confirm design and bake <?= htmlspecialchars((string)$t['orgName']) ?> in stone? Any rehearsal ballots will be cleared and all future edits to voters, candidates, and timings will be permanently locked." style="display:inline;margin:0;">
+                                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                                                <input type="hidden" name="admin_action" value="finalize_design">
+                                                <input type="hidden" name="slug" value="<?= htmlspecialchars($slugSafe) ?>">
+                                                <input type="hidden" name="reset_test_data" value="1">
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">&#128274; Confirm Design</button>
+                                            </form>
+                                        <?php endif; ?>
                                         <?php if ($bStatus === 'active'): ?>
                                             <a href="/admin?download=dispatch_csv&amp;slug=<?= urlencode($slugSafe) ?>" class="btn btn-primary admin-btn-xs">Dispatch CSV</a>
                                             <a href="/admin?download=standalone_zip&amp;slug=<?= urlencode($slugSafe) ?>" class="btn btn-secondary admin-btn-xs">ZIP</a>
@@ -930,6 +980,19 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                             <button type="submit" class="btn btn-secondary admin-btn-xs" style="color:#b91c1c;border-color:#fca5a5;">Purge</button>
                                         </form>
                                     </div>
+                                    <?php if ($dEditable): ?>
+                                    <div id="voter-drawer-<?= htmlspecialchars($slugSafe) ?>" class="admin-doc-drawer" hidden>
+                                        <form method="POST" action="/admin" class="admin-doc-form">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                                            <input type="hidden" name="admin_action" value="add_voters">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars($slugSafe) ?>">
+                                            <div class="admin-doc-form-row" style="align-items:flex-start;">
+                                                <textarea name="voter_csv_text" rows="2" required placeholder="E.G,egmgem@gmail.com,Y&#10;or Name,Email,Phone,Group,Y" style="flex:1;min-width:220px;font-size:0.8rem;" aria-label="Voter rows to add"></textarea>
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">Add Voter(s)</button>
+                                            </div>
+                                        </form>
+                                    </div>
+                                    <?php endif; ?>
                                     <div id="doc-drawer-<?= htmlspecialchars($slugSafe) ?>" class="admin-doc-drawer" hidden>
                                         <form method="POST" action="/admin" enctype="multipart/form-data" class="admin-doc-form">
                                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">

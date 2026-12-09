@@ -403,6 +403,47 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             exit;
         }
 
+        // ---- Add Voters During Review Mode (Owner or Super-Admin) ----
+        if ($act === 'add_voters') {
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $tenantObj = $slug !== '' ? TenantManager::loadTenant($slug) : null;
+            if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+                http_response_code(403);
+                throw new \RuntimeException('You do not have permission to modify the voter roll for that organization.');
+            }
+            $csvLines = trim((string)($_POST['voter_csv_text'] ?? ''));
+            $addedRes = TenantManager::addVotersToTenant($slug, $csvLines, $portalOrigin);
+            $msg = sprintf(
+                'Added %d accredited voter%s to %s (total roll: %d).',
+                $addedRes['added'],
+                $addedRes['added'] === 1 ? '' : 's',
+                $tenantObj->orgName,
+                $addedRes['voters_total']
+            );
+            if ($addedRes['skipped'] > 0) {
+                $msg .= sprintf(' (%d duplicate%s skipped.)', $addedRes['skipped'], $addedRes['skipped'] === 1 ? '' : 's');
+            }
+            ee_session_set('__platform__', 'setup_flash_ok', $msg);
+            header('Location: /setup', true, 303);
+            exit;
+        }
+
+        // ---- Confirm Design & Finalize Portal (Owner or Super-Admin) ----
+        if ($act === 'finalize_design') {
+            $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
+            $tenantObj = $slug !== '' ? TenantManager::loadTenant($slug) : null;
+            if ($tenantObj === null || !$canManageTenant($tenantObj)) {
+                http_response_code(403);
+                throw new \RuntimeException('You do not have permission to finalize that organization.');
+            }
+            $resetTest = !isset($_POST['reset_test_data']) || $_POST['reset_test_data'] !== '0';
+            $actor = $isSuperAdmin ? 'Platform Administrator' : ($currentUserName . ' (' . $currentUserEmail . ')');
+            TenantManager::finalizeTenantDesign($slug, $actor, $resetTest);
+            ee_session_set('__platform__', 'setup_flash_ok', "Design confirmed and baked in stone for {$tenantObj->orgName}. Pre-election edits are now permanently locked.");
+            header('Location: /setup', true, 303);
+            exit;
+        }
+
         // ---- Submit Proof of Payment (Client Owner or Super-Admin) ----
         if ($act === 'submit_payment') {
             $slug = strtolower(trim((string)($_POST['tenant_slug'] ?? '')));
@@ -490,6 +531,14 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             }
             $tallyDelayMin = max(0, min(1440, (int)($_POST['tally_reveal_delay_min'] ?? 30)));
             $statusOverride = trim((string)($_POST['polls_status_override'] ?? ''));
+
+            $editDeadlineRaw = trim((string)($_POST['edit_deadline_at'] ?? ''));
+            $editDeadlineIso = '';
+            if ($editDeadlineRaw !== '') {
+                $dDt = new \DateTimeImmutable($editDeadlineRaw, $tzObj);
+                $editDeadlineIso = $dDt->format('c');
+            }
+            $editDeadlineNote = mb_substr(trim((string)($_POST['edit_deadline_note'] ?? '')), 0, 220);
 
             $quorumPreset = trim((string)($_POST['quorum_preset'] ?? '2/3'));
             $quorumEnabled = ($quorumPreset !== 'none');
@@ -590,6 +639,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'pollsOpenAt'             => $pollsOpenIso,
                     'tallyRevealDelaySeconds' => $tallyDelayMin * 60,
                     'statusOverride'          => $statusOverride,
+                ],
+                'design' => [
+                    'status'           => 'review',
+                    'finalizedAt'      => '',
+                    'finalizedBy'      => '',
+                    'editDeadlineAt'   => $editDeadlineIso,
+                    'editDeadlineNote' => $editDeadlineNote,
                 ],
                 'governance' => [
                     'electionMode'      => $electionMode,
@@ -1008,6 +1064,15 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                             <option value="open">Open Immediately Upon Activation</option>
                         </select>
                     </div>
+                    <div class="form-field">
+                        <label for="edit-deadline-at">Constitutional Design Freeze Deadline (Optional)</label>
+                        <input id="edit-deadline-at" name="edit_deadline_at" type="datetime-local" value="">
+                        <div class="form-help">Last date/time voters, candidates, or timings may be changed per your constitution/election rules (defaults to polls opening if left blank).</div>
+                    </div>
+                    <div class="form-field">
+                        <label for="edit-deadline-note">Freeze Deadline Rule Citation (Optional)</label>
+                        <input id="edit-deadline-note" name="edit_deadline_note" type="text" maxlength="220" placeholder="e.g. Constitution Art. 5.2 — changes freeze 7 days before polls">
+                    </div>
                     <?php if ($isSuperAdmin): ?>
                     <div class="form-field">
                         <label for="initial-billing-status">Initial Billing / Deployment State</label>
@@ -1104,6 +1169,9 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div id="wizard-review-summary" style="background:var(--brand-accent-subtle);border:1px solid var(--brand-accent-border);border-radius:var(--radius-md);padding:1.25rem;margin-bottom:1.25rem;font-size:0.92rem;line-height:1.7;">
                     Complete steps 1–3 to review your configuration.
                 </div>
+                <div class="alert" style="background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;margin-bottom:1.1rem;font-size:0.86rem;">
+                    <strong>Starts in Review Mode:</strong> Your portal will launch in Review Mode so you can test voting &amp; email dispatch, add/remove voters, or tweak candidates and timings before clicking <strong>Confirm Design &amp; Finalize Portal</strong> to bake it in stone.
+                </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
                     <button type="button" class="btn btn-secondary wizard-prev-btn" data-prev="3">&larr; Back</button>
                     <button type="submit" class="btn btn-primary" style="min-width:240px;">
@@ -1157,6 +1225,19 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                 </td>
                                 <td style="padding:0.55rem;">
                                     <span class="status-pill" style="font-size:0.74rem;padding:0.2rem 0.55rem;<?= $bStyle ?>"><?= $bLabel ?></span>
+                                    <?php
+                                        $dStatus = (string)($t['designStatus'] ?? 'review');
+                                        $dEditable = !empty($t['isDesignEditable']);
+                                        $dStyle = $dStatus === 'finalized'
+                                            ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;'
+                                            : ($dEditable
+                                                ? 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;'
+                                                : 'background:#fff7ed;color:#c2410c;border:1px solid #fdba74;');
+                                        $dLabel = $dStatus === 'finalized'
+                                            ? 'Finalized'
+                                            : ($dEditable ? 'Review Mode' : 'Deadline Locked');
+                                    ?>
+                                    <span class="status-pill" style="font-size:0.72rem;padding:0.18rem 0.5rem;margin-left:0.25rem;<?= $dStyle ?>"><?= $dLabel ?></span>
                                     <?php $tMode = (string)($t['electionMode'] ?? 'agm'); ?>
                                     <span class="status-pill" style="font-size:0.72rem;padding:0.18rem 0.5rem;margin-left:0.25rem;background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;"><?= $tMode === 'standalone' ? 'Standalone' : 'AGM' ?></span>
                                 </td>
@@ -1164,6 +1245,18 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                 <td style="padding:0.55rem;display:flex;flex-wrap:wrap;gap:0.35rem;">
                                     <a href="<?= htmlspecialchars((string)$t['url']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Portal</a>
                                     <a href="<?= htmlspecialchars((string)$t['resultsUrl']) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">RO</a>
+                                    <?php if ($dEditable): ?>
+                                        <button type="button" class="btn btn-secondary toggle-doc-upload-btn" data-doc-target="setup-voter-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" style="padding:0.25rem 0.55rem;font-size:0.75rem;">+ Add Voters</button>
+                                    <?php endif; ?>
+                                    <?php if ($dStatus !== 'finalized' && empty($t['pollsClosed'])): ?>
+                                        <form method="POST" action="/setup" data-confirm="Confirm design and bake <?= htmlspecialchars((string)$t['orgName']) ?> in stone? Any rehearsal ballots will be cleared and all future edits to voters, candidates, and timings will be permanently locked." style="display:inline;margin:0;">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="finalize_design">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <input type="hidden" name="reset_test_data" value="1">
+                                            <button type="submit" class="btn btn-primary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">&#128274; Confirm Design</button>
+                                        </form>
+                                    <?php endif; ?>
                                     <?php if ($isSuperAdmin): ?>
                                         <a href="<?= htmlspecialchars((string)($t['telemetryUrl'] ?? ('/' . $t['slug'] . '/telemetry'))) ?>" target="_blank" rel="noopener" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;">Telemetry</a>
                                     <?php endif; ?>
@@ -1189,6 +1282,19 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                                             <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
                                             <button type="submit" class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.75rem;color:#b91c1c;border-color:#fca5a5;">Purge</button>
                                         </form>
+                                    <?php endif; ?>
+                                    <?php if ($dEditable): ?>
+                                    <div id="setup-voter-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" class="admin-doc-drawer" style="width:100%;" hidden>
+                                        <form method="POST" action="/setup" class="admin-doc-form">
+                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+                                            <input type="hidden" name="setup_action" value="add_voters">
+                                            <input type="hidden" name="slug" value="<?= htmlspecialchars((string)$t['slug']) ?>">
+                                            <div class="admin-doc-form-row" style="align-items:flex-start;">
+                                                <textarea name="voter_csv_text" rows="2" required placeholder="E.G,egmgem@gmail.com,Y&#10;or Name,Email,Phone,Group,Y" style="flex:1;min-width:220px;font-size:0.8rem;" aria-label="Voter rows to add"></textarea>
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">Add Voter(s)</button>
+                                            </div>
+                                        </form>
+                                    </div>
                                     <?php endif; ?>
                                     <div id="setup-doc-drawer-<?= htmlspecialchars((string)$t['slug']) ?>" class="admin-doc-drawer" style="width:100%;" hidden>
                                         <form method="POST" action="/setup" enctype="multipart/form-data" class="admin-doc-form">

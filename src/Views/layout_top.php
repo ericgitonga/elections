@@ -195,6 +195,17 @@ if ($demoFlash !== '') {
                     <span>Returning Officer</span>
                 </a>
                 <?php endif; ?>
+                <?php
+                    $adminHeaderUrl = $tenant->isDemo
+                        ? '/admin'
+                        : (!empty($tenant->modules['nominations']) ? $tenant->url('nominations') : $tenant->url('results'));
+                ?>
+                <?php if (!$showRoHeaderBtn || $tenant->isDemo): ?>
+                <a href="<?= htmlspecialchars($adminHeaderUrl) ?>" class="ro-badge-btn admin-header-btn">
+                    <span>&#9881;</span>
+                    <span>Admin</span>
+                </a>
+                <?php endif; ?>
             <?php endif; ?>
         </div>
     </div>

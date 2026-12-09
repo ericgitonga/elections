@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.9.3] - 2026-12-09
+
+### Fixed
+- **Setup Wizard Hidden-Step Validation & Unresponsive Instantiate Button** (#62):
+  - Added `novalidate` and an inline `#wizard-validation-alert` banner on `#setup-wizard-form` (`src/Pages/setup.php`) and full cross-step validation across Steps 1–3 (`assets/js/setup.js`) so clicking **Instantiate Election Portal** on Step 4 can never be silently swallowed by browser constraint validation on hidden (`display: none`) wizard panels.
+  - Clicking **Next** or **Instantiate Election Portal** with a missing/invalid field (such as a missing or `< 6`-char Returning Officer PIN, missing Voter Roster CSV, invalid slug pattern, or freeze deadline later than Polls Opening) now automatically jumps to that step, displays the exact step & field error banner, focuses the field, and shows `reportValidity()`.
+  - Enriched Step 4 **Review Configuration** summary to surface Polls Opening, Returning Officer PIN readiness, and Voter Roster readiness up front, and added an immediate `Creating Election Portal...` submitting state on `#instantiate-submit-btn`.
+  - Added Playwright E2E regression test `E2E 4f` (`tests/test_browsers.py`).
+
 ## [0.9.2] - 2026-12-09
 
 ### Fixed

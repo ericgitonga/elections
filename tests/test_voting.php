@@ -1188,6 +1188,138 @@ PHP;
         TenantManager::purgeTenant('freeze-recover-test');
     });
 
+    // =========================================================================
+    // TEST 20: Testing-Period Full Nominations Reset (Nominees, Photos, Bios)
+    // =========================================================================
+    test_case('Testing-Period Nominations Reset clears entries, photos, bios & guards finalized portals', function () {
+        $futureOpen = date('c', time() + 86400 * 14);
+        $futureFreeze = date('c', time() + 86400 * 7);
+
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'nom-reset-test',
+                'isDemo'       => false,
+                'organization' => [
+                    'name'          => 'Nominations Reset Test Society',
+                    'shortCode'     => 'NRST',
+                    'electionTitle' => 'NRST 2027 Elections',
+                    'timezone'      => 'Africa/Nairobi',
+                ],
+                'schedule' => [
+                    'pollsOpenAt'             => $futureOpen,
+                    'tallyRevealDelaySeconds' => 0,
+                ],
+                'governance' => [
+                    'electionMode'  => 'standalone',
+                    'quorumEnabled' => false,
+                ],
+                'design' => [
+                    'editDeadlineAt' => $futureFreeze,
+                ],
+                'modules' => [
+                    'nominations' => true,
+                    'nominees'    => true,
+                ],
+                'positions' => [
+                    ['id' => 'chair', 'title' => 'Chairperson', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                    ['id' => 'treasurer', 'title' => 'Treasurer', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ],
+            ],
+            'NRST-PIN-2027',
+            "Alice Alpha,alice@nrst.org,Y\nBob Beta,bob@nrst.org,Y\nCarol Gamma,carol@nrst.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+
+        $t = TenantManager::loadTenant('nom-reset-test');
+        $nom = new \ElectionEngine\NominationEngine($t);
+        assert_true($nom->canResetNominations(), 'Review-mode tenant permits testing-period nominations reset');
+
+        // Place a mock organization logo in uploads/ to prove reset NEVER touches org_logo_*
+        $uploadsDir = TenantManager::tenantDir('nom-reset-test') . '/uploads';
+        @mkdir($uploadsDir, 0755, true);
+        $logoFile = $uploadsDir . '/org_logo_keep.png';
+        $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+        file_put_contents($logoFile, $tinyPng);
+
+        // Submit online & committee nominations, accept, attach photo + bio, and populate ballot
+        $members = $nom->getGoodStandingMembers(false);
+        $aliceId = (int)$members[0]['id'];
+        $bobId = (int)$members[1]['id'];
+        $carolId = (int)$members[2]['id'];
+
+        $nom->submitNominationForm($carolId, ['chair' => [$aliceId], 'treasurer' => [$bobId]], 'online');
+        $nom->submitNominationForm(0, ['chair' => [$aliceId]], 'committee');
+        $nom->setNomineeDecision('chair', $aliceId, 'accepted');
+        $nom->setNomineeDecision('treasurer', $bobId, 'accepted');
+
+        $tmpPhoto = tempnam(sys_get_temp_dir(), 'nrst_photo_');
+        file_put_contents($tmpPhoto, $tinyPng);
+        try {
+            $nom->updateNomineeProfileManual('chair', $aliceId, "Alice's leadership manifesto paragraph 1.\n\nParagraph 2.", $tmpPhoto);
+            $nom->updateNomineeProfileManual('treasurer', $bobId, "Bob's fiscal transparency plan.", $tmpPhoto);
+        } finally {
+            @unlink($tmpPhoto);
+        }
+
+        $pop = $nom->processAndPopulateNomineesList('Electoral Committee');
+        assert_true($pop['populated_candidates'] === 2 && $pop['photos_attached'] === 2 && $pop['writeups_attached'] === 2, 'Accepted nominees, photos, and bios populated');
+
+        $tPop = TenantManager::loadTenant('nom-reset-test');
+        assert_true($tPop->hasPopulatedCandidates(), 'Tenant has populated candidates before reset');
+        $nomPhotosBefore = glob($uploadsDir . '/nom_*.png') ?: [];
+        assert_true(count($nomPhotosBefore) >= 2, 'Uploaded nominee photos exist on disk before reset');
+
+        // Execute testing-period full nominations reset
+        $resetRes = $nom->resetNominationsState('Electoral Committee');
+        assert_true($resetRes['cleared_nominations'] === 3, 'All 3 nomination rows cleared');
+        assert_true($resetRes['cleared_decisions'] === 2, 'All 2 decision rows cleared');
+        assert_true($resetRes['cleared_bios'] === 2, 'All 2 write-up bios cleared');
+        assert_true($resetRes['cleared_candidates'] === 2, 'All 2 populated ballot candidates cleared');
+        assert_true($resetRes['deleted_photos'] >= 2, 'Uploaded nominee photo files deleted from disk');
+
+        // Verify clean post-reset state across DB, filesystem, and config.json
+        $tAfter = TenantManager::loadTenant('nom-reset-test');
+        assert_true(!$tAfter->hasPopulatedCandidates(), 'Official ballot candidates cleared back to empty awaiting nominations');
+        assert_true(count($tAfter->positions) === 2, 'Election positions preserved intact after reset');
+        assert_true(is_file($logoFile), 'Organization logo in uploads/ strictly preserved');
+        assert_true(empty(glob($uploadsDir . '/nom_*.png') ?: []), 'Zero nom_*.png files remain in uploads/');
+
+        $nomAfter = new \ElectionEngine\NominationEngine($tAfter);
+        $regAfter = $nomAfter->getCommitteeNominationsByPosition();
+        assert_true((int)$regAfter['summary']['total_entries'] === 0, 'Nominations register is completely empty');
+        assert_true($nomAfter->isNominationsOpen(), 'Nominations period automatically reopened for next test run');
+        assert_true($nomAfter->getLastProcessedAt() === '', 'Last processed timestamp cleared');
+
+        $pdoAfter = Database::forTenant($tAfter);
+        $resetAudit = (int)$pdoAfter->query("SELECT COUNT(*) FROM audit_log WHERE action = 'NOMINATIONS_RESET'")->fetchColumn();
+        assert_true($resetAudit === 1, 'NOMINATIONS_RESET audit entry recorded');
+
+        // Re-populate and finalize -> reset must now be strictly prohibited
+        $nomAfter->submitNominationForm($carolId, ['chair' => [$aliceId], 'treasurer' => [$bobId]], 'online');
+        $nomAfter->setNomineeDecision('chair', $aliceId, 'accepted');
+        $nomAfter->setNomineeDecision('treasurer', $bobId, 'accepted');
+        $nomAfter->processAndPopulateNomineesList('Electoral Committee');
+        TenantManager::finalizeTenantDesign('nom-reset-test', 'RO', true);
+
+        $tFinal = TenantManager::loadTenant('nom-reset-test');
+        $nomFinal = new \ElectionEngine\NominationEngine($tFinal);
+        assert_true(!$nomFinal->canResetNominations(), 'Finalized portal reports canResetNominations() = false');
+        $caughtFinal = '';
+        try {
+            $nomFinal->resetNominationsState('RO');
+        } catch (ElectionRuleException $e) {
+            $caughtFinal = $e->getMessage();
+        }
+        assert_true(str_contains($caughtFinal, 'finalized'), 'Finalized portal strictly throws ElectionRuleException on resetNominationsState()');
+        assert_true(TenantManager::loadTenant('nom-reset-test')->hasPopulatedCandidates(), 'Finalized portal candidates remain completely untouched');
+
+        TenantManager::purgeTenant('nom-reset-test');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

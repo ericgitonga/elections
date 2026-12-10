@@ -799,6 +799,117 @@ class NominationEngine {
         ];
     }
 
+    /**
+     * Whether full nominations reset (clearing nominees, photos, bios, and populated ballot candidates)
+     * is permitted. Strictly allowed ONLY during the testing/review period (Demo, Unpaid Sandbox,
+     * or Review Mode before constitutional modification deadline and poll closure).
+     */
+    public function canResetNominations(): bool {
+        if ($this->tenant->isDemo) {
+            return true;
+        }
+        if ($this->tenant->isDesignFinalized() || $this->voteEngine->isPollsFormallyClosed()) {
+            return false;
+        }
+        return $this->tenant->isSandbox() || $this->tenant->isDesignEditable();
+    }
+
+    /**
+     * Testing-period full nominations reset:
+     *  - Removes all member & committee nomination entries (nominations)
+     *  - Removes all Accept/Decline decisions, photo links, and goals write-up bios (nomination_decisions)
+     *  - Deletes uploaded nominee/candidate passport photos from tenants/<slug>/uploads/ (preserving org logo & constitution)
+     *  - For non-demo tenants: clears populated candidates from config.json positions (returning /nominees & ballot to awaiting nominations)
+     *  - Reopens the nominations period and clears the last-processed timestamp for fresh testing.
+     *
+     * @return array{cleared_nominations: int, cleared_decisions: int, cleared_bios: int, cleared_candidates: int, deleted_photos: int}
+     */
+    public function resetNominationsState(string $actorLabel = 'Electoral Committee'): array {
+        if (!$this->canResetNominations()) {
+            if ($this->tenant->isDesignFinalized()) {
+                throw new ElectionRuleException('Nominations cannot be reset after the portal design has been finalized and baked in stone.');
+            }
+            if ($this->voteEngine->isPollsFormallyClosed()) {
+                throw new ElectionRuleException('Nominations cannot be reset after polls have formally closed.');
+            }
+            $reason = $this->tenant->designLockReason();
+            throw new ElectionRuleException(
+                $reason !== ''
+                    ? ('Nominations reset is only available during the testing period. ' . $reason)
+                    : 'Nominations reset is strictly prohibited on locked live production elections.'
+            );
+        }
+
+        // Snapshot counts & referenced media URLs before clearing
+        $clearedNominations = (int)$this->db->query('SELECT COUNT(*) FROM nominations')->fetchColumn();
+        $clearedDecisions = (int)$this->db->query('SELECT COUNT(*) FROM nomination_decisions')->fetchColumn();
+        $clearedBios = (int)$this->db->query("SELECT COUNT(*) FROM nomination_decisions WHERE writeup_text IS NOT NULL AND TRIM(writeup_text) != ''")->fetchColumn();
+        $decisionPhotoUrls = [];
+        $photoRows = $this->db->query("SELECT DISTINCT photo_url FROM nomination_decisions WHERE photo_url IS NOT NULL AND TRIM(photo_url) != ''")->fetchAll(PDO::FETCH_COLUMN);
+        if (is_array($photoRows)) {
+            foreach ($photoRows as $u) {
+                $uStr = trim((string)$u);
+                if ($uStr !== '') {
+                    $decisionPhotoUrls[] = $uStr;
+                }
+            }
+        }
+
+        // Clear populated candidates from config.json first for non-demo tenants (before mutating SQLite)
+        $clearedCandidates = 0;
+        $deletedPhotos = 0;
+        if (!$this->tenant->isDemo) {
+            $clearRes = TenantManager::clearTenantCandidates($this->tenant->tenantId, true);
+            $this->tenant = $clearRes['tenant'];
+            $clearedCandidates = (int)$clearRes['cleared_candidates'];
+            $deletedPhotos += (int)$clearRes['deleted_photos'];
+            $this->db = Database::forTenant($this->tenant);
+            $this->voteEngine = new VoteEngine($this->tenant, $this->db);
+            $this->ensureSchema();
+        }
+
+        // Transactionally clear nominations & decisions tables and reopen nominations
+        $startedTx = false;
+        if (!$this->db->inTransaction()) {
+            $this->db->beginTransaction();
+            $startedTx = true;
+        }
+        try {
+            $this->db->exec('DELETE FROM nominations');
+            $this->db->exec('DELETE FROM nomination_decisions');
+            $this->setSetting('nominations_open', '1');
+            $this->setSetting('nominations_processed_at', '');
+            if ($startedTx) {
+                $this->db->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($startedTx && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $e;
+        }
+
+        // Delete any remaining uploaded nominee photos referenced by nomination_decisions (and demo uploads)
+        $deletedPhotos += TenantManager::deleteUploadedNomineePhotos($this->tenant->tenantId, $decisionPhotoUrls);
+
+        $this->recordAudit('NOMINATIONS_RESET', [
+            'actor'               => $actorLabel,
+            'cleared_nominations' => $clearedNominations,
+            'cleared_decisions'   => $clearedDecisions,
+            'cleared_bios'        => $clearedBios,
+            'cleared_candidates'  => $clearedCandidates,
+            'deleted_photos'      => $deletedPhotos,
+        ]);
+
+        return [
+            'cleared_nominations' => $clearedNominations,
+            'cleared_decisions'   => $clearedDecisions,
+            'cleared_bios'        => $clearedBios,
+            'cleared_candidates'  => $clearedCandidates,
+            'deleted_photos'      => $deletedPhotos,
+        ];
+    }
+
     private function recordAudit(string $action, array $details): void {
         try {
             $stmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:a, :d, :at)');

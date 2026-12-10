@@ -6,6 +6,7 @@
  */
 
 use ElectionEngine\VoteEngine;
+use ElectionEngine\NominationEngine;
 use ElectionEngine\ElectionRuleException;
 use ElectionEngine\TenantManager;
 use ElectionEngine\Mailer;
@@ -91,6 +92,8 @@ $isAgmMode = $tenant->isAgmMode();
 $roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
 $isDesignEditable = (!$tenant->isDemo && !$engine->isPollsFormallyClosed() && $tenant->isDesignEditable());
 $canResetElection = ($tenant->isDemo || $tenant->isSandbox() || $isDesignEditable || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
+$nomEngine = !empty($tenant->modules['nominations']) ? new NominationEngine($tenant) : null;
+$canResetNominations = ($nomEngine !== null && $nomEngine->canResetNominations());
 
 $isAjaxRequest = (
     strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
@@ -177,6 +180,27 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $isAgmMode
                         ? 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.'
                         : 'All test votes, turnout, and run-offs have been reset cleanly.'
+                );
+                break;
+
+            case 'reset_nominations':
+                if ($nomEngine === null) {
+                    throw new ElectionRuleException('Nominations module is not enabled for this organization.');
+                }
+                $nomReset = $nomEngine->resetNominationsState($isSuperAdmin ? 'Platform Administrator' : 'Returning Officer');
+                $nomParts = [
+                    sprintf('%d nomination entr%s', $nomReset['cleared_nominations'], $nomReset['cleared_nominations'] === 1 ? 'y' : 'ies'),
+                    sprintf('%d nominee decision%s', $nomReset['cleared_decisions'], $nomReset['cleared_decisions'] === 1 ? '' : 's'),
+                    sprintf('%d uploaded photo%s', $nomReset['deleted_photos'], $nomReset['deleted_photos'] === 1 ? '' : 's'),
+                    sprintf('%d bio%s', $nomReset['cleared_bios'], $nomReset['cleared_bios'] === 1 ? '' : 's'),
+                ];
+                if (!$tenant->isDemo) {
+                    $nomParts[] = sprintf('%d populated ballot candidate%s', $nomReset['cleared_candidates'], $nomReset['cleared_candidates'] === 1 ? '' : 's');
+                }
+                ee_session_set(
+                    $tenant->tenantId,
+                    'ro_flash_msg',
+                    'All nominations reset cleanly (removed ' . implode(', ', $nomParts) . '). Nominations period is now open for fresh testing.'
                 );
                 break;
 
@@ -698,6 +722,14 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                     <input type="hidden" name="action" value="reset_election">
                     <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#8635; Reset Counts</button>
+                </form>
+            <?php endif; ?>
+
+            <?php if ($canResetNominations): ?>
+                <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" data-confirm="Testing period reset: remove all nomination entries, accepted/declined decisions, uploaded nominee photos, goals write-up bios<?= $tenant->isDemo ? '' : ', and populated ballot candidates' ?>? Voter roll, positions, logo, and rules will stay untouched." style="display:inline;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="action" value="reset_nominations">
+                    <button type="submit" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem; background:#fef2f2; color:#b91c1c; border-color:#fca5a5;">&#8635; Reset Nominations</button>
                 </form>
             <?php endif; ?>
 

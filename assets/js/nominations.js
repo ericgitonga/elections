@@ -387,4 +387,19 @@ document.addEventListener('DOMContentLoaded', function () {
             if (e.key === 'Escape' && popModal.classList.contains('active')) popModal.classList.remove('active');
         });
     }
+
+    // Testing-Period Reset All Nominations Modal
+    var openResetBtn = document.getElementById('open-reset-nominations-modal-btn');
+    var resetModal = document.getElementById('reset-nominations-modal');
+    var cancelResetBtn = document.getElementById('reset-nominations-modal-cancel');
+    if (openResetBtn && resetModal) {
+        openResetBtn.addEventListener('click', function () { resetModal.classList.add('active'); });
+        if (cancelResetBtn) cancelResetBtn.addEventListener('click', function () { resetModal.classList.remove('active'); });
+        resetModal.addEventListener('click', function (e) {
+            if (e.target === resetModal) resetModal.classList.remove('active');
+        });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && resetModal.classList.contains('active')) resetModal.classList.remove('active');
+        });
+    }
 });

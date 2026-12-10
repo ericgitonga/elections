@@ -481,6 +481,54 @@ def main() -> int:
             val_page.wait_for_selector(".wizard-panel[data-panel='4'].active", timeout=4000)
             val_page.click("#instantiate-submit-btn")
             val_page.wait_for_selector("text=Live Election Ready: AGAA Validation Check", timeout=8000)
+
+            # 4g. Testing-period full nominations reset (nominees, photos, bios) via Committee Console modal
+            print("PASSED\n[E2E 4g] Chromium — Testing-period full nominations reset (nominees, photos, bios)... ", end="", flush=True)
+            val_page.goto(f"{base_url}/agaa-val-check/nominations", wait_until="domcontentloaded")
+            val_page.fill("#committee-pin-input", "AGAV-RO-2027")
+            val_page.click("button:has-text('Unlock Electoral Committee Console')")
+            val_page.wait_for_selector("#nominations-register", timeout=6000)
+
+            # Record a floor nomination via searchable combobox, accept it, add a manual bio, and populate official nominees
+            val_combo = val_page.locator("#nominations-register .nom-combobox-input").first
+            val_combo.click()
+            val_combo.fill("Alice")
+            val_page.wait_for_selector(".nom-combobox-option:has-text('Alice Test')", timeout=5000)
+            val_page.locator(".nom-combobox-option:has-text('Alice Test')").first.dispatch_event("mousedown")
+            val_page.click("#nominations-register button:has-text('+ Add Nomination')")
+            val_page.wait_for_selector("tr.nom-decision-row:has-text('Alice Test')", timeout=6000)
+            val_page.locator("tr.nom-decision-row:has-text('Alice Test') input[data-choice='accepted']").first.check()
+            val_page.wait_for_selector("tr.nom-decision-row:has-text('Alice Test') .nom-status-accepted", timeout=5000)
+            val_page.reload(wait_until="domcontentloaded")
+            val_page.click(".nom-manual-toggle-btn")
+            val_page.fill("textarea[name='writeup_text']", "Alice test bio before reset.")
+            val_page.click("button:has-text('Save Nominee Profile')")
+            val_page.wait_for_selector("text=Accepted nominee photo/write-up updated", timeout=6000)
+            val_page.click("#open-populate-nominees-modal-btn")
+            val_page.wait_for_selector("#populate-nominees-modal.active", timeout=4000)
+            val_page.click("#populate-nominees-modal button[type='submit']")
+            val_page.wait_for_selector("text=Official Nominees list", timeout=6000)
+
+            # Confirm candidate & bio appear on /nominees
+            val_page.goto(f"{base_url}/agaa-val-check/nominees", wait_until="domcontentloaded")
+            assert "Alice Test" in val_page.content()
+            assert "Alice test bio before reset." in val_page.content()
+
+            # Reset All Nominations via modal on Committee Console
+            val_page.goto(f"{base_url}/agaa-val-check/nominations", wait_until="domcontentloaded")
+            val_page.click("#open-reset-nominations-modal-btn")
+            val_page.wait_for_selector("#reset-nominations-modal.active", timeout=4000)
+            val_page.click("#confirm-reset-nominations-btn")
+            val_page.wait_for_selector("text=All nominations reset cleanly", timeout=6000)
+            assert val_page.locator(".nom-decision-row").count() == 0
+
+            # Confirm /nominees is completely cleared back to Nominations in Progress
+            val_page.goto(f"{base_url}/agaa-val-check/nominees", wait_until="domcontentloaded")
+            nominees_after = val_page.content()
+            assert "Alice Test" not in nominees_after
+            assert "Alice test bio before reset." not in nominees_after
+            assert "Nominations in Progress" in nominees_after
+
             val_ctx.close()
             print("PASSED")
 

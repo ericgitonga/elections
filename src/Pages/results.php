@@ -161,9 +161,15 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             case 'publish_results':
                 $pub = (($_POST['publish_state'] ?? '0') === '1');
-                $engine->setResultsPublished($pub);
+                $reqMode = isset($_POST['public_report_mode']) && is_string($_POST['public_report_mode'])
+                    ? trim($_POST['public_report_mode'])
+                    : null;
+                $engine->setResultsPublished($pub, $reqMode);
+                $effMode = $engine->getPublicReportMode();
                 ee_session_set($tenant->tenantId, 'ro_flash_msg', $pub
-                    ? 'Official Winners\' Dashboard and written election report are now published and shareable with members at ' . $tenant->url('report') . '.'
+                    ? ($effMode === 'winners_only'
+                        ? 'Official Winners-Only Dashboard is now published to members (candidate vote counts stay hidden from public) at ' . $tenant->url('report') . '.'
+                        : 'Official Winners\' Dashboard and full written election report are now published and shareable with members at ' . $tenant->url('report') . '.')
                     : 'Official results report set back to Returning Officer preview only (hidden from public members).');
                 break;
 
@@ -255,14 +261,21 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'election_title'         => (string)($_POST['election_title'] ?? ''),
                     'governing_rule'         => (string)($_POST['governing_rule'] ?? ''),
                     'timezone'               => (string)($_POST['timezone'] ?? $tenant->timezone),
-                    'polls_open_at'          => (string)($_POST['polls_open_at'] ?? ''),
-                    'tally_reveal_delay_min' => (string)($_POST['tally_reveal_delay_min'] ?? ''),
-                    'polls_status_override'  => (string)($_POST['polls_status_override'] ?? ''),
-                    'edit_deadline_at'       => (string)($_POST['edit_deadline_at'] ?? ''),
-                    'edit_deadline_note'     => (string)($_POST['edit_deadline_note'] ?? ''),
-                    'quorum_preset'          => (string)($_POST['quorum_preset'] ?? ''),
-                    'allow_early_voting'     => !empty($_POST['allow_early_voting']),
-                    'enable_runoffs'         => !empty($_POST['enable_runoffs']),
+                    'polls_open_at'            => (string)($_POST['polls_open_at'] ?? ''),
+                    'voting_window_hours'      => (string)($_POST['voting_window_hours'] ?? ''),
+                    'polls_close_at'           => (string)($_POST['polls_close_at'] ?? ''),
+                    'tally_reveal_delay_min'   => (string)($_POST['tally_reveal_delay_min'] ?? ''),
+                    'polls_status_override'    => (string)($_POST['polls_status_override'] ?? ''),
+                    'edit_deadline_at'         => (string)($_POST['edit_deadline_at'] ?? ''),
+                    'edit_deadline_note'       => (string)($_POST['edit_deadline_note'] ?? ''),
+                    'quorum_preset'            => (string)($_POST['quorum_preset'] ?? ''),
+                    'public_report_mode'       => (string)($_POST['public_report_mode'] ?? ''),
+                    'allow_early_voting'       => !empty($_POST['allow_early_voting']),
+                    'enable_runoffs'           => !empty($_POST['enable_runoffs']),
+                    'allow_self_nomination'    => !empty($_POST['allow_self_nomination']),
+                    'guide_nominations_window' => (string)($_POST['guide_nominations_window'] ?? ''),
+                    'guide_custom_notices'     => (string)($_POST['guide_custom_notices'] ?? ''),
+                    'guide_support_contact'    => (string)($_POST['guide_support_contact'] ?? ''),
                 ]);
                 ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Election timings, schedule, and constitutional modification deadline updated.');
                 break;
@@ -691,6 +704,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <a href="<?= htmlspecialchars($tenant->url('nominations')) ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128221; Nominations Committee</a>
             <?php endif; ?>
             <a href="<?= htmlspecialchars($resultsUrl . '?export=quorum') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; <?= $isAgmMode ? 'Quorum CSV' : 'Turnout CSV' ?></a>
+            <a href="<?= htmlspecialchars($reportUrl . '?download=audit_pdf') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#128220; Operations &amp; Audit PDF</a>
             <?php if (!$tenant->isSandbox()): ?>
                 <a href="<?= htmlspecialchars($resultsUrl . '?export=dispatch') ?>" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#11015; Voter Codes CSV</a>
                 <a href="#voter-dispatch" class="btn btn-secondary" style="padding: 0.45rem 0.85rem; font-size: 0.85rem;">&#9993; Email Dispatch</a>
@@ -783,6 +797,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <?php
         $tzObjUi = new \DateTimeZone($tenant->timezone);
         $pollsOpenInputVal = (new \DateTimeImmutable('@' . $tenant->pollsOpenTimestamp))->setTimezone($tzObjUi)->format('Y-m-d\TH:i');
+        $pollsCloseInputVal = $tenant->pollsCloseTimestamp !== null
+            ? (new \DateTimeImmutable('@' . $tenant->pollsCloseTimestamp))->setTimezone($tzObjUi)->format('Y-m-d\TH:i')
+            : '';
         $editDeadlineInputVal = $tenant->editDeadlineTimestamp !== null
             ? (new \DateTimeImmutable('@' . $tenant->editDeadlineTimestamp))->setTimezone($tzObjUi)->format('Y-m-d\TH:i')
             : '';
@@ -906,8 +923,25 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <input id="ro-edit-polls-open" name="polls_open_at" type="datetime-local" required value="<?= htmlspecialchars($pollsOpenInputVal) ?>">
                         </div>
                         <div class="form-field">
+                            <label for="ro-edit-voting-window">Voting Window Duration (Hours)</label>
+                            <input id="ro-edit-voting-window" name="voting_window_hours" type="number" min="0" max="720" step="1" value="<?= $tenant->votingWindowHours > 0 ? (int)$tenant->votingWindowHours : '' ?>" placeholder="e.g. 24 or 48 (0 / blank = manual)">
+                            <div class="form-help">Enter any number of hours (e.g. 24, 48, 72) or leave blank for manual closure.</div>
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-polls-close">Or Exact Polls Closing Date &amp; Time</label>
+                            <input id="ro-edit-polls-close" name="polls_close_at" type="datetime-local" value="<?= htmlspecialchars($pollsCloseInputVal) ?>">
+                            <div class="form-help">If set, overrides hours above and closes voting automatically at this timestamp.</div>
+                        </div>
+                        <div class="form-field">
                             <label for="ro-edit-tally-delay">Ballot Box Seal Delay (Minutes)</label>
                             <input id="ro-edit-tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="<?= (int)round($tenant->tallyRevealDelaySeconds / 60) ?>">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-public-mode">Public Member Results Display</label>
+                            <select id="ro-edit-public-mode" name="public_report_mode">
+                                <option value="winners_only" <?= $tenant->publicReportMode === 'winners_only' ? 'selected' : '' ?>>Winners Only (Hide candidate vote counts from public)</option>
+                                <option value="full_tally" <?= $tenant->publicReportMode === 'full_tally' ? 'selected' : '' ?>>Full Tally &amp; Written Report (Show all candidate counts)</option>
+                            </select>
                         </div>
                         <div class="form-field">
                             <label for="ro-edit-deadline">Constitutional Modification Deadline</label>
@@ -946,10 +980,23 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <label for="ro-edit-rule">Governing Rule / Bylaw Citation</label>
                             <input id="ro-edit-rule" name="governing_rule" type="text" value="<?= htmlspecialchars($tenant->governingRule) ?>">
                         </div>
+                        <div class="form-field">
+                            <label for="ro-edit-nom-window">Nominations Window Label (Voter Guide)</label>
+                            <input id="ro-edit-nom-window" name="guide_nominations_window" type="text" maxlength="180" value="<?= htmlspecialchars((string)($tenant->voterGuide['nominationsWindowLabel'] ?? '')) ?>" placeholder="e.g. Jan 15 – Feb 10, 2027">
+                        </div>
+                        <div class="form-field">
+                            <label for="ro-edit-guide-support">Member Support / Helpdesk Note (Voter Guide)</label>
+                            <input id="ro-edit-guide-support" name="guide_support_contact" type="text" maxlength="300" value="<?= htmlspecialchars((string)($tenant->voterGuide['supportContactNote'] ?? '')) ?>" placeholder="e.g. Email elections@organization.org">
+                        </div>
+                    </div>
+                    <div class="form-field" style="margin-top:0.5rem;">
+                        <label for="ro-edit-guide-notices">Voter Education / Committee Notices (Optional — shown on /guide)</label>
+                        <textarea id="ro-edit-guide-notices" name="guide_custom_notices" rows="2" placeholder="Important dates, nomination eligibility reminders, or committee contact instructions..."><?= htmlspecialchars((string)($tenant->voterGuide['customNotices'] ?? '')) ?></textarea>
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:1rem;margin:0.5rem 0 0.85rem;font-size:0.85rem;">
                         <label style="display:inline-flex;align-items:center;gap:0.35rem;"><input type="checkbox" name="allow_early_voting" value="1" <?= $tenant->allowEarlyVoting ? 'checked' : '' ?>> Allow Early Voting</label>
                         <label style="display:inline-flex;align-items:center;gap:0.35rem;"><input type="checkbox" name="enable_runoffs" value="1" <?= $tenant->enableRunoffs ? 'checked' : '' ?>> Enable Tie-Break Run-Offs</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.35rem;"><input type="checkbox" name="allow_self_nomination" value="1" <?= $tenant->allowSelfNomination ? 'checked' : '' ?>> Allow Self-Nomination</label>
                     </div>
                     <div style="display:flex;justify-content:flex-end;">
                         <button type="submit" class="btn btn-primary" style="padding:0.42rem 0.9rem;font-size:0.84rem;">Save Timings &amp; Rules</button>
@@ -1056,22 +1103,53 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;">
                         <a href="<?= htmlspecialchars($reportUrl) ?>" target="_blank" rel="noopener" class="btn btn-primary" style="padding:0.4rem 0.85rem;font-size:0.82rem;">&#128196; Open Full Written Report &#8599;</a>
                         <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-secondary" style="padding:0.4rem 0.82rem;font-size:0.82rem;">&#11015; Download Report PDF</a>
-                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
-                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
-                            <input type="hidden" name="action" value="publish_results">
-                            <input type="hidden" name="publish_state" value="<?= $isResultsPublished ? '0' : '1' ?>">
-                            <button type="submit" class="btn <?= $isResultsPublished ? 'btn-secondary' : 'btn-primary' ?>" style="padding:0.4rem 0.82rem;font-size:0.82rem;<?= $isResultsPublished ? '' : 'background:#15803d;border-color:#15803d;' ?>">
-                                <?= $isResultsPublished ? '&#128274; Unpublish from Members' : '&#128227; Publish Results to Members' ?>
-                            </button>
-                        </form>
+                        <?php $pubModeCur = $engine->getPublicReportMode(); ?>
+                        <?php if (!$isResultsPublished): ?>
+                            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                <input type="hidden" name="action" value="publish_results">
+                                <input type="hidden" name="publish_state" value="1">
+                                <input type="hidden" name="public_report_mode" value="winners_only">
+                                <button type="submit" class="btn btn-primary" style="padding:0.4rem 0.82rem;font-size:0.82rem;background:#15803d;border-color:#15803d;">
+                                    &#127942; Publish Winners Only
+                                </button>
+                            </form>
+                            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                <input type="hidden" name="action" value="publish_results">
+                                <input type="hidden" name="publish_state" value="1">
+                                <input type="hidden" name="public_report_mode" value="full_tally">
+                                <button type="submit" class="btn btn-secondary" style="padding:0.4rem 0.82rem;font-size:0.82rem;">
+                                    &#128227; Publish Results to Members
+                                </button>
+                            </form>
+                        <?php else: ?>
+                            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                <input type="hidden" name="action" value="publish_results">
+                                <input type="hidden" name="publish_state" value="1">
+                                <input type="hidden" name="public_report_mode" value="<?= $pubModeCur === 'winners_only' ? 'full_tally' : 'winners_only' ?>">
+                                <button type="submit" class="btn btn-secondary" style="padding:0.4rem 0.82rem;font-size:0.82rem;">
+                                    <?= $pubModeCur === 'winners_only' ? 'Switch to Full Tally' : 'Switch to Winners Only' ?>
+                                </button>
+                            </form>
+                            <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;margin:0;">
+                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                <input type="hidden" name="action" value="publish_results">
+                                <input type="hidden" name="publish_state" value="0">
+                                <button type="submit" class="btn btn-secondary" style="padding:0.4rem 0.82rem;font-size:0.82rem;">
+                                    &#128274; Unpublish from Members
+                                </button>
+                            </form>
+                        <?php endif; ?>
                     </div>
                 </div>
 
                 <?php if ($isResultsPublished): ?>
                     <div class="alert alert-success" style="font-size:0.84rem;margin-bottom:1rem;padding:0.65rem 0.9rem;">
-                        <strong>Live Shareable Member Link:</strong>
+                        <strong>Live Shareable Member Link (<?= $pubModeCur === 'winners_only' ? 'Winners Only — Vote Counts Hidden' : 'Full Tally &amp; Written Report' ?>):</strong>
                         <a href="<?= htmlspecialchars($reportUrl) ?>" target="_blank" rel="noopener" style="font-weight:700;text-decoration:underline;"><?= htmlspecialchars($portalOrigin . $reportUrl) ?></a>
-                        &mdash; members can view the Winners&rsquo; Dashboard, full written report, and download the PDF.
+                        &mdash; <?= $pubModeCur === 'winners_only' ? 'members see only elected winners and aggregate turnout/quorum.' : 'members can view the Winners&rsquo; Dashboard, full written report, and download the PDF.' ?>
                     </div>
                 <?php endif; ?>
 

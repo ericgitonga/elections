@@ -29,15 +29,17 @@ class PdfBuilder {
     private string $footerTitle = '';
 
     /**
-     * Render the complete Official Election Results Report (Winners' Dashboard + Written Report + Full Tallies) as PDF binary.
+     * Render the Official Election Results Report as PDF binary.
+     * When $winnersOnly is true (Public Winners-Only mode), omits individual candidate vote counts
+     * and the full all-candidates breakdown while keeping elected winners and aggregate turnout/quorum.
      *
      * @param array<string, mixed> $report Output from ReportGenerator::buildReportData()
      */
-    public static function renderElectionReportPdf(TenantConfig $tenant, array $report): string {
+    public static function renderElectionReportPdf(TenantConfig $tenant, array $report, bool $winnersOnly = false): string {
         $pdf = new self();
         $pdf->primaryRgb = self::hexToRgb($tenant->primaryColor, [0.10, 0.17, 0.30]);
         $pdf->accentRgb = self::hexToRgb($tenant->accentColor, [0.77, 0.61, 0.15]);
-        $pdf->footerTitle = $tenant->orgName . ' — Official Election Results Report';
+        $pdf->footerTitle = $tenant->orgName . ($winnersOnly ? ' — Official Winners Certificate' : ' — Official Election Results Report');
 
         $pdf->addPage();
         $contentW = self::PAGE_W - (2 * self::MARGIN_X);
@@ -51,7 +53,7 @@ class PdfBuilder {
         $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, 4.0, $pdf->accentRgb);
 
         $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, strtoupper((string)$meta['org_name']), 'F2', 14.5, [1.0, 1.0, 1.0]);
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, (string)$meta['election_title'] . ' — Official Written Election Report', 'F1', 10.5, [0.95, 0.95, 0.98]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, (string)$meta['election_title'] . ($winnersOnly ? ' — Official Election Winners Certificate' : ' — Official Written Election Report'), 'F1', 10.5, [0.95, 0.95, 0.98]);
         $subMeta = 'Polls Closed: ' . (string)$meta['polls_closed_label'] . '   |   Generated: ' . (string)$meta['generated_label'];
         $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $subMeta, 'F3', 8.2, [0.85, 0.89, 0.96]);
 
@@ -87,6 +89,21 @@ class PdfBuilder {
         $winners = is_array($report['winners'] ?? null) ? $report['winners'] : [];
         if (empty($winners)) {
             $pdf->drawWrappedParagraph('No successful candidates could be declared elected yet (either zero ballots were cast or a cutoff tie-break run-off is still pending).', 'F3', 9.5, [0.40, 0.44, 0.50]);
+        } elseif ($winnersOnly) {
+            $winCols = [
+                ['label' => 'Position',             'w' => 175.0,  'align' => 'L'],
+                ['label' => 'Successful Candidate', 'w' => 210.0,  'align' => 'L'],
+                ['label' => 'Certification Basis',  'w' => 122.28, 'align' => 'L'],
+            ];
+            $winRows = [];
+            foreach ($winners as $w) {
+                $winRows[] = [
+                    (string)$w['position_title'],
+                    (string)$w['candidate_name'],
+                    (string)$w['basis'],
+                ];
+            }
+            $pdf->drawTable($winCols, $winRows, [0.08, 0.45, 0.24]);
         } else {
             $winCols = [
                 ['label' => 'Position',             'w' => 142.0, 'align' => 'L'],
@@ -119,87 +136,92 @@ class PdfBuilder {
 
         // 4. Executive Written Report Narrative
         $pdf->y -= 6.0;
-        $pdf->drawSectionHeading('2. EXECUTIVE WRITTEN REPORT');
+        $pdf->drawSectionHeading($winnersOnly ? '2. OFFICIAL WINNERS CERTIFICATION SUMMARY' : '2. EXECUTIVE WRITTEN REPORT');
         $narrative = $report['narrative'];
         $pdf->drawWrappedParagraph((string)$narrative['overview'], 'F1', 9.5, [0.12, 0.16, 0.23]);
-        foreach ($narrative['positions'] as $pPara) {
+        $posLines = ($winnersOnly && !empty($narrative['winners_only_positions']))
+            ? $narrative['winners_only_positions']
+            : $narrative['positions'];
+        foreach ($posLines as $pPara) {
             $pdf->drawWrappedParagraph((string)$pPara, 'F1', 9.5, [0.12, 0.16, 0.23]);
         }
         $pdf->drawWrappedParagraph((string)$narrative['integrity'], 'F3', 8.8, [0.30, 0.36, 0.45]);
 
-        // 5. Complete Results Breakdown for All Candidates
-        $pdf->y -= 6.0;
-        $pdf->drawSectionHeading('3. FULL RESULTS BREAKDOWN — ALL CANDIDATES');
-        $allCols = [
-            ['label' => 'Rank',              'w' => 42.0,   'align' => 'L'],
-            ['label' => 'Candidate Name',    'w' => 235.28, 'align' => 'L'],
-            ['label' => 'Votes',             'w' => 60.0,   'align' => 'R'],
-            ['label' => 'Share',             'w' => 65.0,   'align' => 'R'],
-            ['label' => 'Official Standing', 'w' => 105.0,  'align' => 'L'],
-        ];
+        // 5. Complete Results Breakdown for All Candidates (RO / Full Tally mode only)
+        if (!$winnersOnly) {
+            $pdf->y -= 6.0;
+            $pdf->drawSectionHeading('3. FULL RESULTS BREAKDOWN — ALL CANDIDATES');
+            $allCols = [
+                ['label' => 'Rank',              'w' => 42.0,   'align' => 'L'],
+                ['label' => 'Candidate Name',    'w' => 235.28, 'align' => 'L'],
+                ['label' => 'Votes',             'w' => 60.0,   'align' => 'R'],
+                ['label' => 'Share',             'w' => 65.0,   'align' => 'R'],
+                ['label' => 'Official Standing', 'w' => 105.0,  'align' => 'L'],
+            ];
 
-        foreach ($report['positions'] as $pos) {
-            $pdf->ensureSpace(78.0);
-            $seatLbl = ((int)$pos['seats']) === 1 ? '1 Seat' : (((int)$pos['seats']) . ' Seats');
-            $pdf->drawText(self::MARGIN_X, $pdf->y - 11.0, (string)$pos['title'] . ' (' . $seatLbl . ')', 'F2', 10.5, $pdf->primaryRgb);
-            $pdf->y -= 18.0;
+            foreach ($report['positions'] as $pos) {
+                $pdf->ensureSpace(78.0);
+                $seatLbl = ((int)$pos['seats']) === 1 ? '1 Seat' : (((int)$pos['seats']) . ' Seats');
+                $pdf->drawText(self::MARGIN_X, $pdf->y - 11.0, (string)$pos['title'] . ' (' . $seatLbl . ')', 'F2', 10.5, $pdf->primaryRgb);
+                $pdf->y -= 18.0;
 
-            $posRows = [];
-            foreach ($pos['rows'] as $row) {
-                $standing = match ((string)($row['seat_status'] ?? '')) {
-                    'elected'     => 'Elected',
-                    'tied_cutoff' => 'Tied at Cutoff',
-                    default       => 'Runner-Up',
-                };
-                $posRows[] = [
-                    '#' . (int)$row['display_rank'],
-                    (string)$row['name'],
-                    (string)(int)$row['tally'],
-                    number_format((float)$row['percent'], 1) . '%',
-                    $standing,
-                ];
-            }
-            $pdf->drawTable($allCols, $posRows, $pdf->primaryRgb);
-
-            // Include closed run-offs for this position
-            foreach ($pos['runoffs'] as $ro) {
-                if (($ro['status'] ?? '') !== 'closed') {
-                    continue;
-                }
-                $pdf->ensureSpace(64.0);
-                $roHeading = sprintf(
-                    'Tie-Break Run-Off Round %d (%d seat%s, %d ballots cast)',
-                    (int)$ro['round_number'],
-                    (int)$ro['seats_to_fill'],
-                    (int)$ro['seats_to_fill'] === 1 ? '' : 's',
-                    (int)$ro['ballots_cast']
-                );
-                $pdf->drawText(self::MARGIN_X + 6, $pdf->y - 9.0, $roHeading, 'F2', 9.2, [0.65, 0.35, 0.04]);
-                $pdf->y -= 15.0;
-
-                $roRows = [];
-                foreach ($ro['classified']['rows'] as $rr) {
-                    $st = match ((string)($rr['seat_status'] ?? '')) {
-                        'elected'     => 'Elected (Run-Off)',
+                $posRows = [];
+                foreach ($pos['rows'] as $row) {
+                    $standing = match ((string)($row['seat_status'] ?? '')) {
+                        'elected'     => 'Elected',
                         'tied_cutoff' => 'Tied at Cutoff',
                         default       => 'Runner-Up',
                     };
-                    $roRows[] = [
-                        '#' . (int)$rr['display_rank'],
-                        (string)$rr['name'],
-                        (string)(int)$rr['tally'],
-                        number_format((float)$rr['percent'], 1) . '%',
-                        $st,
+                    $posRows[] = [
+                        '#' . (int)$row['display_rank'],
+                        (string)$row['name'],
+                        (string)(int)$row['tally'],
+                        number_format((float)$row['percent'], 1) . '%',
+                        $standing,
                     ];
                 }
-                $pdf->drawTable($allCols, $roRows, [0.55, 0.32, 0.06]);
+                $pdf->drawTable($allCols, $posRows, $pdf->primaryRgb);
+
+                // Include closed run-offs for this position
+                foreach ($pos['runoffs'] as $ro) {
+                    if (($ro['status'] ?? '') !== 'closed') {
+                        continue;
+                    }
+                    $pdf->ensureSpace(64.0);
+                    $roHeading = sprintf(
+                        'Tie-Break Run-Off Round %d (%d seat%s, %d ballots cast)',
+                        (int)$ro['round_number'],
+                        (int)$ro['seats_to_fill'],
+                        (int)$ro['seats_to_fill'] === 1 ? '' : 's',
+                        (int)$ro['ballots_cast']
+                    );
+                    $pdf->drawText(self::MARGIN_X + 6, $pdf->y - 9.0, $roHeading, 'F2', 9.2, [0.65, 0.35, 0.04]);
+                    $pdf->y -= 15.0;
+
+                    $roRows = [];
+                    foreach ($ro['classified']['rows'] as $rr) {
+                        $st = match ((string)($rr['seat_status'] ?? '')) {
+                            'elected'     => 'Elected (Run-Off)',
+                            'tied_cutoff' => 'Tied at Cutoff',
+                            default       => 'Runner-Up',
+                        };
+                        $roRows[] = [
+                            '#' . (int)$rr['display_rank'],
+                            (string)$rr['name'],
+                            (string)(int)$rr['tally'],
+                            number_format((float)$rr['percent'], 1) . '%',
+                            $st,
+                        ];
+                    }
+                    $pdf->drawTable($allCols, $roRows, [0.55, 0.32, 0.06]);
+                }
+                $pdf->y -= 6.0;
             }
-            $pdf->y -= 6.0;
         }
 
         // 6. Returning Officer Certification & Sign-Off Block
         $pdf->ensureSpace(92.0);
-        $pdf->drawSectionHeading('4. RETURNING OFFICER CERTIFICATION');
+        $pdf->drawSectionHeading(($winnersOnly ? '3' : '4') . '. RETURNING OFFICER CERTIFICATION');
         $certText = sprintf(
             'I hereby certify that the results presented above accurately reflect the sealed electronic ballots cast for %s — %s under %s.',
             (string)$meta['org_name'],
@@ -215,6 +237,150 @@ class PdfBuilder {
         $pdf->drawLine(self::MARGIN_X + 415, $sigY, self::PAGE_W - self::MARGIN_X, $sigY, [0.35, 0.40, 0.48], 0.7);
         $pdf->drawText(self::MARGIN_X, $sigY - 12, 'Returning Officer Name & Signature', 'F1', 8.0, [0.38, 0.44, 0.53]);
         $pdf->drawText(self::MARGIN_X + 245, $sigY - 12, 'Scrutineer / Witness', 'F1', 8.0, [0.38, 0.44, 0.53]);
+        $pdf->drawText(self::MARGIN_X + 415, $sigY - 12, 'Date', 'F1', 8.0, [0.38, 0.44, 0.53]);
+
+        return $pdf->serialize();
+    }
+
+    /**
+     * Render a Comprehensive Start-to-Finish System Operations & Audit Log PDF (RO / Super-Admin only).
+     * Strictly privacy-safe: zero voter-to-ballot linkage, zero plaintext tokens, zero recipient PII.
+     *
+     * @param array<string, mixed> $audit Output from ReportGenerator::buildOperationalAuditData()
+     */
+    public static function renderOperationalAuditPdf(TenantConfig $tenant, array $audit): string {
+        $pdf = new self();
+        $pdf->primaryRgb = self::hexToRgb($tenant->primaryColor, [0.10, 0.17, 0.30]);
+        $pdf->accentRgb = self::hexToRgb($tenant->accentColor, [0.77, 0.61, 0.15]);
+        $pdf->footerTitle = $tenant->orgName . ' — System Operations & Audit Log';
+
+        $pdf->addPage();
+        $contentW = self::PAGE_W - (2 * self::MARGIN_X);
+        $meta = $audit['meta'];
+        $turnout = $audit['turnout'];
+        $nom = $audit['nominations'];
+        $disp = $audit['dispatch'];
+        $integ = $audit['integrity'];
+        $events = is_array($audit['events'] ?? null) ? $audit['events'] : [];
+
+        // 1. Branded Header Banner
+        $bannerH = 74.0;
+        $bannerBottom = self::PAGE_H - self::MARGIN_TOP - $bannerH;
+        $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, $bannerH, $pdf->primaryRgb);
+        $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, 4.0, $pdf->accentRgb);
+
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, strtoupper((string)$meta['org_name']), 'F2', 14.0, [1.0, 1.0, 1.0]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, (string)$meta['election_title'] . ' — Comprehensive System Operations & Audit Log', 'F1', 10.2, [0.95, 0.95, 0.98]);
+        $subMeta = 'Platform v' . (string)$meta['app_version'] . '   |   Generated: ' . (string)$meta['generated_label'] . '   |   Zero Voter-to-Ballot Linkage';
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $subMeta, 'F3', 8.0, [0.85, 0.89, 0.96]);
+        $pdf->y = $bannerBottom - 16.0;
+
+        // 2. Lifecycle & Configuration Summary Table
+        $pdf->drawSectionHeading('1. ELECTION LIFECYCLE & CONFIGURATION SUMMARY');
+        $metaCols = [
+            ['label' => 'Operational Control', 'w' => 175.0,  'align' => 'L'],
+            ['label' => 'Recorded State / Value', 'w' => 332.28, 'align' => 'L'],
+        ];
+        $metaRows = [
+            ['Organization / Portal Slug', (string)$meta['org_name'] . ' (/' . (string)$meta['tenant_id'] . '/)'],
+            ['Election Conduct Mode', (string)$meta['election_mode_label']],
+            ['Governing Rules', (string)$meta['governing_rule']],
+            ['Privacy & Data Protection', (string)$meta['privacy_law']],
+            ['Design & Freeze Lifecycle', strtoupper((string)$meta['design_status']) . ($meta['finalized_at'] !== '' ? (' — Finalized ' . (string)$meta['finalized_at'] . ' by ' . (string)$meta['finalized_by']) : (' — Edit Freeze: ' . (string)$meta['edit_deadline_label']))],
+            ['Scheduled Voting Window', (string)$meta['polls_open_label'] . ' -> ' . (string)$meta['polls_close_label'] . ' (' . (string)$meta['voting_window_label'] . ')'],
+            ['Formal Poll Closure', (string)$meta['polls_closed_label']],
+            ['Public Results Visibility', !empty($meta['is_published']) ? ('Published (' . ($meta['public_report_mode'] === 'winners_only' ? 'Winners Only' : 'Full Tally') . ')') : 'Sealed / RO Preview Only'],
+        ];
+        $pdf->drawTable($metaCols, $metaRows, $pdf->primaryRgb);
+
+        // 3. Operational Metrics Summary (Nominations, Dispatch & Ballot Box Integrity)
+        $pdf->y -= 4.0;
+        $pdf->drawSectionHeading('2. NOMINATIONS, DISPATCH & BALLOT INTEGRITY TOTALS');
+        $opsCols = [
+            ['label' => 'Subsystem',          'w' => 135.0,  'align' => 'L'],
+            ['label' => 'Recorded Operational Totals', 'w' => 372.28, 'align' => 'L'],
+        ];
+        $nomStr = !empty($nom['enabled'])
+            ? sprintf(
+                '%d nomination entries | %d accepted, %d declined, %d pending | %d photos, %d bios%s',
+                (int)$nom['total_entries'],
+                (int)$nom['accepted'],
+                (int)$nom['declined'],
+                (int)$nom['pending'],
+                (int)$nom['photos_ready'],
+                (int)$nom['writeups_ready'],
+                $nom['last_processed'] !== '' ? (' | Last populated: ' . $nom['last_processed']) : ''
+            )
+            : 'Nominations module disabled';
+        $dispStr = sprintf(
+            '%d total dispatches (%d sent, %d simulated, %d failed)%s',
+            (int)$disp['total'],
+            (int)$disp['sent'],
+            (int)$disp['simulated'],
+            (int)$disp['failed'],
+            $disp['last_at'] !== '' ? (' | Last: ' . (string)$disp['last_at']) : ''
+        );
+        $ballotStr = sprintf(
+            '%d accredited voters | %d ballots cast (%s%% turnout) | %d distinct anonymous ballot IDs (%d vote rows) | %d tie-break run-off rounds',
+            (int)$turnout['total_voters'],
+            (int)$turnout['ballots_cast'],
+            number_format((float)$turnout['turnout_pct'], 1),
+            (int)$integ['distinct_ballots'],
+            (int)$integ['total_vote_rows'],
+            (int)$integ['runoff_rounds_count']
+        );
+        $datesStr = !empty($integ['distinct_cast_dates'])
+            ? ('Date-only cast buckets: ' . implode(', ', $integ['distinct_cast_dates']) . ' (zero voter foreign keys)')
+            : 'No official votes recorded yet (zero voter foreign keys in ballot schema)';
+        $pdf->drawTable($opsCols, [
+            ['Nominations Pipeline', $nomStr],
+            ['Ballot Structure', sprintf('%d contested positions | %d vetted candidates', (int)$integ['positions_count'], (int)$integ['candidates_count'])],
+            ['Email Link Dispatch', $dispStr],
+            ['Turnout & Tally Integrity', $ballotStr],
+            ['Two-Separate-Boxes Check', $datesStr],
+        ], [0.08, 0.45, 0.24]);
+
+        // 4. Chronological System Operations Audit Ledger
+        $pdf->y -= 4.0;
+        $pdf->drawSectionHeading('3. CHRONOLOGICAL SYSTEM AUDIT LEDGER (' . count($events) . ' EVENTS)');
+        if (empty($events)) {
+            $pdf->drawWrappedParagraph('No system operational audit events have been recorded yet for this portal.', 'F3', 9.0, [0.40, 0.44, 0.50]);
+        } else {
+            $logCols = [
+                ['label' => '#',          'w' => 30.0,   'align' => 'R'],
+                ['label' => 'Timestamp',  'w' => 104.0,  'align' => 'L'],
+                ['label' => 'Event',      'w' => 136.0,  'align' => 'L'],
+                ['label' => 'Operational Summary', 'w' => 237.28, 'align' => 'L'],
+            ];
+            $logRows = [];
+            foreach ($events as $ev) {
+                $logRows[] = [
+                    (string)$ev['id'],
+                    (string)$ev['created_at'],
+                    (string)$ev['action'],
+                    (string)$ev['summary'],
+                ];
+            }
+            $pdf->drawTable($logCols, $logRows, $pdf->primaryRgb);
+        }
+
+        // 5. System Integrity Certification Block
+        $pdf->ensureSpace(88.0);
+        $pdf->y -= 4.0;
+        $pdf->drawSectionHeading('4. OPERATIONAL AUDIT CERTIFICATION');
+        $pdf->drawWrappedParagraph(
+            'This system operations log certifies all recorded administrative, nominations, dispatch, and poll lifecycle events without storing or revealing any mapping between accredited voter identities and cast ballot selections.',
+            'F1',
+            8.8,
+            [0.20, 0.25, 0.32]
+        );
+        $pdf->y -= 16.0;
+        $sigY = $pdf->y;
+        $pdf->drawLine(self::MARGIN_X, $sigY, self::MARGIN_X + 210, $sigY, [0.35, 0.40, 0.48], 0.7);
+        $pdf->drawLine(self::MARGIN_X + 245, $sigY, self::MARGIN_X + 395, $sigY, [0.35, 0.40, 0.48], 0.7);
+        $pdf->drawLine(self::MARGIN_X + 415, $sigY, self::PAGE_W - self::MARGIN_X, $sigY, [0.35, 0.40, 0.48], 0.7);
+        $pdf->drawText(self::MARGIN_X, $sigY - 12, 'Returning Officer Name & Signature', 'F1', 8.0, [0.38, 0.44, 0.53]);
+        $pdf->drawText(self::MARGIN_X + 245, $sigY - 12, 'Electoral Committee Witness', 'F1', 8.0, [0.38, 0.44, 0.53]);
         $pdf->drawText(self::MARGIN_X + 415, $sigY - 12, 'Date', 'F1', 8.0, [0.38, 0.44, 0.53]);
 
         return $pdf->serialize();

@@ -533,6 +533,29 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             }
             $tallyDelayMin = max(0, min(1440, (int)($_POST['tally_reveal_delay_min'] ?? 30)));
             $statusOverride = trim((string)($_POST['polls_status_override'] ?? ''));
+            $votingWindowHrs = isset($_POST['voting_window_hours']) && trim((string)$_POST['voting_window_hours']) !== ''
+                ? max(0, min(720, (int)$_POST['voting_window_hours']))
+                : 0;
+            $pollsCloseRaw = trim((string)($_POST['polls_close_at'] ?? ''));
+            $pollsCloseIso = '';
+            $openCheckTsW = strtotime($pollsOpenIso);
+            if ($pollsCloseRaw !== '') {
+                $cDt = new \DateTimeImmutable($pollsCloseRaw, $tzObj);
+                if ($openCheckTsW !== false && $cDt->getTimestamp() <= $openCheckTsW) {
+                    throw new \InvalidArgumentException('Scheduled Polls Closing time must be later than Polls Opening time.');
+                }
+                $pollsCloseIso = $cDt->format('c');
+                if ($openCheckTsW !== false) {
+                    $votingWindowHrs = max(1, (int)round(($cDt->getTimestamp() - $openCheckTsW) / 3600));
+                }
+            } elseif ($votingWindowHrs > 0 && $openCheckTsW !== false) {
+                $pollsCloseIso = (new \DateTimeImmutable('@' . ($openCheckTsW + $votingWindowHrs * 3600)))->setTimezone($tzObj)->format('c');
+            }
+            $publicReportModeIn = strtolower(trim((string)($_POST['public_report_mode'] ?? 'full_tally')));
+            if (!in_array($publicReportModeIn, TenantConfig::PUBLIC_REPORT_MODES, true)) {
+                $publicReportModeIn = 'full_tally';
+            }
+            $allowSelfNomIn = !array_key_exists('allow_self_nomination_present', $_POST) || !empty($_POST['allow_self_nomination']);
 
             $editDeadlineRaw = trim((string)($_POST['edit_deadline_at'] ?? ''));
             $editDeadlineIso = '';
@@ -668,6 +691,8 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 ],
                 'schedule' => [
                     'pollsOpenAt'             => $pollsOpenIso,
+                    'pollsCloseAt'            => $pollsCloseIso,
+                    'votingWindowHours'       => $votingWindowHrs,
                     'tallyRevealDelaySeconds' => $tallyDelayMin * 60,
                     'statusOverride'          => $statusOverride,
                 ],
@@ -679,15 +704,17 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'editDeadlineNote' => $editDeadlineNote,
                 ],
                 'governance' => [
-                    'electionMode'      => $electionMode,
-                    'quorumEnabled'     => $quorumEnabled,
-                    'quorumNumerator'   => $qNum,
-                    'quorumDenominator' => $qDen,
-                    'quorumRuleLabel'   => $quorumEnabled
+                    'electionMode'        => $electionMode,
+                    'quorumEnabled'       => $quorumEnabled,
+                    'quorumNumerator'     => $qNum,
+                    'quorumDenominator'   => $qDen,
+                    'quorumRuleLabel'     => $quorumEnabled
                         ? ($electionMode === 'standalone' ? "{$qNum}/{$qDen} minimum voter turnout" : "{$qNum}/{$qDen} of accredited voting members")
                         : 'Disabled',
-                    'allowEarlyVoting'  => !empty($_POST['allow_early_voting']),
-                    'enableRunoffs'     => !empty($_POST['enable_runoffs']),
+                    'allowEarlyVoting'    => !empty($_POST['allow_early_voting']),
+                    'enableRunoffs'       => !empty($_POST['enable_runoffs']),
+                    'allowSelfNomination' => $allowSelfNomIn,
+                    'publicReportMode'    => $publicReportModeIn,
                 ],
                 'modules' => [
                     'nominees'    => !empty($_POST['mod_nominees']),
@@ -695,7 +722,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'register'    => !empty($_POST['mod_register']),
                     'jd'          => !empty($_POST['mod_jd']),
                     'safeguards'  => !empty($_POST['mod_safeguards']),
+                    'guide'       => !array_key_exists('mod_guide_present', $_POST) || !empty($_POST['mod_guide']),
                     'practice'    => !empty($_POST['mod_practice']),
+                ],
+                'voterGuide' => [
+                    'nominationsWindowLabel' => mb_substr(trim((string)($_POST['guide_nominations_window'] ?? '')), 0, 180),
+                    'customNotices'          => mb_substr(trim((string)($_POST['guide_custom_notices'] ?? '')), 0, 4000),
+                    'supportContactNote'     => mb_substr(trim((string)($_POST['guide_support_contact'] ?? '')), 0, 300),
                 ],
                 'positions' => $positions,
             ];
@@ -1076,8 +1109,25 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <input id="polls-open-at" name="polls_open_at" type="datetime-local" value="<?= htmlspecialchars($defaultOpenInput) ?>">
                     </div>
                     <div class="form-field">
+                        <label for="voting-window-hours">Voting Window Duration in Hours (Optional)</label>
+                        <input id="voting-window-hours" name="voting_window_hours" type="number" min="0" max="720" step="1" placeholder="e.g. 24 or 48 (0 / blank = manual close)">
+                        <div class="form-help">Enter any duration (e.g. <code>24</code> for 1 day, <code>48</code> for 2 days across global time zones, <code>72</code> for 3 days) or leave blank for manual RO closure.</div>
+                    </div>
+                    <div class="form-field">
+                        <label for="polls-close-at">Or Exact Polls Closing Date &amp; Time (Optional)</label>
+                        <input id="polls-close-at" name="polls_close_at" type="datetime-local" value="">
+                        <div class="form-help">If set, overrides the hours field above and automatically closes voting at this exact timestamp.</div>
+                    </div>
+                    <div class="form-field">
                         <label for="tally-delay">Ballot Box Seal Delay After Opening (Minutes)</label>
                         <input id="tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="30">
+                    </div>
+                    <div class="form-field">
+                        <label for="public-report-mode">Public Member Results Display</label>
+                        <select id="public-report-mode" name="public_report_mode">
+                            <option value="winners_only">Winners Only (Hide candidate vote counts from public)</option>
+                            <option value="full_tally" selected>Full Tally &amp; Written Report (Show all candidate counts)</option>
+                        </select>
                     </div>
                     <div class="form-field">
                         <label id="quorum-preset-label" for="quorum-preset">Constitutional Quorum Threshold</label>
@@ -1133,8 +1183,30 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominations" value="1" checked> Nominations Module</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
+                        <input type="hidden" name="allow_self_nomination_present" value="1">
+                        <input type="hidden" name="mod_guide_present" value="1">
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_self_nomination" value="1" checked> Allow Self-Nomination</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_guide" value="1" checked> Voter Guide Hub</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1" checked> Safeguards Guide</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1" checked> Practice Sandbox</label>
+                    </div>
+                </div>
+
+                <div class="form-field">
+                    <label>Voter &amp; Civic Education Hub Content (Optional &mdash; Editable Later in Review Mode)</label>
+                    <div class="wizard-grid-2" style="gap:0.75rem;margin-top:0.35rem;">
+                        <div class="form-field" style="margin:0;">
+                            <label for="guide-nominations-window" style="font-size:0.8rem;">Nominations Window Label</label>
+                            <input id="guide-nominations-window" name="guide_nominations_window" type="text" maxlength="180" placeholder="e.g. Jan 15 – Feb 10, 2027">
+                        </div>
+                        <div class="form-field" style="margin:0;">
+                            <label for="guide-support-contact" style="font-size:0.8rem;">Member Support / Helpdesk Note</label>
+                            <input id="guide-support-contact" name="guide_support_contact" type="text" maxlength="300" placeholder="e.g. Email elections@organization.org or call Secretariat">
+                        </div>
+                    </div>
+                    <div class="form-field" style="margin-top:0.55rem;margin-bottom:0;">
+                        <label for="guide-custom-notices" style="font-size:0.8rem;">Electoral Committee Notices / Civic Education Notes</label>
+                        <textarea id="guide-custom-notices" name="guide_custom_notices" rows="2" placeholder="Key dates, eligibility reminders, or civic education guidance shown on /guide..."></textarea>
                     </div>
                 </div>
 

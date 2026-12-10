@@ -472,6 +472,10 @@ class VoteEngine {
             throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
         }
 
+        if ($generalPollsOpen === null && $this->tenant->isVotingWindowExpired()) {
+            throw new ElectionRuleException('The scheduled voting window for this election closed on ' . $this->tenant->pollsCloseLabel() . '.');
+        }
+
         $tokenHash = $this->hashToken($clean);
         $consumedBucket = date('Y-m-d H:00:00');
         $castDate = date('Y-m-d');
@@ -1086,7 +1090,18 @@ class VoteEngine {
         }
     }
 
-    public function setResultsPublished(bool $published): bool {
+    public function getPublicReportMode(): string {
+        try {
+            $val = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'public_report_mode'")->fetchColumn();
+            if (is_string($val) && in_array($val, TenantConfig::PUBLIC_REPORT_MODES, true)) {
+                return $val;
+            }
+        } catch (\Throwable $ignored) {
+        }
+        return $this->tenant->publicReportMode;
+    }
+
+    public function setResultsPublished(bool $published, ?string $publicMode = null): bool {
         if ($published && !$this->isPollsFormallyClosed()) {
             throw new ElectionRuleException('Results cannot be published to members until polls are formally closed.');
         }
@@ -1100,13 +1115,95 @@ class VoteEngine {
         }
         $stmt->execute([':val' => $val, ':at' => $now]);
 
+        $effectiveMode = $this->getPublicReportMode();
+        if ($publicMode !== null && in_array($publicMode, TenantConfig::PUBLIC_REPORT_MODES, true)) {
+            $effectiveMode = $publicMode;
+            $mExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'public_report_mode'")->fetchColumn();
+            if ($mExists) {
+                $mStmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'public_report_mode'");
+            } else {
+                $mStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('public_report_mode', :val, :at)");
+            }
+            $mStmt->execute([':val' => $effectiveMode, ':at' => $now]);
+        }
+
         $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
         $auditStmt->execute([
             ':action'  => $published ? 'RESULTS_PUBLISHED' : 'RESULTS_UNPUBLISHED',
-            ':details' => json_encode(['results_published' => $published]),
+            ':details' => json_encode(['results_published' => $published, 'public_report_mode' => $effectiveMode]),
             ':at'      => $now,
         ]);
         return true;
+    }
+
+    /**
+     * Return chronological operational audit log entries (strictly anonymized; zero voter-to-ballot linkage).
+     *
+     * @return array<int, array{id: int, action: string, details: string, created_at: string}>
+     */
+    public function getAuditLogEntries(int $limit = 400): array {
+        $limit = max(1, min(1000, $limit));
+        try {
+            $stmt = $this->db->prepare('SELECT id, action, details, created_at FROM audit_log ORDER BY id ASC LIMIT :lim');
+            $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+            $stmt->execute();
+            return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * Return aggregate email dispatch statistics (zero PII / zero recipient addresses or access codes).
+     *
+     * @return array{total: int, sent: int, simulated: int, failed: int, first_at: string, last_at: string}
+     */
+    public function getDispatchSummaryStats(): array {
+        $empty = ['total' => 0, 'sent' => 0, 'simulated' => 0, 'failed' => 0, 'first_at' => '', 'last_at' => ''];
+        try {
+            $row = $this->db->query("
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt,
+                    SUM(CASE WHEN status = 'simulated' THEN 1 ELSE 0 END) AS sim_cnt,
+                    SUM(CASE WHEN status NOT IN ('sent', 'simulated') THEN 1 ELSE 0 END) AS fail_cnt,
+                    MIN(created_at) AS first_at,
+                    MAX(created_at) AS last_at
+                FROM dispatch_log
+            ")->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                return $empty;
+            }
+            return [
+                'total'     => (int)($row['total'] ?? 0),
+                'sent'      => (int)($row['sent_cnt'] ?? 0),
+                'simulated' => (int)($row['sim_cnt'] ?? 0),
+                'failed'    => (int)($row['fail_cnt'] ?? 0),
+                'first_at'  => (string)($row['first_at'] ?? ''),
+                'last_at'   => (string)($row['last_at'] ?? ''),
+            ];
+        } catch (\Throwable $e) {
+            return $empty;
+        }
+    }
+
+    /**
+     * Return aggregate ballot receipt integrity statistics (date-only buckets, zero voter identity linkage).
+     *
+     * @return array{distinct_ballots: int, total_vote_rows: int, distinct_cast_dates: array<int, string>}
+     */
+    public function getBallotIntegrityStats(): array {
+        try {
+            $row = $this->db->query('SELECT COUNT(DISTINCT ballot_id) AS b_cnt, COUNT(*) AS r_cnt FROM votes')->fetch(PDO::FETCH_ASSOC);
+            $dates = $this->db->query('SELECT DISTINCT cast_date FROM votes ORDER BY cast_date ASC')->fetchAll(PDO::FETCH_COLUMN) ?: [];
+            return [
+                'distinct_ballots'    => (int)($row['b_cnt'] ?? 0),
+                'total_vote_rows'     => (int)($row['r_cnt'] ?? 0),
+                'distinct_cast_dates' => array_values(array_map('strval', $dates)),
+            ];
+        } catch (\Throwable $e) {
+            return ['distinct_ballots' => 0, 'total_vote_rows' => 0, 'distinct_cast_dates' => []];
+        }
     }
 
     public function getVerifiedMeetingQuorum(int $requiredCount = 0): ?array {

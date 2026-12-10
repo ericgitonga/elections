@@ -1532,6 +1532,154 @@ class TenantManager {
     }
 
     /**
+     * Delete uploaded nominee/candidate photos inside tenants/<slug>/uploads/
+     * while strictly preserving organization logos and governing documents.
+     *
+     * @param array<int, string> $extraMediaUrls
+     */
+    public static function deleteUploadedNomineePhotos(string $slug, array $extraMediaUrls = []): int {
+        $slug = strtolower(trim($slug));
+        if ($slug === '' || !preg_match('/^[a-z0-9-]+$/', $slug)) {
+            return 0;
+        }
+        $uploadsDir = self::tenantDir($slug) . '/uploads';
+        if (!is_dir($uploadsDir)) {
+            return 0;
+        }
+        $realUploads = realpath($uploadsDir);
+        if ($realUploads === false) {
+            return 0;
+        }
+
+        $targets = [];
+        foreach (scandir($uploadsDir) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            if (preg_match('/^(?:nom|cand)_[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)$/i', $entry)) {
+                $targets[$entry] = true;
+            }
+        }
+
+        $mediaPrefix = '/' . $slug . '/media/';
+        foreach ($extraMediaUrls as $url) {
+            $u = trim((string)$url);
+            if ($u === '' || !str_starts_with($u, $mediaPrefix)) {
+                continue;
+            }
+            $fname = basename(substr($u, strlen($mediaPrefix)));
+            if ($fname === '' || !preg_match('/^[a-zA-Z0-9._-]+$/', $fname)) {
+                continue;
+            }
+            if (preg_match('/^(?:org_logo|governing_rules)_/i', $fname)) {
+                continue;
+            }
+            $targets[$fname] = true;
+        }
+
+        $deleted = 0;
+        foreach (array_keys($targets) as $fname) {
+            $candidate = $uploadsDir . '/' . $fname;
+            $realTarget = realpath($candidate);
+            if ($realTarget === false || !is_file($realTarget)) {
+                continue;
+            }
+            if (!str_starts_with($realTarget, $realUploads . DIRECTORY_SEPARATOR)) {
+                continue;
+            }
+            if (@unlink($realTarget)) {
+                $deleted++;
+            }
+        }
+        return $deleted;
+    }
+
+    /**
+     * Testing-period reset: clear all populated candidates (nominees, photos, bios) from config.json
+     * across every position (returning positions to awaiting nominations) and remove uploaded
+     * nominee/candidate photo files. Strictly prohibited once finalized or polls are formally closed.
+     *
+     * @return array{tenant: TenantConfig, cleared_positions: int, cleared_candidates: int, deleted_photos: int}
+     */
+    public static function clearTenantCandidates(string $slug, bool $deleteUploadedCandidatePhotos = true): array {
+        $bundle = self::loadMutableTenantBundle($slug);
+        $tenant = $bundle['tenant'];
+        $raw = $bundle['raw'];
+        $secrets = $bundle['secrets'];
+        $dir = $bundle['dir'];
+
+        if ($tenant->isDemo) {
+            throw new ElectionRuleException('The bundled Presentation Demo configuration cannot be cleared.');
+        }
+        if ($tenant->isDesignFinalized()) {
+            throw new ElectionRuleException('Nominations and candidates cannot be reset after the portal design has been finalized.');
+        }
+
+        $pdo = Database::forTenant($tenant);
+        $engine = new VoteEngine($tenant, $pdo);
+        if ($engine->isPollsFormallyClosed()) {
+            throw new ElectionRuleException('Nominations and candidates cannot be reset after polls have formally closed.');
+        }
+        if (!$tenant->isSandbox() && !$tenant->isDesignEditable()) {
+            $reason = $tenant->designLockReason();
+            throw new ElectionRuleException(
+                $reason !== ''
+                    ? ('Nominations reset is only available during the testing period. ' . $reason)
+                    : 'Nominations reset is strictly prohibited after the testing period has ended.'
+            );
+        }
+
+        $rawPositions = is_array($raw['positions'] ?? null) ? $raw['positions'] : [];
+        $clearedPositions = 0;
+        $clearedCandidates = 0;
+        $photoUrls = [];
+        $updatedPositions = [];
+
+        foreach ($rawPositions as $pos) {
+            if (!is_array($pos)) {
+                continue;
+            }
+            $existingCands = is_array($pos['candidates'] ?? null) ? $pos['candidates'] : [];
+            if (!empty($existingCands)) {
+                $clearedPositions++;
+                $clearedCandidates += count($existingCands);
+                foreach ($existingCands as $c) {
+                    if (!is_array($c)) {
+                        continue;
+                    }
+                    $pUrl = trim((string)($c['photoUrl'] ?? ($c['photo'] ?? '')));
+                    if ($pUrl !== '') {
+                        $photoUrls[] = $pUrl;
+                    }
+                }
+            }
+            $pos['candidates'] = [];
+            $updatedPositions[] = $pos;
+        }
+
+        $raw['positions'] = $updatedPositions;
+        $validated = TenantConfig::fromArray($raw, $secrets, $dir, '/' . $slug);
+        file_put_contents(
+            $dir . '/config.json',
+            json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+            LOCK_EX
+        );
+
+        $deletedPhotos = $deleteUploadedCandidatePhotos
+            ? self::deleteUploadedNomineePhotos($slug, $photoUrls)
+            : 0;
+
+        Database::resetConnections();
+
+        return [
+            'tenant'             => $validated,
+            'cleared_positions'  => $clearedPositions,
+            'cleared_candidates' => $clearedCandidates,
+            'deleted_photos'     => $deletedPhotos,
+        ];
+    }
+
+    /**
      * Permanently confirm and bake the portal design in stone (review -> finalized).
      * Optionally clears all rehearsal/test ballots, attendance, run-offs, and test dispatch logs before locking.
      */

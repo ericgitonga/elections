@@ -103,6 +103,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
 $isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false);
 $roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
 $isEditable = ($tenant->isDemo || (!$voteEngine->isPollsFormallyClosed() && $tenant->isDesignEditable()));
+$canResetNominations = $nomEngine->canResetNominations();
 
 $isAjaxRequest = (
     strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
@@ -330,6 +331,24 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 }
                 ee_session_set($tenant->tenantId, 'nomc_flash_ok', $msg);
                 break;
+
+            case 'reset_nominations':
+                $res = $nomEngine->resetNominationsState(ee_is_super_admin_session() ? 'Platform Administrator' : 'Electoral Committee');
+                $parts = [
+                    sprintf('%d nomination entr%s', $res['cleared_nominations'], $res['cleared_nominations'] === 1 ? 'y' : 'ies'),
+                    sprintf('%d nominee decision%s', $res['cleared_decisions'], $res['cleared_decisions'] === 1 ? '' : 's'),
+                    sprintf('%d uploaded photo%s', $res['deleted_photos'], $res['deleted_photos'] === 1 ? '' : 's'),
+                    sprintf('%d bio%s', $res['cleared_bios'], $res['cleared_bios'] === 1 ? '' : 's'),
+                ];
+                if (!$tenant->isDemo) {
+                    $parts[] = sprintf('%d populated ballot candidate%s', $res['cleared_candidates'], $res['cleared_candidates'] === 1 ? '' : 's');
+                }
+                ee_session_set(
+                    $tenant->tenantId,
+                    'nomc_flash_ok',
+                    'All nominations reset cleanly (removed ' . implode(', ', $parts) . '). Nominations period is now open for fresh testing.'
+                );
+                break;
         }
     } catch (\Throwable $e) {
         if ($isAjaxRequest) {
@@ -441,6 +460,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 </form>
             <?php else: ?>
                 <span class="status-pill" style="background:#f0fdf4;color:#15803d;border:1px solid #86efac;font-size:0.76rem;">&#128274; Portal Finalized / Locked</span>
+            <?php endif; ?>
+            <?php if ($canResetNominations): ?>
+                <button type="button" id="open-reset-nominations-modal-btn" class="btn btn-secondary" style="padding:0.42rem 0.85rem;font-size:0.82rem;background:#fef2f2;color:#b91c1c;border-color:#fca5a5;" title="Testing period only: clear all nominees, uploaded photos, bios, and populated ballot candidates">
+                    &#8635; Reset All Nominations
+                </button>
             <?php endif; ?>
         </div>
     </div>
@@ -778,6 +802,28 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                     <input type="hidden" name="committee_action" value="submit_populate_nominees">
                     <button type="submit" class="btn btn-primary" style="background:#15803d;border-color:#15803d;">Confirm &amp; Submit</button>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
+    <?php if ($canResetNominations): ?>
+    <div id="reset-nominations-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="reset-nominations-title">
+        <div class="modal-content">
+            <h3 id="reset-nominations-title" class="ballot-title" style="margin-bottom:0.5rem;color:#b91c1c;">Reset All Nominations (Testing Period)</h3>
+            <p style="color:var(--text-secondary);margin-bottom:0.85rem;line-height:1.55;">
+                This will remove <strong>all nomination entries</strong>, <strong>Accept / Decline decisions</strong>, <strong>uploaded nominee passport photos</strong>, and <strong>goals write-up bios</strong><?= $tenant->isDemo ? '' : ', clear all populated candidates from <strong>Meet the Candidates</strong> and the ballot' ?>, and reopen the nominations period for a clean test run.
+            </p>
+            <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:1rem;line-height:1.5;">
+                The accredited voter roll, election positions, organization logo, and governing rules remain untouched. This testing-period reset is permanently disabled once the portal is finalized.
+            </p>
+            <div style="display:flex;gap:0.75rem;justify-content:flex-end;">
+                <button type="button" id="reset-nominations-modal-cancel" class="btn btn-secondary">Cancel</button>
+                <form method="POST" action="<?= htmlspecialchars($committeeUrl) ?>" style="display:inline;margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="committee_action" value="reset_nominations">
+                    <button type="submit" id="confirm-reset-nominations-btn" class="btn btn-primary" style="background:#b91c1c;border-color:#b91c1c;">Confirm &amp; Reset All Nominations</button>
                 </form>
             </div>
         </div>

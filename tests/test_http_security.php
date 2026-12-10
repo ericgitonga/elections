@@ -1412,6 +1412,209 @@ try {
         assert_ok(!str_contains($setupFinal['body'], 'Live Election Ready'), 'Purging via /admin also clears stale /setup banner');
     });
 
+    // =========================================================================
+    // HTTP TEST 15: Testing-Period Full Nominations Reset (Auth, CSRF, Media, Lock)
+    // =========================================================================
+    http_test('Testing-Period Nominations Reset via Committee & RO Consoles + Finalization Lock', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $commC = [];
+        $anonC = [];
+
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+
+        $setupGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupGet['body'], 'csrf_token');
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 14);
+        $futureFreeze = date('Y-m-d\TH:i', time() + 86400 * 7);
+
+        $inst = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'HTTP Nom Reset Org',
+            'tenant_slug'            => 'http-nom-reset',
+            'short_code'             => 'HNRS',
+            'election_title'         => 'HNRS 2027',
+            'polls_open_at'          => $futureOpen,
+            'edit_deadline_at'       => $futureFreeze,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'HNRS-RO-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Alice One,alice@hnrs.org,Y\nBob Two,bob@hnrs.org,Y",
+            'mod_nominees'           => '1',
+            'mod_nominations'        => '1',
+            'positions'              => [
+                ['title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($inst['status'] === 303, 'Instantiated /http-nom-reset/ cleanly');
+
+        // Sign into Electoral Committee Console
+        $commLoginGet = http_req('GET', "{$baseUrl}/http-nom-reset/nominations", [], $commC);
+        $commLoginCsrf = extract_input($commLoginGet['body'], 'login_csrf_token');
+        $commLoginPost = http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'login_csrf_token' => $commLoginCsrf,
+            'pin'              => 'HNRS-RO-2027',
+        ], $commC);
+        assert_ok($commLoginPost['status'] === 303, 'Committee PIN sign-in succeeded');
+
+        $commPage = http_req('GET', "{$baseUrl}/http-nom-reset/nominations", [], $commC);
+        assert_ok(str_contains($commPage['body'], 'Reset All Nominations'), 'Committee console displays Reset All Nominations during testing period');
+        $roCsrf = extract_input($commPage['body'], 'csrf_token');
+
+        // Add floor nomination, accept, add manual bio + photo, and submit/populate
+        assert_ok(preg_match('/<option value="(\d+)">Alice One<\/option>/', $commPage['body'], $mAlice) === 1, 'Found Alice voter ID');
+        $aliceId = $mAlice[1];
+
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+            'decision_status'  => 'accepted',
+        ], $commC);
+
+        $tinyPng = (string)base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+        $upManual = http_multipart_post(
+            "{$baseUrl}/http-nom-reset/nominations",
+            [
+                'csrf_token'       => $roCsrf,
+                'committee_action' => 'update_nominee_manual',
+                'position_id'      => 'chairperson',
+                'nominee_voter_id' => $aliceId,
+                'writeup_text'     => 'Alice vision statement for HTTP reset test.',
+            ],
+            [
+                'nominee_photo' => [
+                    'filename'     => 'alice.png',
+                    'content_type' => 'image/png',
+                    'content'      => $tinyPng,
+                ],
+            ],
+            $commC
+        );
+        assert_ok($upManual['status'] === 303, 'Manual nominee photo & bio uploaded cleanly');
+
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $commC);
+
+        $nomineesBefore = http_req('GET', "{$baseUrl}/http-nom-reset/nominees", [], $anonC);
+        assert_ok(
+            str_contains($nomineesBefore['body'], 'Alice One')
+            && str_contains($nomineesBefore['body'], 'Alice vision statement for HTTP reset test.'),
+            '/nominees displays populated candidate and bio before reset'
+        );
+        assert_ok(preg_match('#src="(/http-nom-reset/media/nom_[^"]+)"#', $nomineesBefore['body'], $mPhoto) === 1, 'Captured nominee uploaded photo URL');
+        $photoUrl = $mPhoto[1];
+        $photoCheckBefore = http_req('GET', "{$baseUrl}{$photoUrl}", [], $anonC);
+        assert_ok($photoCheckBefore['status'] === 200, 'Uploaded nominee photo serves HTTP 200 before reset');
+
+        // Unauthenticated POST attempting reset_nominations must NOT reset anything
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'reset_nominations',
+        ], $anonC);
+        $stillPop = http_req('GET', "{$baseUrl}/http-nom-reset/nominees", [], $anonC);
+        assert_ok(str_contains($stillPop['body'], 'Alice One'), 'Unauthenticated reset_nominations POST cannot clear nominees');
+
+        // Authenticated Committee Reset All Nominations clears everything
+        $resetPost = http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'reset_nominations',
+        ], $commC);
+        assert_ok($resetPost['status'] === 303, 'Authenticated reset_nominations redirects cleanly');
+
+        $commAfter = http_req('GET', "{$baseUrl}/http-nom-reset/nominations", [], $commC);
+        assert_ok(str_contains($commAfter['body'], 'All nominations reset cleanly'), 'Committee console displays nominations reset confirmation flash');
+        $nomineesAfter = http_req('GET', "{$baseUrl}/http-nom-reset/nominees", [], $anonC);
+        assert_ok(
+            !str_contains($nomineesAfter['body'], 'Alice One')
+            && str_contains($nomineesAfter['body'], 'Nominations in Progress'),
+            '/nominees returns to Nominations in Progress with candidate & bio removed'
+        );
+        $photoCheckAfter = http_req('GET', "{$baseUrl}{$photoUrl}", [], $anonC);
+        assert_ok($photoCheckAfter['status'] === 404, 'Deleted nominee photo returns HTTP 404 after reset');
+
+        // Re-populate, then verify RO Dashboard (/results) Reset Nominations also works
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+            'decision_status'  => 'accepted',
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $commC);
+
+        $roPage = http_req('GET', "{$baseUrl}/http-nom-reset/results", [], $commC);
+        assert_ok(str_contains($roPage['body'], 'Reset Nominations'), 'RO Dashboard displays Reset Nominations button during testing period');
+        $roResetPost = http_req('POST', "{$baseUrl}/http-nom-reset/results", [
+            'csrf_token' => $roCsrf,
+            'action'     => 'reset_nominations',
+        ], $commC);
+        assert_ok($roResetPost['status'] === 303, 'RO reset_nominations redirects cleanly');
+        $nomineesAfterRo = http_req('GET', "{$baseUrl}/http-nom-reset/nominees", [], $anonC);
+        assert_ok(!str_contains($nomineesAfterRo['body'], 'Alice One'), 'RO reset_nominations cleared populated candidates');
+
+        // Re-populate and finalize portal -> Reset Nominations must be hidden & server-blocked
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => 'chairperson',
+            'nominee_voter_id' => $aliceId,
+            'decision_status'  => 'accepted',
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $commC);
+        http_req('POST', "{$baseUrl}/http-nom-reset/results", [
+            'csrf_token'      => $roCsrf,
+            'action'          => 'finalize_design',
+            'reset_test_data' => '1',
+        ], $commC);
+
+        $commLocked = http_req('GET', "{$baseUrl}/http-nom-reset/nominations", [], $commC);
+        assert_ok(!str_contains($commLocked['body'], 'open-reset-nominations-modal-btn'), 'Reset All Nominations button hidden once portal is finalized');
+        http_req('POST', "{$baseUrl}/http-nom-reset/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'reset_nominations',
+        ], $commC);
+        $commLockedErr = http_req('GET', "{$baseUrl}/http-nom-reset/nominations", [], $commC);
+        assert_ok(str_contains($commLockedErr['body'], 'finalized'), 'Direct POST reset_nominations rejected after finalization');
+        $nomineesFinal = http_req('GET', "{$baseUrl}/http-nom-reset/nominees", [], $anonC);
+        assert_ok(str_contains($nomineesFinal['body'], 'Alice One'), 'Finalized candidates stay intact after rejected reset POST');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

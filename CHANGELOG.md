@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.9.4] - 2026-12-10
+
+### Added
+- **Testing-Period Full Nominations Reset (Nominees, Photos & Bios)** (#64):
+  - Added `NominationEngine::canResetNominations()` and `NominationEngine::resetNominationsState()` (`src/NominationEngine.php`) alongside `TenantManager::clearTenantCandidates()` and `TenantManager::deleteUploadedNomineePhotos()` (`src/TenantManager.php`) so all nomination entries, Accept/Decline decisions, uploaded nominee/candidate passport photos (`nom_*`/`cand_*`), goals write-up bios, and populated ballot/`/nominees` candidates can be cleanly wiped and nominations reopened during the testing/review period.
+  - Strictly preserves the accredited voter roll, election positions, organization logo (`org_logo_*`), and governing rules document (`governing_rules_*`), records a `NOMINATIONS_RESET` audit log entry, and permanently blocks resets once the portal design is finalized, the constitutional modification deadline passes, or polls formally close.
+  - Added authenticated, CSRF-protected **Reset All Nominations** confirmation modal on the Electoral Committee Console (`/<slug>/nominations`, `src/Pages/nominations_committee.php`, `assets/js/nominations.js`) and **Reset Nominations** button on the Returning Officer Dashboard (`/<slug>/results`, `src/Pages/results.php`).
+  - Added regression coverage in `tests/test_voting.php` (Test 20), `tests/test_http_security.php` (HTTP 15), and `tests/test_browsers.py` (`E2E 4g`).
+
 ## [0.9.3] - 2026-12-09
 
 ### Fixed

@@ -44,10 +44,7 @@ if (($_GET['export'] ?? '') === 'traffic') {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="' . strtoupper($tenant->shortCode) . '_Traffic_Telemetry_' . date('Ymd_His') . '.csv"');
     $out = fopen('php://output', 'w');
-    $writeRow = static fn($cells) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cells));
-    $writeRow([$tenant->orgName . ' — Portal Access Telemetry']);
-    $writeRow(['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
-    fputcsv($out, []);
+    $writeRow = static fn($cells) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cells), ',', '"', '', "\r\n");
     $writeRow(['ID', 'Timestamp', 'Route', 'Access Type', 'Masked IP', 'Classification', 'Device', 'User Agent']);
     foreach ($visits as $v) {
         $writeRow([$v['id'], $v['visited_at'], $v['route'], $v['token_label'], $v['ip_address'], $v['country'], $v['device_type'], $v['user_agent']]);

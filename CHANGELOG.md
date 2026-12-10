@@ -2,6 +2,26 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.1] - 2026-12-11
+
+### Security & Integrity Hardening (Codex 7-Round Adversarial Verification — #72, #73–#168)
+- **Authentication, Session & Multi-Tenant Isolation (#73–#81, #137–#146, #154, #164, #168)**:
+  - Separated rehearsal vs. official voting lifecycles under per-tenant exclusive/shared advisory locks (`TenantManager::withTenantLock`, `withTenantSharedLock`), bound all tenant sessions, CSRF tokens, payment reviews, RO mutations, and dispatch CSV rebuilds to persistent `instanceId` and `ownerUserId` checks under lock.
+  - Enforced RO session idle/absolute timeouts on `/report` and `?download=audit_pdf`, removed email-only member impersonation on `/nominate`, atomically reserved new tenant slugs before media uploads, prevented stale requests from recreating purged tenant directories (`Database::createTenantConnection()`), and cleared setup session caches on expiry, revocation, and sign-in.
+  - Enforced strict route-boundary `404` gates for disabled optional modules (`register`, `nominees`, `safeguards`, `practice`, `guide`), restricted sandbox reset RBAC, and aligned canonical origin precedence (`APP_CANONICAL_ORIGIN` > `CANONICAL_ORIGIN` > `APP_URL`).
+- **Ballot Integrity, Secrecy, Quorum & Run-Off Correctness (#75, #80, #140, #149, #151, #155, #158, #161, #165, #168)**:
+  - Eliminated insertion-order correlation in ballot and run-off tables (`WITHOUT ROWID` / composite keys), made results publication & public visibility mode atomic, and persisted an immutable `certified_quorum_snapshot` inside the poll-closure transaction while locking post-closure attendance edits.
+  - Added unconditional `ballot_form_tail` truncation sentinel enforcement (blocking PHP `max_input_vars` truncation even on all-abstention ballots), capped new/mutated slates at 150 cumulative slots/seats while retaining compatibility for persisted legacy configs and legacy numeric position IDs, flagged legacy duplicate candidate display names, and preserved exact case-variant historical tally counts.
+  - Recorded zero-ballot closed run-offs as `status = 'void'` so unresolved cutoff ties remain re-launchable, reloaded fresh `TenantConfig` under lock inside `setPollsClosed()` and `setEarlyVoteAllowed()`, and kept **Revoke Early** accessible in the RO dashboard for existing grants when early voting is disabled.
+- **Nominations, CSV/Upload Validation & Mailer/PDF Hardening (#139, #145, #147, #150, #153, #156–#157, #160, #162, #166–#167)**:
+  - Immediately pruned declined nominees and nominees losing their last backing nomination out of published `config.json`, re-verified nomination-backed candidates at finalization, and preserved configured seat capacity (`configuredSeats`) across partial-slate publications.
+  - Hardened PDF upload inspection (`PlatformAuth::validateSafePdfFile()`) with token-aware stream scanning, indirect-`/Length` resolution, and zero-byte `/FlateDecode` fail-closed checks; hardened RFC 4180 CSV quote/newline/control-char parsing and strict `Eligible` header validation.
+  - Embedded exact Adobe Type 1 Helvetica & Helvetica-Bold WinAnsi AFM advance widths in `PdfBuilder`, widened operational audit PDF timestamps so `YYYY-MM-DD HH:MM:SS` never truncates, and preserved printable display-name punctuation in `Mailer::formatAddressHeader()` within RFC 2047/5322 76-char folding limits.
+- **Kenya DPA 2019 Privacy, FTPS Deployment Safety & CI Gates (#152, #159, #163, #166–#168)**:
+  - Made Public Register opt-in by default in `/setup`, replaced inaccurate privacy copy on `/register`, added 90-day time-based pruning on operational telemetry (`VoteEngine::recordVisit()`), and documented telemetry categories, purpose, access, retention, and rights contact in `layout_bottom.php` and `safeguards.php`.
+  - Enforced `.maintenance_deploy.json` fail-closed `503` gate at the top of `index.php` and `router.php` before loading application code, promoted gate entry points last, journaled `.deploy_manifest.json` alongside application files for rollback in `.github/scripts/ftps_deploy.py`, fixed live 6+6 code format guidance on `/guide`, and switched `.github/workflows/e2e.yml` PHP syntax linting to a fail-fast loop.
+  - Expanded unit (`Test 22`–`Test 29`, 29/29 passing), HTTP security (`HTTP 17`–`HTTP 21`, 21/21 passing), and Playwright E2E suites. Deferred Round 7 Medium/Low follow-up notes tracked in #169.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added

@@ -8,9 +8,15 @@
 use ElectionEngine\VoteEngine;
 
 ee_start_session(true);
+if (empty($tenant->modules['register'])) {
+    ee_send_security_headers(true);
+    http_response_code(404);
+    echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Voter Register Disabled</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:3rem auto;text-align:center;"><div class="card"><h1>Public Voter Register Disabled</h1><p style="margin:0.85rem 0;color:#475569;">The public accredited voter register is not enabled for this election portal.</p><a href="' . htmlspecialchars($tenant->url()) . '" class="btn btn-primary">Return to Portal &rarr;</a></div></main></body></html>';
+    exit;
+}
 $engine = new VoteEngine($tenant);
 try {
-    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('register'), (string)ee_session_get($tenant->tenantId, 'verified_voter_token', ''));
+    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('register'), (string)ee_session_get($tenant->sessionKey(), 'verified_voter_token', ''));
 } catch (\Throwable $ignored) {
 }
 
@@ -34,7 +40,7 @@ $quorumRequired = $tenant->quorumRequired($votingCount);
 $updatedLabel = trim((string)($tenant->publicRegisterMeta['updatedLabel'] ?? date('j F Y')));
 
 $pageTitle = 'Accredited Voter Register';
-$pageSubtitle = 'Public Inspection Copy (Zero Personal Identifiers)';
+$pageSubtitle = 'Organization Inspection Copy (Contact Details & Access Codes Excluded)';
 require EE_ROOT . '/src/Views/layout_top.php';
 ?>
 
@@ -52,7 +58,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </div>
     <h2 class="ballot-title" style="margin-bottom: 0.45rem;">Accredited Members Register</h2>
     <p style="color: var(--text-secondary); margin-bottom: 1.25rem;">
-        Published for open member verification ahead of voting. In accordance with <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'data protection best practices') ?></strong>, all personal identifiers (ID numbers, phone numbers, email addresses, and personal voting codes) are excluded—only full names, member category, and voting eligibility appear below.
+        Published by the organization for member accreditation verification ahead of voting. Under the data minimization principles of <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'applicable data protection law') ?></strong>, contact details (phone numbers and email addresses), national ID numbers, and personal voting codes are excluded&mdash;only member names, membership category, and voting eligibility appear below. For corrections or privacy inquiries, contact <?= htmlspecialchars($tenant->contactLabel) ?>.
     </p>
 
     <div class="metrics-grid">

@@ -22,7 +22,7 @@ if (empty($tenant->modules['guide'])) {
 
 $engine = new VoteEngine($tenant);
 try {
-    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('guide'), (string)ee_session_get($tenant->tenantId, 'verified_voter_token', ''));
+    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('guide'), (string)ee_session_get($tenant->sessionKey(), 'verified_voter_token', ''));
 } catch (\Throwable $ignored) {
 }
 
@@ -133,18 +133,28 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <ol style="margin:0;padding-left:1.35rem;color:var(--text-primary);font-size:0.9rem;line-height:1.7;">
         <li style="margin-bottom:0.65rem;">
             <strong>Confirm Good Standing &amp; Submit Nominations:</strong>
-            Check the <a href="<?= htmlspecialchars($tenant->url('register')) ?>" style="color:var(--brand-primary);font-weight:600;">Accredited Voter Register</a> to verify your eligibility.
+            <?php if (!empty($tenant->modules['register'])): ?>
+                Check the <a href="<?= htmlspecialchars($tenant->url('register')) ?>" style="color:var(--brand-primary);font-weight:600;">Accredited Voter Register</a> to verify your eligibility.
+            <?php else: ?>
+                Confirm your good standing with <?= htmlspecialchars($tenant->contactLabel) ?>.
+            <?php endif; ?>
             <?php if (!empty($tenant->modules['nominations'])): ?>
-                While nominations are open, visit the <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" style="color:var(--brand-primary);font-weight:600;">Online Nomination Form</a> with your registered email or personal access code<?= $tenant->allowSelfNomination ? ' to nominate yourself or another member in good standing' : ' to nominate a fellow member in good standing' ?>. Nominee lists remain confidential until the Electoral Committee confirms candidate acceptances.
+                While nominations are open, visit the <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" style="color:var(--brand-primary);font-weight:600;">Online Nomination Form</a> with your Personal Access Code<?= $tenant->allowSelfNomination ? ' to nominate yourself or another member in good standing' : ' to nominate a fellow member in good standing' ?>. Nominee lists remain confidential until the Electoral Committee confirms candidate acceptances.
             <?php endif; ?>
         </li>
         <li style="margin-bottom:0.65rem;">
             <strong>Review Candidates &amp; Rehearse Before Voting Day:</strong>
-            Read candidate profiles and goals on <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" style="color:var(--brand-primary);font-weight:600;">Meet the Candidates</a>, and test the voting screen on your own phone using the <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" style="color:var(--brand-primary);font-weight:600;">Practice Sandbox</a> (neutral sample names &mdash; zero effect on official counts).
+            <?php if (!empty($tenant->modules['nominees'])): ?>
+                Read candidate profiles and goals on <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" style="color:var(--brand-primary);font-weight:600;">Meet the Candidates</a><?= !empty($tenant->modules['practice']) ? ', and test the voting screen on your own phone using the <a href="' . htmlspecialchars($tenant->url('practice')) . '" style="color:var(--brand-primary);font-weight:600;">Practice Sandbox</a> (neutral sample names &mdash; zero effect on official counts).' : '.' ?>
+            <?php elseif (!empty($tenant->modules['practice'])): ?>
+                Test the voting screen on your own phone using the <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" style="color:var(--brand-primary);font-weight:600;">Practice Sandbox</a> (neutral sample names &mdash; zero effect on official counts).
+            <?php else: ?>
+                Review the contested offices and voting window above ahead of voting day.
+            <?php endif; ?>
         </li>
         <li>
             <strong>Cast Your Secret 30-Second Ballot:</strong>
-            When voting opens, tap your unique single-use link sent by email (or enter your 8-character code on the <a href="<?= htmlspecialchars($tenant->url()) ?>" style="color:var(--brand-primary);font-weight:600;">Ballot Portal</a>). No app downloads or passwords are required. Review your selections in the confirmation dialog, seal your ballot, and save your candidate-free receipt code.
+            When voting opens, tap your unique single-use link sent by email (or enter <?= $tenant->isDemo ? 'your 8-character demo code' : ('your personal access code (<code>' . htmlspecialchars($tenant->shortCode) . '-XXXXXX-XXXXXX</code>)') ?> on the <a href="<?= htmlspecialchars($tenant->url()) ?>" style="color:var(--brand-primary);font-weight:600;">Ballot Portal</a>). No app downloads or passwords are required. Review your selections in the confirmation dialog, seal your ballot, and save your candidate-free receipt code.
         </li>
     </ol>
 </section>
@@ -182,7 +192,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <div style="display:grid;gap:0.85rem;font-size:0.88rem;line-height:1.6;">
         <div>
             <strong style="color:var(--brand-primary-dark);">Can the Electoral Committee or Returning Officer see how I voted?</strong>
-            <p style="margin:0.2rem 0 0;color:var(--text-secondary);">No. Your voter accreditation record is physically separated from your anonymous ballot selections, and your confirmation receipt intentionally omits candidate names so nobody can coerce or verify your vote. Read full technical details on our <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" style="color:var(--brand-primary);font-weight:600;">Election Safeguards &amp; Privacy Assurance</a> page.</p>
+            <p style="margin:0.2rem 0 0;color:var(--text-secondary);">No. Your voter accreditation record is physically separated from your anonymous ballot selections, and your confirmation receipt intentionally omits candidate names so nobody can coerce or verify your vote.<?php if (!empty($tenant->modules['safeguards'])): ?> Read full technical details on our <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" style="color:var(--brand-primary);font-weight:600;">Election Safeguards &amp; Privacy Assurance</a> page.<?php endif; ?></p>
         </div>
         <div>
             <strong style="color:var(--brand-primary-dark);">What if I am travelling or living in a different time zone?</strong>

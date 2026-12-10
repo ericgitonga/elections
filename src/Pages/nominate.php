@@ -23,29 +23,55 @@ if (empty($tenant->modules['nominations'])) {
 
 $nomEngine = new NominationEngine($tenant);
 $voteEngine = new VoteEngine($tenant);
+$sessKey = $tenant->sessionKey();
+$currentOperatingMode = $tenant->isDemo ? 'demo' : ($tenant->isSandbox() ? 'sandbox' : 'live');
 $clientIp = VoteEngine::getTrustedClientIp();
 $nominateUrl = $tenant->url('nominate');
-$nomCsrf = ee_csrf_token($tenant->tenantId, 'nominate_csrf');
+$nomCsrf = ee_csrf_token($sessKey, 'nominate_csrf');
 $nominationsOpen = $nomEngine->isNominationsOpen();
 
-$flashOk = (string)ee_session_get($tenant->tenantId, 'nom_flash_ok', '');
-$flashErr = (string)ee_session_get($tenant->tenantId, 'nom_flash_err', '');
-$lastSubmitted = ee_session_get($tenant->tenantId, 'nom_last_submitted', null);
-ee_session_unset($tenant->tenantId, 'nom_flash_ok', 'nom_flash_err', 'nom_last_submitted');
+$flashOk = (string)ee_session_get($sessKey, 'nom_flash_ok', '');
+$flashErr = (string)ee_session_get($sessKey, 'nom_flash_err', '');
+$lastSubmitted = ee_session_get($sessKey, 'nom_last_submitted', null);
+ee_session_unset($sessKey, 'nom_flash_ok', 'nom_flash_err', 'nom_last_submitted');
 
-// Resolve verified nominator from session (or reuse existing verified voter session if present)
-$verifiedNominatorId = (int)ee_session_get($tenant->tenantId, 'nominator_voter_id', 0);
-$verifiedNominatorName = (string)ee_session_get($tenant->tenantId, 'nominator_voter_name', '');
-if ($verifiedNominatorId <= 0) {
-    $existingVoterToken = (string)ee_session_get($tenant->tenantId, 'verified_voter_token', '');
+// Resolve verified nominator from session (scoped to tenant instance & operating mode)
+$verifiedNominatorId = (int)ee_session_get($sessKey, 'nominator_voter_id', 0);
+$verifiedNominatorName = (string)ee_session_get($sessKey, 'nominator_voter_name', '');
+$nominatorMode = (string)ee_session_get($sessKey, 'nominator_mode', '');
+$nominatorIsTest = (bool)ee_session_get($sessKey, 'nominator_is_test', false);
+if ($verifiedNominatorId > 0 && ($nominatorMode !== $currentOperatingMode || ($nominatorIsTest && $currentOperatingMode === 'live'))) {
+    // Invalidate stale rehearsal/sandbox nomination sessions on activation or mode switch
+    ee_session_unset($sessKey, 'nominator_voter_id', 'nominator_voter_name', 'nominator_mode', 'nominator_is_test');
+    $verifiedNominatorId = 0;
+    $verifiedNominatorName = '';
+}
+$loggedOutNominator = (bool)ee_session_get($sessKey, 'nominator_logged_out', false);
+if ($verifiedNominatorId <= 0 && !$loggedOutNominator) {
+    $existingVoterToken = (string)ee_session_get($sessKey, 'verified_voter_token', '');
+    $existingVoterHash = (string)ee_session_get($sessKey, 'verified_voter_token_hash', '');
+    $autoMember = null;
     if ($existingVoterToken !== '') {
         $autoMember = $nomEngine->verifyNominator($existingVoterToken);
-        if (is_array($autoMember) && !empty($autoMember['id'])) {
-            $verifiedNominatorId = (int)$autoMember['id'];
-            $verifiedNominatorName = (string)$autoMember['member_name'];
-            ee_session_set($tenant->tenantId, 'nominator_voter_id', $verifiedNominatorId);
-            ee_session_set($tenant->tenantId, 'nominator_voter_name', $verifiedNominatorName);
+    } elseif ($existingVoterHash !== '') {
+        $vRow = $voteEngine->verifyVoterByHash($existingVoterHash);
+        if (is_array($vRow) && !empty($vRow['id'])) {
+            $autoMember = [
+                'id'              => (int)$vRow['id'],
+                'member_name'     => (string)$vRow['member_name'],
+                'member_group'    => (string)($vRow['member_group'] ?? 'Member'),
+                'voting_eligible' => 1,
+                'is_test'         => false,
+            ];
         }
+    }
+    if (is_array($autoMember) && !empty($autoMember['id'])) {
+        $verifiedNominatorId = (int)$autoMember['id'];
+        $verifiedNominatorName = (string)$autoMember['member_name'];
+        ee_session_set($sessKey, 'nominator_voter_id', $verifiedNominatorId);
+        ee_session_set($sessKey, 'nominator_voter_name', $verifiedNominatorName);
+        ee_session_set($sessKey, 'nominator_mode', $currentOperatingMode);
+        ee_session_set($sessKey, 'nominator_is_test', !empty($autoMember['is_test']));
     }
 }
 
@@ -59,7 +85,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     $postedCsrf = is_string($_POST['csrf_token'] ?? null) ? $_POST['csrf_token'] : '';
 
     if ($postedCsrf === '' || !hash_equals($nomCsrf, $postedCsrf)) {
-        ee_session_set($tenant->tenantId, 'nom_flash_err', 'Security session expired. Please refresh the page and try again.');
+        ee_session_set($sessKey, 'nom_flash_err', 'Security session expired. Please refresh the page and try again.');
         header('Location: ' . $nominateUrl, true, 303);
         exit;
     }
@@ -75,23 +101,31 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                     max(1, (int)ceil($res['retry_after'] / 60))
                 ));
             }
+            if (str_contains($cred, '@')) {
+                throw new ElectionRuleException('Please enter your Personal Access Code to verify your membership. Email addresses alone are not accepted to protect member identity.');
+            }
             $member = $nomEngine->verifyNominator($cred);
             if ($member === null) {
-                throw new ElectionRuleException('We could not verify that Personal Access Code or registered email against the list of members in good standing.');
+                throw new ElectionRuleException('We could not verify that Personal Access Code against the list of members in good standing.');
             }
             $voteEngine->clearAuthFailures('nomination_verify', $clientIp);
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
-            ee_session_set($tenant->tenantId, 'nominator_voter_id', (int)$member['id']);
-            ee_session_set($tenant->tenantId, 'nominator_voter_name', (string)$member['member_name']);
-            ee_session_set($tenant->tenantId, 'nominate_csrf', bin2hex(random_bytes(24)));
+            ee_session_unset($sessKey, 'nominator_logged_out');
+            ee_session_set($sessKey, 'nominator_voter_id', (int)$member['id']);
+            ee_session_set($sessKey, 'nominator_voter_name', (string)$member['member_name']);
+            ee_session_set($sessKey, 'nominator_mode', $currentOperatingMode);
+            ee_session_set($sessKey, 'nominator_is_test', !empty($member['is_test']));
+            ee_session_set($sessKey, 'nominate_csrf', bin2hex(random_bytes(24)));
             header('Location: ' . $nominateUrl, true, 303);
             exit;
         }
 
         if ($act === 'logout_nominator') {
-            ee_session_unset($tenant->tenantId, 'nominator_voter_id', 'nominator_voter_name');
+            ee_session_unset($sessKey, 'nominator_voter_id', 'nominator_voter_name', 'nominator_mode', 'nominator_is_test');
+            ee_session_set($sessKey, 'nominator_logged_out', true);
+            ee_session_set($sessKey, 'nominate_csrf', bin2hex(random_bytes(24)));
             header('Location: ' . $nominateUrl, true, 303);
             exit;
         }
@@ -100,11 +134,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             if ($verifiedNominatorId <= 0) {
                 throw new ElectionRuleException('Please verify your membership in good standing before submitting nominations.');
             }
+            if (isset($_POST['nomination_form_head']) && (string)($_POST['nomination_form_tail'] ?? '') !== '1') {
+                throw new ElectionRuleException('Your nomination form submission was truncated before all positions were received. Please retry or contact ' . $tenant->contactLabel . '.');
+            }
             $rawSelections = isset($_POST['nominations']) && is_array($_POST['nominations']) ? $_POST['nominations'] : [];
             $submitted = $nomEngine->submitNominationForm($verifiedNominatorId, $rawSelections, 'online');
-            ee_session_set($tenant->tenantId, 'nom_last_submitted', $submitted['entries']);
+            ee_session_set($sessKey, 'nom_last_submitted', $submitted['entries']);
             ee_session_set(
-                $tenant->tenantId,
+                $sessKey,
                 'nom_flash_ok',
                 sprintf(
                     'Thank you, %s! Your %d nomination%s across %d position%s %s been recorded for the Electoral Committee.',
@@ -120,7 +157,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             exit;
         }
     } catch (\Throwable $e) {
-        ee_session_set($tenant->tenantId, 'nom_flash_err', $e->getMessage());
+        ee_session_set($sessKey, 'nom_flash_err', $e->getMessage());
         header('Location: ' . $nominateUrl, true, 303);
         exit;
     }
@@ -204,7 +241,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <div class="card" style="max-width: 520px; margin: 0 auto;">
         <h3 class="ballot-title" style="margin-bottom:0.4rem;">Verify Membership in Good Standing</h3>
         <p style="color:var(--text-secondary);font-size:0.88rem;margin-bottom:1.1rem;line-height:1.55;">
-            Enter your <strong>registered email address</strong> or your <strong>personal access code</strong> (<code><?= htmlspecialchars($tenant->shortCode) ?>-XXXX-XXXX</code>) to unlock the nomination form.
+            Enter your <strong>Personal Access Code</strong> (<code><?= htmlspecialchars($tenant->shortCode) ?>-XXXXXX-XXXXXX</code>) sent by the Secretariat to unlock the confidential nomination form.
         </p>
         <?php if ($tenant->isDemo): ?>
             <div class="alert" style="background:var(--brand-accent-subtle);border:1px solid var(--brand-accent-border);color:var(--brand-primary-dark);margin-bottom:1rem;font-size:0.84rem;">
@@ -218,8 +255,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
                 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($nomCsrf) ?>">
                 <input type="hidden" name="nom_action" value="verify_nominator">
                 <div class="form-field">
-                    <label for="member-credential">Registered Email or Personal Access Code</label>
-                    <input id="member-credential" name="member_credential" type="text" required autocomplete="email" placeholder="e.g. member@organization.org or <?= htmlspecialchars($tenant->shortCode) ?>-XXXX-XXXX">
+                    <label for="member-credential">Personal Access Code</label>
+                    <input id="member-credential" name="member_credential" type="text" required autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="e.g. <?= htmlspecialchars($tenant->shortCode) ?>-XXXXXX-XXXXXX">
                 </div>
                 <button type="submit" class="btn btn-primary" style="width:100%;">Continue to Nomination Form &rarr;</button>
             </form>
@@ -242,11 +279,12 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <form method="POST" action="<?= htmlspecialchars($nominateUrl) ?>" id="nomination-form">
         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($nomCsrf) ?>">
         <input type="hidden" name="nom_action" value="submit_nomination">
+        <input type="hidden" name="nomination_form_head" value="1">
 
         <?php foreach ($tenant->positions as $pIdx => $pos): ?>
             <?php
                 $posId = (string)$pos['id'];
-                $seats = max(1, (int)$pos['seats']);
+                $seats = max(1, min(\ElectionEngine\TenantConfig::MAX_SEATS_PER_POSITION, (int)$pos['seats']));
                 $prevForPos = $existingSelections[$posId] ?? [];
             ?>
             <section class="position-section nom-position-card">
@@ -319,6 +357,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </p>
             <button type="submit" class="btn btn-primary" style="min-width:210px;">Submit Nominations &rarr;</button>
         </div>
+        <input type="hidden" name="nomination_form_tail" value="1">
     </form>
 <?php endif; ?>
 

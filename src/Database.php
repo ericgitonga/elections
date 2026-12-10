@@ -12,10 +12,10 @@ class Database {
     private static array $instances = [];
     private static ?PDO $platformInstance = null;
 
-    public static function forTenant(TenantConfig $tenant): PDO {
-        $key = $tenant->tenantId . '|' . $tenant->dbType . '|' . $tenant->sqlitePath;
+    public static function forTenant(TenantConfig $tenant, bool $allowProvision = false): PDO {
+        $key = $tenant->tenantId . '|' . $tenant->instanceId . '|' . $tenant->dbType . '|' . $tenant->sqlitePath;
         if (!isset(self::$instances[$key])) {
-            $pdo = self::createTenantConnection($tenant);
+            $pdo = self::createTenantConnection($tenant, $allowProvision);
             self::initTenantSchema($pdo);
             self::autoSeedTenant($pdo, $tenant);
             self::$instances[$key] = $pdo;
@@ -57,13 +57,15 @@ class Database {
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_by TEXT NOT NULL DEFAULT 'self',
                     created_at DATETIME NOT NULL,
-                    approved_at DATETIME NULL
+                    approved_at DATETIME NULL,
+                    session_version INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_platform_users_status ON platform_users(status);
 
                 CREATE TABLE IF NOT EXISTS payment_submissions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     tenant_slug TEXT NOT NULL,
+                    tenant_instance_id TEXT NOT NULL DEFAULT '',
                     submitted_by_user_id INTEGER NULL,
                     submitted_by_email TEXT NOT NULL,
                     payment_method TEXT NOT NULL,
@@ -80,6 +82,28 @@ class Database {
                 CREATE INDEX IF NOT EXISTS idx_payment_tenant ON payment_submissions(tenant_slug);
                 CREATE INDEX IF NOT EXISTS idx_payment_status ON payment_submissions(status);
             ");
+            // Serialized schema migrations for existing platform databases under exclusive write lock
+            $userCols = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            $payCols = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (!in_array('session_version', $userCols, true) || !in_array('tenant_instance_id', $payCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $userColsLocked = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (!in_array('session_version', $userColsLocked, true)) {
+                        $pdo->exec('ALTER TABLE platform_users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1');
+                    }
+                    $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (!in_array('tenant_instance_id', $payColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE payment_submissions ADD COLUMN tenant_instance_id TEXT NOT NULL DEFAULT ''");
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $migErr) {
+                    @$pdo->exec('ROLLBACK');
+                    if (stripos($migErr->getMessage(), 'duplicate column') === false) {
+                        throw $migErr;
+                    }
+                }
+            }
             self::$platformInstance = $pdo;
         }
         return self::$platformInstance;
@@ -90,7 +114,7 @@ class Database {
         self::$platformInstance = null;
     }
 
-    private static function createTenantConnection(TenantConfig $tenant): PDO {
+    private static function createTenantConnection(TenantConfig $tenant, bool $allowProvision = false): PDO {
         if ($tenant->dbType === 'mysql') {
             $dsn = sprintf(
                 'mysql:host=%s;dbname=%s;charset=utf8mb4',
@@ -109,16 +133,38 @@ class Database {
             );
         }
 
-        $dir = dirname($tenant->sqlitePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $openSqlite = static function () use ($tenant, $allowProvision): PDO {
+            $dir = dirname($tenant->sqlitePath);
+            if ($tenant->isDemo || $allowProvision) {
+                if (!is_dir($dir)) {
+                    mkdir($dir, 0755, true);
+                }
+            } else {
+                // Never recreate a purged tenant directory or open a replaced instance's SQLite file
+                $cfgFile = $tenant->tenantDir . '/config.json';
+                if (!is_dir($tenant->tenantDir) || !is_file($cfgFile) || !is_dir($dir)) {
+                    throw new RuntimeException('Election portal does not exist or has been purged.');
+                }
+                if ($tenant->instanceId !== '') {
+                    $rawCfg = json_decode((string)@file_get_contents($cfgFile), true);
+                    $liveInst = is_array($rawCfg) ? trim((string)($rawCfg['instanceId'] ?? '')) : '';
+                    if ($liveInst !== '' && !hash_equals($tenant->instanceId, $liveInst)) {
+                        throw new RuntimeException('Election portal instance has changed.');
+                    }
+                }
+            }
+            $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+            $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+            $pdo->exec('PRAGMA journal_mode = WAL;');
+            $pdo->exec('PRAGMA busy_timeout = 5000;');
+            return $pdo;
+        };
+
+        if (!$tenant->isDemo && !$allowProvision) {
+            return TenantManager::withTenantSharedLock($tenant->tenantId, $openSqlite);
         }
-        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
-        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-        $pdo->exec('PRAGMA journal_mode = WAL;');
-        $pdo->exec('PRAGMA busy_timeout = 5000;');
-        return $pdo;
+        return $openSqlite();
     }
 
     public static function initTenantSchema(PDO $pdo): void {
@@ -147,13 +193,18 @@ class Database {
                 CREATE INDEX IF NOT EXISTS idx_voters_token_hash ON voters(token_hash);
                 CREATE INDEX IF NOT EXISTS idx_voters_consumed ON voters(consumed);
 
+                CREATE TABLE IF NOT EXISTS ballots (
+                    ballot_id TEXT PRIMARY KEY,
+                    cast_date TEXT NOT NULL
+                ) WITHOUT ROWID;
+
                 CREATE TABLE IF NOT EXISTS votes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ballot_id TEXT NOT NULL,
                     position_id TEXT NOT NULL DEFAULT 'default',
                     candidate_name TEXT NOT NULL,
-                    cast_date TEXT NOT NULL
-                );
+                    cast_date TEXT NOT NULL,
+                    PRIMARY KEY (ballot_id, position_id, candidate_name)
+                ) WITHOUT ROWID;
 
                 CREATE INDEX IF NOT EXISTS idx_votes_ballot_id ON votes(ballot_id);
                 CREATE INDEX IF NOT EXISTS idx_votes_position ON votes(position_id);
@@ -212,22 +263,21 @@ class Database {
                 );
 
                 CREATE TABLE IF NOT EXISTS runoff_ballot_consumption (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     round_id INTEGER NOT NULL,
                     voter_id INTEGER NOT NULL,
                     consumed_at DATETIME NOT NULL,
-                    UNIQUE(round_id, voter_id)
-                );
+                    PRIMARY KEY (round_id, voter_id)
+                ) WITHOUT ROWID;
 
                 CREATE INDEX IF NOT EXISTS idx_runoff_consumption_round ON runoff_ballot_consumption(round_id);
 
                 CREATE TABLE IF NOT EXISTS runoff_votes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     round_id INTEGER NOT NULL,
                     ballot_id TEXT NOT NULL,
                     candidate_name TEXT NOT NULL,
-                    cast_date TEXT NOT NULL
-                );
+                    cast_date TEXT NOT NULL,
+                    PRIMARY KEY (round_id, ballot_id, candidate_name)
+                ) WITHOUT ROWID;
 
                 CREATE INDEX IF NOT EXISTS idx_runoff_votes_round ON runoff_votes(round_id);
                 CREATE INDEX IF NOT EXISTS idx_runoff_votes_ballot ON runoff_votes(ballot_id);
@@ -277,6 +327,93 @@ class Database {
             $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);
             $seedNomOpenStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
             $seedNomOpenStmt->execute([':at' => date('Y-m-d H:i:s')]);
+
+            // Safe migration: upgrade legacy AUTOINCREMENT votes & runoff tables to WITHOUT ROWID (eliminates insertion-order correlation)
+            $votesCols = array_column($pdo->query('PRAGMA table_info(votes)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (in_array('id', $votesCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $votesColsLocked = array_column($pdo->query('PRAGMA table_info(votes)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (in_array('id', $votesColsLocked, true)) {
+                        $pdo->exec("
+                            CREATE TABLE votes_new (
+                                ballot_id TEXT NOT NULL,
+                                position_id TEXT NOT NULL DEFAULT 'default',
+                                candidate_name TEXT NOT NULL,
+                                cast_date TEXT NOT NULL,
+                                PRIMARY KEY (ballot_id, position_id, candidate_name)
+                            ) WITHOUT ROWID;
+                            INSERT OR IGNORE INTO votes_new (ballot_id, position_id, candidate_name, cast_date)
+                                SELECT ballot_id, position_id, candidate_name, cast_date FROM votes;
+                            DROP TABLE votes;
+                            ALTER TABLE votes_new RENAME TO votes;
+                            CREATE INDEX IF NOT EXISTS idx_votes_ballot_id ON votes(ballot_id);
+                            CREATE INDEX IF NOT EXISTS idx_votes_position ON votes(position_id);
+                            CREATE INDEX IF NOT EXISTS idx_votes_candidate ON votes(candidate_name);
+                        ");
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $migErr) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $migErr;
+                }
+            }
+            $rbcCols = array_column($pdo->query('PRAGMA table_info(runoff_ballot_consumption)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (in_array('id', $rbcCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $rbcColsLocked = array_column($pdo->query('PRAGMA table_info(runoff_ballot_consumption)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (in_array('id', $rbcColsLocked, true)) {
+                        $pdo->exec('
+                            CREATE TABLE runoff_ballot_consumption_new (
+                                round_id INTEGER NOT NULL,
+                                voter_id INTEGER NOT NULL,
+                                consumed_at DATETIME NOT NULL,
+                                PRIMARY KEY (round_id, voter_id)
+                            ) WITHOUT ROWID;
+                            INSERT OR IGNORE INTO runoff_ballot_consumption_new (round_id, voter_id, consumed_at)
+                                SELECT round_id, voter_id, consumed_at FROM runoff_ballot_consumption;
+                            DROP TABLE runoff_ballot_consumption;
+                            ALTER TABLE runoff_ballot_consumption_new RENAME TO runoff_ballot_consumption;
+                            CREATE INDEX IF NOT EXISTS idx_runoff_consumption_round ON runoff_ballot_consumption(round_id);
+                        ');
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $migErr) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $migErr;
+                }
+            }
+            $rvCols = array_column($pdo->query('PRAGMA table_info(runoff_votes)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (in_array('id', $rvCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $rvColsLocked = array_column($pdo->query('PRAGMA table_info(runoff_votes)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (in_array('id', $rvColsLocked, true)) {
+                        $pdo->exec('
+                            CREATE TABLE runoff_votes_new (
+                                round_id INTEGER NOT NULL,
+                                ballot_id TEXT NOT NULL,
+                                candidate_name TEXT NOT NULL,
+                                cast_date TEXT NOT NULL,
+                                PRIMARY KEY (round_id, ballot_id, candidate_name)
+                            ) WITHOUT ROWID;
+                            INSERT OR IGNORE INTO runoff_votes_new (round_id, ballot_id, candidate_name, cast_date)
+                                SELECT round_id, ballot_id, candidate_name, cast_date FROM runoff_votes;
+                            DROP TABLE runoff_votes;
+                            ALTER TABLE runoff_votes_new RENAME TO runoff_votes;
+                            CREATE INDEX IF NOT EXISTS idx_runoff_votes_round ON runoff_votes(round_id);
+                            CREATE INDEX IF NOT EXISTS idx_runoff_votes_ballot ON runoff_votes(ballot_id);
+                        ');
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $migErr) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $migErr;
+                }
+            }
+            // Backfill ballots header table for any legacy cast ballots
+            $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
         } else {
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS voters (
@@ -299,12 +436,17 @@ class Database {
                     INDEX idx_voters_consumed (consumed)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+                CREATE TABLE IF NOT EXISTS ballots (
+                    ballot_id VARCHAR(64) PRIMARY KEY,
+                    cast_date VARCHAR(20) NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
                 CREATE TABLE IF NOT EXISTS votes (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
                     ballot_id VARCHAR(64) NOT NULL,
                     position_id VARCHAR(64) NOT NULL DEFAULT 'default',
                     candidate_name VARCHAR(120) NOT NULL,
                     cast_date VARCHAR(20) NOT NULL,
+                    PRIMARY KEY (ballot_id, position_id, candidate_name),
                     INDEX idx_votes_ballot_id (ballot_id),
                     INDEX idx_votes_position (position_id),
                     INDEX idx_votes_candidate (candidate_name)
@@ -361,27 +503,53 @@ class Database {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
                 CREATE TABLE IF NOT EXISTS runoff_ballot_consumption (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
                     round_id INT NOT NULL,
                     voter_id INT NOT NULL,
                     consumed_at DATETIME NOT NULL,
-                    UNIQUE KEY uq_runoff_round_voter (round_id, voter_id),
+                    PRIMARY KEY (round_id, voter_id),
                     INDEX idx_runoff_consumption_round (round_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
                 CREATE TABLE IF NOT EXISTS runoff_votes (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
                     round_id INT NOT NULL,
                     ballot_id VARCHAR(64) NOT NULL,
                     candidate_name VARCHAR(120) NOT NULL,
                     cast_date VARCHAR(20) NOT NULL,
+                    PRIMARY KEY (round_id, ballot_id, candidate_name),
                     INDEX idx_runoff_votes_round (round_id),
                     INDEX idx_runoff_votes_ballot (ballot_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS nominations (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    nominator_voter_id INT NOT NULL DEFAULT 0,
+                    source VARCHAR(20) NOT NULL DEFAULT 'online',
+                    submitted_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_nominations_entry (position_id, nominee_voter_id, nominator_voter_id),
+                    INDEX idx_nominations_position (position_id),
+                    INDEX idx_nominations_nominee (nominee_voter_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS nomination_decisions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                    photo_url VARCHAR(255) DEFAULT '',
+                    writeup_text TEXT NULL,
+                    request_sent_at DATETIME NULL,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
+                    INDEX idx_nom_decisions_pos_status (position_id, status)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             ");
 
             $seedClosedStmt = $pdo->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
             $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);
+            $seedNomStmt = $pdo->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
+            $seedNomStmt->execute([':at' => date('Y-m-d H:i:s')]);
         }
     }
 
@@ -430,16 +598,20 @@ class Database {
             try {
                 $count = (int)$pdo->query('SELECT COUNT(*) FROM voters')->fetchColumn();
                 if ($count === 0) {
-                    $insertSql = $driver === 'sqlite'
-                        ? 'INSERT OR IGNORE INTO voters (token_hash, member_name, member_group, voting_eligible, email, telephone) VALUES (:hash, :name, :grp, :elig, :email, :phone)'
-                        : 'INSERT IGNORE INTO voters (token_hash, member_name, member_group, voting_eligible, email, telephone) VALUES (:hash, :name, :grp, :elig, :email, :phone)';
+                    $insertSql = 'INSERT INTO voters (token_hash, member_name, member_group, voting_eligible, email, telephone) VALUES (:hash, :name, :grp, :elig, :email, :phone)';
                     $stmt = $pdo->prepare($insertSql);
+                    $seenHashes = [];
                     foreach ($votersData as $v) {
                         if (empty($v['token_hash']) || empty($v['member_name'])) {
                             continue;
                         }
+                        $h = (string)$v['token_hash'];
+                        if (isset($seenHashes[$h])) {
+                            throw new RuntimeException('Duplicate voter access code hash detected during tenant seeding.');
+                        }
+                        $seenHashes[$h] = true;
                         $stmt->execute([
-                            ':hash'  => (string)$v['token_hash'],
+                            ':hash'  => $h,
                             ':name'  => (string)$v['member_name'],
                             ':grp'   => (string)($v['member_group'] ?? 'Member'),
                             ':elig'  => array_key_exists('voting_eligible', $v) ? (int)!empty($v['voting_eligible']) : 1,
@@ -461,6 +633,8 @@ class Database {
                 }
                 throw $inner;
             }
+        } catch (RuntimeException $re) {
+            throw $re;
         } catch (\Throwable $e) {
             error_log('Tenant auto-seed failed: ' . $e->getMessage());
         }

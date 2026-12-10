@@ -200,27 +200,37 @@ try {
         assert_ok($nf['status'] === 404, 'Unknown tenant returns 404');
     });
 
-    // 2. Demo presentation mode, URL scrubbing & multi-position vote
-    http_test('Societies Elections Demo PRG scrub, multi-position vote & receipt', function () use ($baseUrl) {
+    // 2. Demo presentation mode, GET confirmation interstitial (no passive GET session mutation), POST auth & receipt
+    http_test('Societies Elections Demo confirmation POST, multi-position vote & receipt', function () use ($baseUrl) {
         $c = [];
         $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0001", [], $c);
-        assert_ok($r1['status'] === 303 && $r1['location'] === '/', 'GET ?token= performs 303 PRG scrub to /');
+        assert_ok($r1['status'] === 200 && str_contains($r1['body'], 'Confirm Voter Sign-In'), 'GET ?token= renders POST confirmation card without mutating session');
 
-        $r2 = http_req('GET', "{$baseUrl}/", [], $c);
-        assert_ok($r2['status'] === 200, 'Demo ballot renders 200');
+        $confirmCsrf = extract_input($r1['body'], 'csrf_token');
+        $confirmProof = extract_input($r1['body'], 'form_proof');
+        assert_ok($confirmCsrf !== '', 'Confirmation CSRF token present');
+
+        $r2 = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => $confirmCsrf,
+            'form_proof' => $confirmProof,
+            'token'      => 'DEMO-VOTR-0001',
+        ], $c);
+        assert_ok($r2['status'] === 200, 'Confirmed POST opens Demo ballot 200');
         assert_ok(str_contains($r2['body'], 'Societies Elections Demo'), 'Shows Societies Elections Demo');
         assert_ok(str_contains($r2['body'], 'Aaron Brady') && str_contains($r2['body'], 'Vanessa Navratilova'), 'Shows mock candidates');
 
         $csrf = extract_input($r2['body'], 'csrf_token');
-        assert_ok($csrf !== '', 'CSRF token present');
+        assert_ok($csrf !== '', 'Post-auth rotated CSRF token present');
 
         $sub = http_req('POST', "{$baseUrl}/submit", [
-            'csrf_token' => $csrf,
-            'token' => 'DEMO-VOTR-0001',
-            'selections' => [
+            'csrf_token'       => $csrf,
+            'token'            => 'DEMO-VOTR-0001',
+            'ballot_type'      => 'primary',
+            'selections'       => [
                 'chairperson' => ['Aaron Brady'],
                 'general_committee' => ['Bramwel Chan', 'Sophia Perez'],
             ],
+            'ballot_form_tail' => '1',
         ], $c);
         assert_ok($sub['status'] === 303 && str_contains($sub['location'], '/receipt?id=DEMO-'), 'Redirects to DEMO receipt');
 
@@ -232,8 +242,15 @@ try {
     http_test('Opera Mini stateless HMAC voting without cookies & cross-site block', function () use ($baseUrl) {
         $noCookies = [];
         $operaHeaders = ['User-Agent: Opera/9.80 (Android; Opera Mini/36.2.2254/119.132; U; en) Presto/2.12.423 Version/12.16'];
-        $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0002", [], $noCookies, $operaHeaders);
-        assert_ok($r1['status'] === 200 && str_contains($r1['body'], 'ballot_proof'), 'Opera Mini renders ballot directly with ballot_proof');
+        $r0 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0002", [], $noCookies, $operaHeaders);
+        assert_ok($r0['status'] === 200 && str_contains($r0['body'], 'form_proof'), 'Opera Mini renders confirmation card with stateless form_proof');
+        $entryProof = extract_input($r0['body'], 'form_proof');
+        $noCookies2 = [];
+        $r1 = http_req('POST', "{$baseUrl}/", [
+            'form_proof' => $entryProof,
+            'token'      => 'DEMO-VOTR-0002',
+        ], $noCookies2, array_merge($operaHeaders, ['Sec-Fetch-Site: same-origin']));
+        assert_ok($r1['status'] === 200 && str_contains($r1['body'], 'ballot_proof'), 'Opera Mini renders ballot directly with ballot_proof on stateless POST');
 
         $proof = extract_input($r1['body'], 'ballot_proof');
         assert_ok($proof !== '', 'Stateless ballot_proof minted');
@@ -241,18 +258,22 @@ try {
         // Cross-site POST with stateless proof must be rejected
         $emptyC = [];
         $xsite = http_req('POST', "{$baseUrl}/submit", [
-            'token' => 'DEMO-VOTR-0002',
-            'ballot_proof' => $proof,
-            'selections' => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+            'token'            => 'DEMO-VOTR-0002',
+            'ballot_proof'     => $proof,
+            'ballot_type'      => 'primary',
+            'selections'       => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+            'ballot_form_tail' => '1',
         ], $emptyC, array_merge($operaHeaders, ['Sec-Fetch-Site: cross-site']));
         assert_ok($xsite['status'] === 303 && !str_contains($xsite['location'], '/receipt'), 'Cross-site stateless POST rejected');
 
         // Legitimate same-origin stateless POST succeeds with zero cookies
         $emptyC2 = [];
         $sub = http_req('POST', "{$baseUrl}/submit", [
-            'token' => 'DEMO-VOTR-0002',
-            'ballot_proof' => $proof,
-            'selections' => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+            'token'            => 'DEMO-VOTR-0002',
+            'ballot_proof'     => $proof,
+            'ballot_type'      => 'primary',
+            'selections'       => ['chairperson' => ['Zoe Patel'], 'general_committee' => ['Diego Haaland']],
+            'ballot_form_tail' => '1',
         ], $emptyC2, array_merge($operaHeaders, ['Sec-Fetch-Site: same-origin']));
         assert_ok($sub['status'] === 303 && str_contains($sub['location'], '&rp='), 'Stateless receipt includes signed rp proof');
 
@@ -325,9 +346,11 @@ try {
         // Download Dispatch CSV
         $csvResp = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=kilimani-hoa", [], $c);
         assert_ok($csvResp['status'] === 200 && str_contains($csvResp['body'], 'KRA-'), 'Dispatch CSV contains minted KRA- tokens');
-        preg_match('/KRA-[0-9A-F]{4}-[0-9A-F]{4}/', $csvResp['body'], $tm);
+        preg_match('/KRA-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}/', $csvResp['body'], $tm);
         assert_ok(!empty($tm[0]), 'Extracted real KRA voter code from dispatch CSV');
         $kraToken = $tm[0];
+        assert_ok(str_contains($csvResp['body'], '/kilimani-hoa/?invite='), 'Dispatch CSV uses signed ?invite= links rather than raw voting codes in URL');
+        assert_ok(!str_contains($csvResp['body'], '?token=' . $kraToken), 'Raw voting code never placed in personal voting link URL');
 
         // Download Standalone ZIP
         $zipResp = http_req('GET', "{$baseUrl}/setup?download=standalone_zip&slug=kilimani-hoa", [], $c);
@@ -349,16 +372,22 @@ try {
         $kraRoCheck = http_req('GET', "{$baseUrl}/kilimani-hoa/results", [], $roC);
         assert_ok(str_contains($kraRoCheck['body'], 'Returning Officer Sign-In'), 'Demo RO session CANNOT access kilimani-hoa RO dashboard');
 
-        // Vote on kilimani-hoa with minted KRA token
-        $k1 = http_req('GET', "{$baseUrl}/kilimani-hoa/?token={$kraToken}", [], $vc);
-        assert_ok($k1['status'] === 303 && $k1['location'] === '/kilimani-hoa/', 'KRA token PRG scrubbed');
-        $k2 = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $vc);
-        assert_ok(str_contains($k2['body'], 'Faith Mutua'), 'KRA ballot shows Faith Mutua');
+        // Vote on kilimani-hoa via secure POST with minted KRA token (GET ?token= rejected on live org)
+        $kRawGet = http_req('GET', "{$baseUrl}/kilimani-hoa/?token={$kraToken}", [], $vc);
+        assert_ok($kRawGet['status'] === 200 && str_contains($kRawGet['body'], 'not accepted via URL links'), 'Live org rejects raw voting code in GET URL');
+        $kEntryCsrf = extract_input($kRawGet['body'], 'csrf_token');
+        $k2 = http_req('POST', "{$baseUrl}/kilimani-hoa/", [
+            'csrf_token' => $kEntryCsrf,
+            'token'      => $kraToken,
+        ], $vc);
+        assert_ok(str_contains($k2['body'], 'Faith Mutua'), 'KRA ballot shows Faith Mutua after POST auth');
         $kCsrf = extract_input($k2['body'], 'csrf_token');
         $kSub = http_req('POST', "{$baseUrl}/kilimani-hoa/submit", [
-            'csrf_token' => $kCsrf,
-            'token' => $kraToken,
-            'selections' => ['estate_chairperson' => ['Faith Mutua']],
+            'csrf_token'       => $kCsrf,
+            'token'            => $kraToken,
+            'ballot_type'      => 'primary',
+            'selections'       => ['estate_chairperson' => ['Faith Mutua']],
+            'ballot_form_tail' => '1',
         ], $vc);
         assert_ok($kSub['status'] === 303 && str_contains($kSub['location'], '/kilimani-hoa/receipt?id=KRA-'), 'KRA ballot cast cleanly');
     });
@@ -450,10 +479,11 @@ try {
             'tenant_slug'            => 'karen-golf',
             'short_code'             => 'KGS',
             'election_title'         => 'Captain Election',
-            'polls_open_at'          => '2026-01-01T08:00',
+            'polls_open_at'          => date('Y-m-d\TH:i', time() + 86400 * 7),
             'tally_reveal_delay_min' => '0',
-            'polls_status_override'  => 'open',
+            'polls_status_override'  => 'auto',
             'quorum_preset'          => 'none',
+            'mod_safeguards'         => '1',
             'registrar_pin'          => 'KGS-PIN-888',
             'voter_csv_text'         => "Name,Email,Phone,Group,Eligible\nMember A,a@kgs.ke,+254700009,Full,Y\nMember B,b@kgs.ke,+254700010,Full,Y",
             'positions' => [0 => [
@@ -623,7 +653,7 @@ try {
 
         // Turnout CSV omits Attendance Status / Proxy Holder columns
         $csv = http_req('GET', "{$baseUrl}/nakuru-golf/results?export=quorum", [], $roC);
-        assert_ok($csv['status'] === 200 && str_contains($csv['body'], 'Accredited Voter Turnout Register'), 'Standalone Turnout CSV downloaded');
+        assert_ok($csv['status'] === 200 && str_contains($csv['body'], 'Member Name') && str_contains($csv['body'], 'Ballot Cast') && str_contains($csv['body'], "\r\n"), 'Standalone Turnout CSV downloaded as RFC 4180 CRLF table');
         assert_ok(!str_contains($csv['body'], 'Attendance Status') && !str_contains($csv['body'], 'Proxy Holder'), 'Standalone Turnout CSV omits AGM attendance columns');
 
         // Instance RO panel exposes Voter Codes CSV (?export=dispatch) for Live Active orgs
@@ -772,7 +802,7 @@ try {
 
     // 10. Constitution / Election Rules Document Upload, Safe Streaming & Portal Links
     http_test('Constitution / election rules upload, magic-byte rejection, streaming & portal links', function () use ($baseUrl, $adminPass) {
-        // 10a. Super-Admin uploads a valid PDF constitution for kilimani-hoa via /admin
+        // 10a. Super-Admin cannot replace constitution on open/voted kilimani-hoa, CAN upload valid PDF to editable karen-golf
         $adminC = [];
         $aGet = http_req('GET', "{$baseUrl}/admin", [], $adminC);
         $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
@@ -784,42 +814,66 @@ try {
         $dash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
         $aCsrf = extract_input($dash['body'], 'csrf_token');
 
-        $pdfBytes = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
-        $upPdf = http_multipart_post(
+        $pdfBytes = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n";
+        // Attempting to upload to open/voted kilimani-hoa must be blocked by design freeze
+        $blockedLockedDoc = http_multipart_post(
             "{$baseUrl}/admin",
             [
                 'csrf_token'     => $aCsrf,
                 'admin_action'   => 'upload_governing_doc',
                 'slug'           => 'kilimani-hoa',
-                'governing_rule' => 'KRA Constitution & 2027 Bylaws',
+                'governing_rule' => 'Tampered After Vote',
             ],
             [
                 'governing_doc' => [
-                    'filename'     => 'KRA_Constitution_2027.pdf',
+                    'filename'     => 'Late_Change.pdf',
                     'content_type' => 'application/pdf',
                     'content'      => $pdfBytes,
                 ],
             ],
             $adminC
         );
-        assert_ok($upPdf['status'] === 303 && str_starts_with($upPdf['location'], '/admin'), 'Constitution PDF uploaded via /admin');
+        $dashLockedErr = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($dashLockedErr['body'], 'frozen') || str_contains($dashLockedErr['body'], 'locked'), 'Governing rules replacement blocked after voting begins');
+
+        // Upload valid PDF constitution to editable Review Mode org (karen-golf)
+        $upPdf = http_multipart_post(
+            "{$baseUrl}/admin",
+            [
+                'csrf_token'     => $aCsrf,
+                'admin_action'   => 'upload_governing_doc',
+                'slug'           => 'karen-golf',
+                'governing_rule' => 'Karen Golf Constitution & 2027 Bylaws',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'Karen_Constitution_2027.pdf',
+                    'content_type' => 'application/pdf',
+                    'content'      => $pdfBytes,
+                ],
+            ],
+            $adminC
+        );
+        assert_ok($upPdf['status'] === 303 && str_starts_with($upPdf['location'], '/admin'), 'Constitution PDF uploaded via /admin to editable org');
 
         // Verify portal & safeguards pages link to the uploaded PDF
         $pub = [];
-        $portal = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $pub);
+        $portal = http_req('GET', "{$baseUrl}/karen-golf/", [], $pub);
         assert_ok($portal['status'] === 200 && str_contains($portal['body'], 'Election Rules'), 'Voter portal header displays Election Rules link');
-        assert_ok(preg_match('#(/kilimani-hoa/media/governing_rules_[a-zA-Z0-9_]+\.pdf)#', $portal['body'], $docMatch) === 1, 'Portal footer/header links to tenant constitution PDF');
+        assert_ok(preg_match('#(/karen-golf/media/governing_rules_[a-zA-Z0-9_]+\.pdf)#', $portal['body'], $docMatch) === 1, 'Portal footer/header links to tenant constitution PDF');
         $docUrl = $docMatch[1];
 
-        $safeguards = http_req('GET', "{$baseUrl}/kilimani-hoa/safeguards", [], $pub);
+        $safeguards = http_req('GET', "{$baseUrl}/karen-golf/safeguards", [], $pub);
         assert_ok($safeguards['status'] === 200 && str_contains($safeguards['body'], 'Governing Constitution &amp; Election Rules') && str_contains($safeguards['body'], $docUrl), 'Safeguards page links to uploaded constitution PDF');
 
-        // Stream the PDF and check headers
+        // Stream the PDF and check hardened download + sandbox CSP headers
         $stream = http_req('GET', "{$baseUrl}{$docUrl}", [], $pub);
         assert_ok($stream['status'] === 200 && str_starts_with($stream['body'], '%PDF-'), 'Constitution PDF streams with 200 and intact PDF bytes');
         $joinedHeaders = implode("\n", $stream['headers']);
         assert_ok(stripos($joinedHeaders, 'Content-Type: application/pdf') !== false, 'PDF streamed with application/pdf Content-Type');
         assert_ok(stripos($joinedHeaders, 'X-Content-Type-Options: nosniff') !== false, 'PDF streamed with X-Content-Type-Options: nosniff');
+        assert_ok(stripos($joinedHeaders, 'Content-Disposition: attachment') !== false, 'PDF served with attachment disposition');
+        assert_ok(stripos($joinedHeaders, 'Content-Security-Policy: sandbox') !== false, 'PDF served with sandbox CSP');
 
         // 10b. Reject spoofed PHP payload disguised as PDF
         $badUpload = http_multipart_post(
@@ -827,7 +881,7 @@ try {
             [
                 'csrf_token'   => $aCsrf,
                 'admin_action' => 'upload_governing_doc',
-                'slug'         => 'kilimani-hoa',
+                'slug'         => 'karen-golf',
             ],
             [
                 'governing_doc' => [
@@ -896,7 +950,7 @@ try {
         );
         assert_ok($crossUpload['status'] === 303, 'Cross-tenant document upload redirected with permission error');
         $kraCheck = http_req('GET', "{$baseUrl}/kilimani-hoa/", [], $pub);
-        assert_ok(str_contains($kraCheck['body'], $docUrl), 'Other org constitution document remained untouched after unauthorized upload attempt');
+        assert_ok(!str_contains($kraCheck['body'], 'hijack.txt'), 'Other org remained untouched after unauthorized upload attempt');
     });
 
     // 11. Portal Review Mode HTTP workflow: add voter, edit candidates/timings, constitutional deadline & Confirm Design lock
@@ -1084,16 +1138,28 @@ try {
         $unauthCsv = http_req('GET', "{$baseUrl}/agaa-nom-http/nominations?export=accepted_csv", [], $pub);
         assert_ok($unauthCsv['status'] === 403, 'Anonymous accepted nominees CSV export blocked with 403');
 
-        // 12c. Verified member in good standing submits online nominations via /nominate
+        // 12c. Email-only nomination impersonation MUST fail; Personal Access Code succeeds
         $memC = [];
         $nf1 = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $memC);
         $nfCsrf = extract_input($nf1['body'], 'csrf_token');
-        $verRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominate", [
+        $emailTry = http_req('POST', "{$baseUrl}/agaa-nom-http/nominate", [
             'csrf_token'        => $nfCsrf,
             'nom_action'        => 'verify_nominator',
             'member_credential' => 'mary@agan.org',
         ], $memC);
-        assert_ok($verRes['status'] === 303, 'Good-standing member verified by email');
+        $afterEmailTry = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $memC);
+        assert_ok(str_contains($afterEmailTry['body'], 'Email addresses alone are not accepted'), 'Unauthenticated email-only nominator login rejected');
+
+        // Extract Mary's personal access code from admin dispatch CSV
+        $aganCsv = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=agaa-nom-http", [], $adminC);
+        assert_ok(preg_match('/Mary Njeri[^\n]*?(AGAN-[A-Z0-9]{4,6}-[A-Z0-9]{4,6})/', $aganCsv['body'], $mMaryCode) === 1, 'Extracted Mary Njeri personal access code');
+        $nfCsrfRetry = extract_input($afterEmailTry['body'], 'csrf_token');
+        $verRes = http_req('POST', "{$baseUrl}/agaa-nom-http/nominate", [
+            'csrf_token'        => $nfCsrfRetry,
+            'nom_action'        => 'verify_nominator',
+            'member_credential' => $mMaryCode[1],
+        ], $memC);
+        assert_ok($verRes['status'] === 303, 'Good-standing member verified by Personal Access Code');
         $nf2 = http_req('GET', "{$baseUrl}/agaa-nom-http/nominate", [], $memC);
         assert_ok(str_contains($nf2['body'], 'Jane Wanjiku') && str_contains($nf2['body'], 'Peter Otieno') && str_contains($nf2['body'], 'Chairperson') && str_contains($nf2['body'], 'Executive Committee'), 'Nomination form lists Chair -> Exec Comm and good-standing members');
         $nfCsrf2 = extract_input($nf2['body'], 'csrf_token');
@@ -1211,18 +1277,21 @@ try {
         $sealedPdf = http_req('GET', "{$baseUrl}/report?download=pdf", [], $roC);
         assert_ok($sealedPdf['status'] === 403, '/report?download=pdf returns 403 while polls are open');
 
-        // Cast 2 votes on Demo so there is a clear winner
+        // Cast 2 votes on Demo via POST so there is a clear winner
         foreach (['DEMO-VOTR-0006', 'DEMO-VOTR-0007'] as $tok) {
             $vc = [];
-            http_req('GET', "{$baseUrl}/?token={$tok}", [], $vc);
-            $ballotPage = http_req('GET', "{$baseUrl}/", [], $vc);
+            $entry = http_req('GET', "{$baseUrl}/", [], $vc);
+            $eCsrf = extract_input($entry['body'], 'csrf_token');
+            $ballotPage = http_req('POST', "{$baseUrl}/", ['csrf_token' => $eCsrf, 'token' => $tok], $vc);
             $vCsrf = extract_input($ballotPage['body'], 'csrf_token');
             http_req('POST', "{$baseUrl}/submit", [
-                'csrf_token' => $vCsrf,
-                'choices'    => [
+                'csrf_token'       => $vCsrf,
+                'ballot_type'      => 'primary',
+                'selections'       => [
                     'chairperson'       => ['Aaron Brady'],
                     'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Sophia Perez'],
                 ],
+                'ballot_form_tail' => '1',
             ], $vc);
         }
 
@@ -1682,19 +1751,21 @@ try {
         $portalRes = http_req('GET', "{$baseUrl}/agaa-v010-http/", [], $pubC);
         assert_ok($portalRes['status'] === 200 && str_contains($portalRes['body'], '48-hour'), 'Voter portal displays 48-hour voting window banner');
 
-        // 16c. Self-nomination button & submission via /nominate
+        // 16c. Self-nomination button & submission via /nominate (using Personal Access Code)
+        $ag10CsvInit = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=agaa-v010-http", [], $adminC);
+        assert_ok(preg_match('/Alice Winner[^\n]*?(AG10-[A-Z0-9]{4,6}-[A-Z0-9]{4,6})/', $ag10CsvInit['body'], $mAliceCode) === 1, 'Extracted Alice Winner access code');
         $nomC = [];
         $nomGet = http_req('GET', "{$baseUrl}/agaa-v010-http/nominate", [], $nomC);
         $nomCsrf = extract_input($nomGet['body'], 'csrf_token');
         http_req('POST', "{$baseUrl}/agaa-v010-http/nominate", [
             'csrf_token'        => $nomCsrf,
             'nom_action'        => 'verify_nominator',
-            'member_credential' => 'alice@ag10.org',
+            'member_credential' => $mAliceCode[1],
         ], $nomC);
         $nomForm = http_req('GET', "{$baseUrl}/agaa-v010-http/nominate", [], $nomC);
         assert_ok(str_contains($nomForm['body'], 'Nominate Myself') && str_contains($nomForm['body'], 'nominate yourself'), '/nominate displays Nominate Myself button & guidance');
 
-        // Sign into Committee / RO Console, populate Alice & Bob, cast 1 ballot for Alice, close polls
+        // Sign into Committee / RO Console, populate Alice & Bob, open polls & finalize, cast 1 ballot for Alice, close polls
         $cGet = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
         $cLoginCsrf = extract_input($cGet['body'], 'login_csrf_token');
         http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
@@ -1726,20 +1797,43 @@ try {
             'committee_action' => 'submit_populate_nominees',
         ], $commC);
 
-        // Export voter codes CSV to cast 1 official vote for Alice Winner
+        // Set polls open to 2 minutes ago (in tenant timezone) and finalize design before casting official vote
+        $openNowNairobi = (new DateTimeImmutable('-2 minutes', new DateTimeZone('Africa/Nairobi')))->format('Y-m-d\TH:i');
+        http_req('POST', "{$baseUrl}/agaa-v010-http/results", [
+            'csrf_token'          => $roCsrf,
+            'action'              => 'update_timings',
+            'polls_open_at'       => $openNowNairobi,
+            'voting_window_hours' => '48',
+        ], $commC);
+        http_req('POST', "{$baseUrl}/agaa-v010-http/results", [
+            'csrf_token'      => $roCsrf,
+            'action'          => 'finalize_design',
+            'reset_test_data' => '1',
+        ], $commC);
+
+        // Export voter codes CSV (signed ?invite= link) and cast 1 official vote for Alice Winner
         $csvRes = http_req('GET', "{$baseUrl}/agaa-v010-http/results?export=dispatch", [], $commC);
-        assert_ok(preg_match('/AG10-[A-Z0-9]{4}-[A-Z0-9]{4}/', $csvRes['body'], $mTok) === 1, 'Extracted AG10 voter token');
+        assert_ok(preg_match('/AG10-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}/', $csvRes['body'], $mTok) === 1, 'Extracted AG10 voter token');
+        assert_ok(preg_match('/\?invite=([A-Za-z0-9._%-]+)/', $csvRes['body'], $mInv) === 1, 'Extracted AG10 signed invite token');
         $vC = [];
-        http_req('GET', "{$baseUrl}/agaa-v010-http/?token=" . urlencode($mTok[0]), [], $vC);
-        $vBallot = http_req('GET', "{$baseUrl}/agaa-v010-http/", [], $vC);
+        $invGet = http_req('GET', "{$baseUrl}/agaa-v010-http/?invite=" . $mInv[1], [], $vC);
+        assert_ok($invGet['status'] === 200 && str_contains($invGet['body'], 'Confirm Voter Sign-In'), 'Signed invite link shows GET confirmation interstitial');
+        $invCsrf = extract_input($invGet['body'], 'csrf_token');
+        $invVal = extract_input($invGet['body'], 'invite_token');
+        $vBallot = http_req('POST', "{$baseUrl}/agaa-v010-http/", [
+            'csrf_token'   => $invCsrf,
+            'invite_token' => $invVal,
+        ], $vC);
         $vCsrf = extract_input($vBallot['body'], 'csrf_token');
         $vProof = extract_input($vBallot['body'], 'ballot_proof');
         $subBallot = http_req('POST', "{$baseUrl}/agaa-v010-http/submit", [
-            'csrf_token'   => $vCsrf,
-            'ballot_proof' => $vProof,
-            'selections'   => ['chairperson' => ['Alice Winner']],
+            'csrf_token'       => $vCsrf,
+            'ballot_proof'     => $vProof,
+            'ballot_type'      => 'primary',
+            'selections'       => ['chairperson' => ['Alice Winner']],
+            'ballot_form_tail' => '1',
         ], $vC);
-        assert_ok($subBallot['status'] === 303, 'Official vote cast for Alice Winner');
+        assert_ok($subBallot['status'] === 303 && str_contains($subBallot['location'], '/receipt?id=AG10-'), 'Official vote cast for Alice Winner via signed invite');
 
         // Close polls and publish in Winners-Only mode
         http_req('POST', "{$baseUrl}/agaa-v010-http/results", [
@@ -1786,6 +1880,423 @@ try {
         // Authenticated RO still sees Full Results Breakdown on /report
         $roReport = http_req('GET', "{$baseUrl}/agaa-v010-http/report", [], $commC);
         assert_ok($roReport['status'] === 200 && str_contains($roReport['body'], 'Full Results Breakdown') && str_contains($roReport['body'], 'Bob Runner'), 'Authenticated RO still sees full candidate breakdown');
+    });
+
+    // =========================================================================
+    // HTTP TEST 17: Audit Regressions — Slug Upload Isolation (HIGH-05), Instance Session Scoping (HIGH-06),
+    //               Module 404 Gates (HIGH-09), Sandbox /demo-reset RBAC (MED-06), Root /guide (LOW-02)
+    // =========================================================================
+    http_test('Audit Regressions: Slug upload isolation, instance session scoping, module 404 gates & sandbox reset RBAC', function () use ($baseUrl, $adminPass, $tmpBase) {
+        // Root /guide resolves cleanly (LOW-02)
+        $pub = [];
+        $rootGuide = http_req('GET', "{$baseUrl}/guide", [], $pub);
+        assert_ok($rootGuide['status'] === 200 && str_contains($rootGuide['body'], 'Voter &amp; Civic Education Hub'), 'Root /guide resolves with HTTP 200');
+
+        // Sign in as Super-Admin
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 7);
+        // Create sandbox org with register, nominees, safeguards disabled (HIGH-09, MED-06)
+        $inst = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'agm',
+            'org_name'               => 'Audit Sec Org',
+            'tenant_slug'            => 'audit-sec-org',
+            'short_code'             => 'ASO',
+            'election_title'         => 'ASO 2027',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'ASO-PIN-2027',
+            'initial_billing_status' => 'sandbox',
+            'voter_csv_text'         => "Alice One,alice@aso.org,Y\nBob Two,bob@aso.org,Y",
+            'positions'              => [
+                ['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($inst['status'] === 303, 'Created /audit-sec-org/ in sandbox with optional modules disabled');
+
+        // HIGH-09: Disabled modules must return HTTP 404
+        $reg404 = http_req('GET', "{$baseUrl}/audit-sec-org/register", [], $pub);
+        $nom404 = http_req('GET', "{$baseUrl}/audit-sec-org/nominees", [], $pub);
+        $saf404 = http_req('GET', "{$baseUrl}/audit-sec-org/safeguards", [], $pub);
+        assert_ok($reg404['status'] === 404, 'Disabled /register returns HTTP 404');
+        assert_ok($nom404['status'] === 404, 'Disabled /nominees returns HTTP 404');
+        assert_ok($saf404['status'] === 404, 'Disabled /safeguards returns HTTP 404');
+
+        // MED-06: Anonymous POST to organization sandbox /demo-reset returns 403
+        $anonPortal = http_req('GET', "{$baseUrl}/audit-sec-org/", [], $pub);
+        assert_ok(!str_contains($anonPortal['body'], '/audit-sec-org/demo-reset'), 'Sandbox reset button hidden from anonymous visitors');
+        $anonReset = http_req('POST', "{$baseUrl}/audit-sec-org/demo-reset", ['csrf_token' => 'fake'], $pub);
+        assert_ok($anonReset['status'] === 403, 'Anonymous POST to org sandbox /demo-reset blocked with HTTP 403');
+
+        // HIGH-05: Duplicate slug creation with uploaded PDF MUST NOT write into existing tenant uploads/
+        $uploadsDir = "{$tmpBase}/tenants/audit-sec-org/uploads";
+        $beforeFiles = is_dir($uploadsDir) ? array_values(array_diff(scandir($uploadsDir) ?: [], ['.', '..'])) : [];
+        $pdfBytes = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n";
+        $dupCreate = http_multipart_post(
+            "{$baseUrl}/setup",
+            [
+                'csrf_token'             => $setupCsrf,
+                'setup_action'           => 'instantiate_tenant',
+                'election_mode'          => 'standalone',
+                'org_name'               => 'Hijack Org',
+                'tenant_slug'            => 'audit-sec-org',
+                'short_code'             => 'HJK',
+                'election_title'         => 'Hijack',
+                'polls_open_at'          => $futureOpen,
+                'tally_reveal_delay_min' => '0',
+                'quorum_preset'          => 'none',
+                'registrar_pin'          => 'HJK-PIN-2027',
+                'voter_csv_text'         => "Eve,eve@hjk.org,Y",
+                'positions[0][title]'    => 'Chair',
+                'positions[0][seats]'    => '1',
+                'positions[0][min]'      => '1',
+                'positions[0][max]'      => '1',
+            ],
+            [
+                'governing_doc' => [
+                    'filename'     => 'hijack.pdf',
+                    'content_type' => 'application/pdf',
+                    'content'      => $pdfBytes,
+                ],
+            ],
+            $adminC
+        );
+        assert_ok($dupCreate['status'] === 303, 'Duplicate slug creation redirected with error');
+        $afterFiles = is_dir($uploadsDir) ? array_values(array_diff(scandir($uploadsDir) ?: [], ['.', '..'])) : [];
+        assert_ok($beforeFiles === $afterFiles, 'Duplicate slug creation wrote ZERO files into existing tenant uploads/');
+
+        // HIGH-06: Sign into RO on /audit-sec-org/results -> purge & recreate slug -> old RO session MUST NOT access new instance
+        $oldRoC = [];
+        $rGet = http_req('GET', "{$baseUrl}/audit-sec-org/results", [], $oldRoC);
+        $rLoginCsrf = extract_input($rGet['body'], 'login_csrf_token');
+        $rAuth = http_req('POST', "{$baseUrl}/audit-sec-org/results", [
+            'login_csrf_token' => $rLoginCsrf,
+            'pin'              => 'ASO-PIN-2027',
+        ], $oldRoC);
+        assert_ok($rAuth['status'] === 200 && str_contains($rAuth['body'], 'Accredited Voters'), 'RO authenticated on first instance of audit-sec-org');
+
+        // Purge and recreate /audit-sec-org/ with a new instanceId
+        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'audit-sec-org'], $adminC);
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'agm',
+            'org_name'               => 'Audit Sec Org v2',
+            'tenant_slug'            => 'audit-sec-org',
+            'short_code'             => 'AS2',
+            'election_title'         => 'AS2 2027',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'AS2-NEW-999',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Carol Three,carol@as2.org,Y",
+            'positions'              => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        $oldRoCheck = http_req('GET', "{$baseUrl}/audit-sec-org/results", [], $oldRoC);
+        assert_ok(str_contains($oldRoCheck['body'], 'Returning Officer Sign-In'), 'Old RO session invalidated when slug is purged and recreated (instanceId scoping)');
+
+        // Clean up
+        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'audit-sec-org'], $adminC);
+    });
+
+    // =========================================================================
+    // HTTP TEST 18: Audit Regressions — GET ?invite= Read-Only AGM Attendance (MED-07),
+    //               Organizer Session Revocation on Password Reset (MED-08), Switch Member & Missing User Errors (LOW-04)
+    // =========================================================================
+    http_test('Audit Regressions: GET ?invite= non-mutating attendance, password-reset session revocation & Switch Member', function () use ($baseUrl, $adminPass) {
+        // MED-07: On AGM Demo, GET /?token=DEMO-VOTR-0010 MUST NOT mark attendance until POST confirmation
+        $roC = [];
+        $rGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $rLoginCsrf = extract_input($rGet['body'], 'login_csrf_token');
+        $rDash = http_req('POST', "{$baseUrl}/results", ['login_csrf_token' => $rLoginCsrf, 'pin' => '246810'], $roC);
+        $rCsrf = extract_input($rDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+
+        $vc = [];
+        $getPreview = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0010", [], $vc);
+        assert_ok($getPreview['status'] === 200 && str_contains($getPreview['body'], 'Confirm Voter Sign-In'), 'GET ?token= renders read-only confirmation interstitial');
+        $roAfterGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        assert_ok(!str_contains($roAfterGet['body'], 'Present (Online)</span>') && !preg_match('/<option value="Present" selected>/', $roAfterGet['body']), 'Passive GET link did NOT mark AGM voter Present');
+
+        // Confirm via POST -> NOW AGM attendance IS recorded
+        $confirmCsrf = extract_input($getPreview['body'], 'csrf_token');
+        $confirmPost = http_req('POST', "{$baseUrl}/", ['csrf_token' => $confirmCsrf, 'token' => 'DEMO-VOTR-0010'], $vc);
+        assert_ok($confirmPost['status'] === 200 && str_contains($confirmPost['body'], 'id="ballot-form"'), 'POST confirmation opens secret ballot');
+        $roAfterPost = http_req('GET', "{$baseUrl}/results", [], $roC);
+        assert_ok((bool)preg_match('/<option value="Present" selected>/', $roAfterPost['body']), 'Confirmed POST sign-in recorded AGM Present attendance');
+
+        // LOW-04: "Switch Member" on /nominate stays logged out (does not auto-relogin from active voter session)
+        $nomLogged = http_req('GET', "{$baseUrl}/nominate", [], $vc);
+        assert_ok(str_contains($nomLogged['body'], 'Switch Member'), 'Authenticated voter auto-recognized on /nominate initially');
+        $nomLogoutCsrf = extract_input($nomLogged['body'], 'csrf_token');
+        $nomSwitch = http_req('POST', "{$baseUrl}/nominate", [
+            'csrf_token' => $nomLogoutCsrf,
+            'nom_action' => 'logout_nominator',
+        ], $vc);
+        assert_ok($nomSwitch['status'] === 303, 'Switch Member POST redirects cleanly');
+        $nomAfterSwitch = http_req('GET', "{$baseUrl}/nominate", [], $vc);
+        assert_ok(str_contains($nomAfterSwitch['body'], 'member-credential') && str_contains($nomAfterSwitch['body'], 'Continue to Nomination Form'), 'Switch Member on /nominate keeps user logged out instead of auto-relogging in');
+
+        // MED-08 & LOW-04: Organizer session revoked immediately after Super-Admin resets password; missing user returns error
+        $adminC = [];
+        $aGet = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $aLoginCsrf = extract_input($aGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'login_csrf_token'  => $aLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $aDash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $aCsrf = extract_input($aDash['body'], 'csrf_token');
+
+        // Create approved organizer & sign them in on /setup
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'        => $aCsrf,
+            'admin_action'      => 'create_user',
+            'new_user_name'     => 'Revoke Test User',
+            'new_user_org'      => 'Revoke Org',
+            'new_user_email'    => 'revoke@example.org',
+            'new_user_password' => 'BeforeReset#2027',
+        ], $adminC);
+        $aDash2 = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(preg_match('/<tr[^>]*>(?:(?!<\/tr>).)*?revoke@example\.org(?:(?!<\/tr>).)*?name="user_id" value="(\d+)"/s', $aDash2['body'], $mUid) === 1, 'Found created organizer user_id');
+        $uid = $mUid[1];
+
+        $orgC = [];
+        $oGet = http_req('GET', "{$baseUrl}/setup", [], $orgC);
+        $oLoginCsrf = extract_input($oGet['body'], 'login_csrf_token');
+        $oLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token' => $oLoginCsrf,
+            'auth_action'      => 'client_login',
+            'client_email'     => 'revoke@example.org',
+            'client_password'  => 'BeforeReset#2027',
+        ], $orgC);
+        assert_ok(str_contains($oLogin['body'], 'Organizer Workspace'), 'Organizer signed into /setup cleanly');
+
+        // Super-Admin resets organizer's password -> existing organizer session MUST be invalidated immediately
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $aCsrf,
+            'admin_action' => 'reset_user_password',
+            'user_id'      => $uid,
+            'new_password' => 'AfterReset#2027',
+        ], $adminC);
+        $oAfterReset = http_req('GET', "{$baseUrl}/setup", [], $orgC);
+        assert_ok(
+            !str_contains($oAfterReset['body'], 'id="setup-wizard-form"')
+            && str_contains($oAfterReset['body'], 'client_login')
+            && str_contains($oAfterReset['body'], 'account status or password changed'),
+            'Organizer session invalidated immediately after password reset (session_version)'
+        );
+
+        // LOW-04: Resetting password on nonexistent user returns clear error flash
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $aCsrf,
+            'admin_action' => 'reset_user_password',
+            'user_id'      => '999999',
+            'new_password' => 'NopePass#2027',
+        ], $adminC);
+        $aErrDash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(stripos($aErrDash['body'], 'not found') !== false, 'Nonexistent user password reset reports clear not-found error');
+
+        // Reset Demo back to clean state
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+    });
+
+    // =========================================================================
+    // HTTP TEST 19: Round 2 Regressions — Disabled /practice 404 (R2-MED-09),
+    //               Practice Invite Isolation (R2-HIGH-06), Post-Finalization Profile Request Block (R2-MED-08)
+    // =========================================================================
+    http_test('Round 2 Regressions: disabled /practice 404, practice invite isolation & finalized profile-request lock', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 7);
+        // 19a. Tenant with practice disabled MUST return 404 on /practice, /practice/submit, /practice/receipt (R2-MED-09)
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'No Practice Org',
+            'tenant_slug'            => 'no-practice-org',
+            'short_code'             => 'NPO',
+            'election_title'         => 'NPO 2027',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'NPO-PIN-2027',
+            'initial_billing_status' => 'active',
+            'voter_csv_text'         => "Alice One,alice@npo.org,Y",
+            'positions'              => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        $pub = [];
+        assert_ok(http_req('GET', "{$baseUrl}/no-practice-org/practice", [], $pub)['status'] === 404, 'Disabled /practice returns 404');
+        assert_ok(http_req('POST', "{$baseUrl}/no-practice-org/practice/submit", [], $pub)['status'] === 404, 'Disabled /practice/submit returns 404');
+        assert_ok(http_req('GET', "{$baseUrl}/no-practice-org/practice/receipt", [], $pub)['status'] === 404, 'Disabled /practice/receipt returns 404');
+        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'no-practice-org'], $adminC);
+
+        // 19b. Signed invite presented on /practice is rejected (R2-HIGH-06)
+        $ag10Csv = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=agaa-v010-http", [], $adminC);
+        assert_ok(preg_match('/\?invite=([A-Za-z0-9._%-]+)/', $ag10Csv['body'], $mInv) === 1, 'Extracted signed invite for practice isolation test');
+        $pC = [];
+        $pracInvGet = http_req('GET', "{$baseUrl}/agaa-v010-http/practice?invite=" . $mInv[1], [], $pC);
+        assert_ok($pracInvGet['status'] === 200 && str_contains($pracInvGet['body'], 'cannot be used in the Practice Sandbox'), 'Practice portal rejects ?invite= links');
+
+        // 19c. Profile request POST on finalized /agaa-v010-http/nominations is blocked (R2-MED-08)
+        $commC = [];
+        $cGet = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        $cLoginCsrf = extract_input($cGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+            'login_csrf_token' => $cLoginCsrf,
+            'pin'              => 'AG10-RO-2027',
+        ], $commC);
+        $cDash = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        $cCsrf = extract_input($cDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+            'csrf_token'       => $cCsrf,
+            'committee_action' => 'request_nominee_profile',
+            'request_scope'    => 'all_missing',
+        ], $commC);
+        $cAfter = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        assert_ok(stripos($cAfter['body'], 'cannot be modified') !== false, 'request_nominee_profile rejected after poll closure/finalization');
+    });
+
+    // =========================================================================
+    // HTTP TEST 20: Round 4 Regression — Ballot Form Truncation Sentinel (R4-H3)
+    // =========================================================================
+    http_test('Round 4 Regression: ballot form truncation sentinel rejects missing ballot_form_tail without consuming voter token', function () use ($baseUrl) {
+        // Ensure Demo is reset first
+        $roC = [];
+        $rGet = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $rLoginCsrf = extract_input($rGet['body'], 'login_csrf_token');
+        $rDash = http_req('POST', "{$baseUrl}/results", [
+            'login_csrf_token' => $rLoginCsrf,
+            'pin'              => '246810',
+        ], $roC);
+        $rCsrf = extract_input($rDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+
+        $vc = [];
+        $entry = http_req('GET', "{$baseUrl}/", [], $vc);
+        $eCsrf = extract_input($entry['body'], 'csrf_token');
+        $ballotPage = http_req('POST', "{$baseUrl}/", ['csrf_token' => $eCsrf, 'token' => 'DEMO-VOTR-0008'], $vc);
+        assert_ok(
+            str_contains($ballotPage['body'], 'name="selections_present"')
+            && str_contains($ballotPage['body'], 'name="ballot_form_tail"'),
+            'Ballot form renders both selections_present head and ballot_form_tail end sentinel'
+        );
+        $vCsrf = extract_input($ballotPage['body'], 'csrf_token');
+
+        // Simulate PHP max_input_vars truncation: selections_present arrives, ballot_form_tail is dropped
+        $truncRes = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'         => $vCsrf,
+            'ballot_type'        => 'primary',
+            'selections_present' => '1',
+            'selections'         => [
+                'chairperson'       => ['Aaron Brady'],
+                'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Sophia Perez'],
+            ],
+        ], $vc);
+        assert_ok($truncRes['status'] === 303 && !str_contains($truncRes['location'], '/receipt'), 'Truncated ballot missing ballot_form_tail is rejected');
+        $portalErr = http_req('GET', "{$baseUrl}/", [], $vc);
+        assert_ok(stripos($portalErr['body'], 'truncated') !== false, 'Truncated ballot shows clear truncation error');
+
+        // Voter credential MUST still be unconsumed and succeed when ballot_form_tail=1 is included
+        $vCsrf2 = extract_input($portalErr['body'], 'csrf_token');
+        $okRes = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'         => $vCsrf2,
+            'ballot_type'        => 'primary',
+            'selections_present' => '1',
+            'selections'         => [
+                'chairperson'       => ['Aaron Brady'],
+                'general_committee' => ['Diego Haaland', 'Rodman Jordan', 'Sophia Perez'],
+            ],
+            'ballot_form_tail'   => '1',
+        ], $vc);
+        assert_ok($okRes['status'] === 303 && str_contains($okRes['location'], '/receipt'), 'Complete ballot with ballot_form_tail=1 succeeds cleanly');
+
+        http_req('POST', "{$baseUrl}/results", ['csrf_token' => $rCsrf, 'action' => 'reset_election'], $roC);
+    });
+
+    // =========================================================================
+    // HTTP TEST 21: Round 6 Regressions — Unconditional Tail Sentinel (R6-B5),
+    //   Guide Live Code Format (R6-C7), Register DPA Copy & Opt-In (R6-A8),
+    //   Telemetry Notice (R6-C3), Revoke Early Visible When Disabled (R6-B4),
+    //   Maintenance Gate 503 (R6-C1)
+    // =========================================================================
+    http_test('Round 6 Regressions: unconditional truncation sentinel, live guide code format, register DPA copy, telemetry notice & maintenance 503 gate', function () use ($baseUrl, $adminPass) {
+        // 21a. R6-B5: Extreme truncation dropping BOTH selections_present AND ballot_form_tail is rejected without consuming voter token
+        $vc = [];
+        $entry = http_req('GET', "{$baseUrl}/", [], $vc);
+        $eCsrf = extract_input($entry['body'], 'csrf_token');
+        $ballotPage = http_req('POST', "{$baseUrl}/", ['csrf_token' => $eCsrf, 'token' => 'DEMO-VOTR-0005'], $vc);
+        $vCsrf = extract_input($ballotPage['body'], 'csrf_token');
+        $extremeTrunc = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'  => $vCsrf,
+            'ballot_type' => 'primary',
+        ], $vc);
+        assert_ok($extremeTrunc['status'] === 303 && !str_contains($extremeTrunc['location'], '/receipt'), 'R6-B5: Truncated payload missing both selections_present and ballot_form_tail is rejected');
+        $afterErr = http_req('GET', "{$baseUrl}/", [], $vc);
+        assert_ok(stripos($afterErr['body'], 'truncated') !== false, 'R6-B5: Extreme truncation shows clear error and leaves token unconsumed');
+
+        // 21b. R6-A8 & R6-C3: Register uses accurate DPA copy (not "Zero Personal Identifiers") and footer/safeguards disclose telemetry
+        $pub = [];
+        $regPage = http_req('GET', "{$baseUrl}/register", [], $pub);
+        assert_ok($regPage['status'] === 200 && !str_contains($regPage['body'], 'Zero Personal Identifiers'), 'R6-A8: Register omits misleading Zero Personal Identifiers claim');
+        assert_ok(str_contains($regPage['body'], 'masked IP address') && str_contains($regPage['body'], '90 days'), 'R6-C3: Footer notice discloses telemetry categories and 90-day retention');
+
+        // 21c. R6-C7 & R6-A8: Live org /guide shows PREFIX-XXXXXX-XXXXXX (not 8-character), and /setup Public Register defaults unchecked
+        $liveGuide = http_req('GET', "{$baseUrl}/agaa-v010-http/guide", [], $pub);
+        assert_ok($liveGuide['status'] === 200 && str_contains($liveGuide['body'], 'AG10-XXXXXX-XXXXXX') && !str_contains($liveGuide['body'], '8-character'), 'R6-C7: Non-demo /guide shows live 6+6 code format instead of 8-character demo text');
+
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            str_contains($setupPage['body'], 'name="mod_register" value="1">')
+            && !str_contains($setupPage['body'], 'name="mod_register" value="1" checked'),
+            'R6-A8: Public Register checkbox defaults unchecked (opt-in) in Setup Wizard'
+        );
+
+        // 21d. R6-C1 & R7-C1: Active .maintenance_deploy.json marker returns HTTP 503 indefinitely (even > 30 min old) before loading app code
+        $maintPath = dirname(__DIR__) . '/.maintenance_deploy.json';
+        file_put_contents($maintPath, json_encode(['active' => true, 'mode' => 'prod', 'started_at_ts' => time() - 7200]));
+        try {
+            $maintResp = http_req('GET', "{$baseUrl}/", [], $pub);
+            assert_ok($maintResp['status'] === 503 && str_contains($maintResp['body'], 'System Update In Progress'), 'R6-C1/R7-C1: Active .maintenance_deploy.json fails closed with 503 even past 30 minutes');
+            $dotBlock = http_req('GET', "{$baseUrl}/.maintenance_deploy.json", [], $pub);
+            assert_ok($dotBlock['status'] === 403, 'R6-C1: Direct GET /.maintenance_deploy.json blocked with 403');
+        } finally {
+            @unlink($maintPath);
+        }
+        $afterMaint = http_req('GET', "{$baseUrl}/api/health", [], $pub);
+        assert_ok($afterMaint['status'] === 200, 'R6-C1: Portal recovers to 200 immediately after maintenance marker is cleared');
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

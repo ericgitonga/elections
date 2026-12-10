@@ -17,6 +17,40 @@ class PdfBuilder {
     private const MARGIN_TOP = 44.0;
     private const MARGIN_BOTTOM = 52.0;
 
+    /** Standard Adobe Type 1 AFM advance widths (1/1000 em) for WinAnsi bytes 0x20..0xFF. */
+    private const HELVETICA_WIDTHS = [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+        333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 350,
+        556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+        350, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667,
+        278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+        400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+        667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+        722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+        556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+    ];
+    private const HELVETICA_BOLD_WIDTHS = [
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+        975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+        333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+        611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 350,
+        556, 350, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+        350, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 350, 500, 667,
+        278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+        400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+        722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+        722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+        556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+        611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+    ];
+
     /** @var array<int, string> */
     private array $pages = [];
     private int $currentPage = -1;
@@ -52,10 +86,11 @@ class PdfBuilder {
         $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, $bannerH, $pdf->primaryRgb);
         $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, 4.0, $pdf->accentRgb);
 
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, strtoupper((string)$meta['org_name']), 'F2', 14.5, [1.0, 1.0, 1.0]);
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, (string)$meta['election_title'] . ($winnersOnly ? ' — Official Election Winners Certificate' : ' — Official Written Election Report'), 'F1', 10.5, [0.95, 0.95, 0.98]);
+        $bannerMaxW = $contentW - 32.0;
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, $pdf->truncateToWidth(mb_strtoupper((string)$meta['org_name'], 'UTF-8'), 14.5, $bannerMaxW, 'F2'), 'F2', 14.5, [1.0, 1.0, 1.0]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, $pdf->truncateToWidth((string)$meta['election_title'] . ($winnersOnly ? ' — Official Election Winners Certificate' : ' — Official Written Election Report'), 10.5, $bannerMaxW, 'F1'), 'F1', 10.5, [0.95, 0.95, 0.98]);
         $subMeta = 'Polls Closed: ' . (string)$meta['polls_closed_label'] . '   |   Generated: ' . (string)$meta['generated_label'];
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $subMeta, 'F3', 8.2, [0.85, 0.89, 0.96]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $pdf->truncateToWidth($subMeta, 8.2, $bannerMaxW, 'F3'), 'F3', 8.2, [0.85, 0.89, 0.96]);
 
         $pdf->y = $bannerBottom - 16.0;
 
@@ -160,10 +195,14 @@ class PdfBuilder {
             ];
 
             foreach ($report['positions'] as $pos) {
-                $pdf->ensureSpace(78.0);
                 $seatLbl = ((int)$pos['seats']) === 1 ? '1 Seat' : (((int)$pos['seats']) . ' Seats');
-                $pdf->drawText(self::MARGIN_X, $pdf->y - 11.0, (string)$pos['title'] . ' (' . $seatLbl . ')', 'F2', 10.5, $pdf->primaryRgb);
-                $pdf->y -= 18.0;
+                $headingLines = $pdf->wrapText((string)$pos['title'] . ' (' . $seatLbl . ')', 10.5, self::PAGE_W - (2 * self::MARGIN_X));
+                $pdf->ensureSpace(64.0 + count($headingLines) * 14.0);
+                foreach ($headingLines as $hl) {
+                    $pdf->drawText(self::MARGIN_X, $pdf->y - 11.0, $hl, 'F2', 10.5, $pdf->primaryRgb);
+                    $pdf->y -= 14.0;
+                }
+                $pdf->y -= 4.0;
 
                 $posRows = [];
                 foreach ($pos['rows'] as $row) {
@@ -269,10 +308,11 @@ class PdfBuilder {
         $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, $bannerH, $pdf->primaryRgb);
         $pdf->drawFilledRect(self::MARGIN_X, $bannerBottom, $contentW, 4.0, $pdf->accentRgb);
 
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, strtoupper((string)$meta['org_name']), 'F2', 14.0, [1.0, 1.0, 1.0]);
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, (string)$meta['election_title'] . ' — Comprehensive System Operations & Audit Log', 'F1', 10.2, [0.95, 0.95, 0.98]);
+        $bannerMaxW = $contentW - 32.0;
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 49, $pdf->truncateToWidth(mb_strtoupper((string)$meta['org_name'], 'UTF-8'), 14.0, $bannerMaxW, 'F2'), 'F2', 14.0, [1.0, 1.0, 1.0]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 31, $pdf->truncateToWidth((string)$meta['election_title'] . ' — Comprehensive System Operations & Audit Log', 10.2, $bannerMaxW, 'F1'), 'F1', 10.2, [0.95, 0.95, 0.98]);
         $subMeta = 'Platform v' . (string)$meta['app_version'] . '   |   Generated: ' . (string)$meta['generated_label'] . '   |   Zero Voter-to-Ballot Linkage';
-        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $subMeta, 'F3', 8.0, [0.85, 0.89, 0.96]);
+        $pdf->drawText(self::MARGIN_X + 16, $bannerBottom + 14, $pdf->truncateToWidth($subMeta, 8.0, $bannerMaxW, 'F3'), 'F3', 8.0, [0.85, 0.89, 0.96]);
         $pdf->y = $bannerBottom - 16.0;
 
         // 2. Lifecycle & Configuration Summary Table
@@ -312,11 +352,13 @@ class PdfBuilder {
                 $nom['last_processed'] !== '' ? (' | Last populated: ' . $nom['last_processed']) : ''
             )
             : 'Nominations module disabled';
+        $inFlightCnt = (int)($disp['in_flight'] ?? 0);
         $dispStr = sprintf(
-            '%d total dispatches (%d sent, %d simulated, %d failed)%s',
+            '%d total dispatches (%d sent, %d simulated%s, %d failed)%s',
             (int)$disp['total'],
             (int)$disp['sent'],
             (int)$disp['simulated'],
+            $inFlightCnt > 0 ? sprintf(', %d pending confirmation', $inFlightCnt) : '',
             (int)$disp['failed'],
             $disp['last_at'] !== '' ? (' | Last: ' . (string)$disp['last_at']) : ''
         );
@@ -348,9 +390,9 @@ class PdfBuilder {
         } else {
             $logCols = [
                 ['label' => '#',          'w' => 30.0,   'align' => 'R'],
-                ['label' => 'Timestamp',  'w' => 104.0,  'align' => 'L'],
+                ['label' => 'Timestamp',  'w' => 112.0,  'align' => 'L'],
                 ['label' => 'Event',      'w' => 136.0,  'align' => 'L'],
-                ['label' => 'Operational Summary', 'w' => 237.28, 'align' => 'L'],
+                ['label' => 'Operational Summary', 'w' => 229.28, 'align' => 'L'],
             ];
             $logRows = [];
             foreach ($events as $ev) {
@@ -411,7 +453,7 @@ class PdfBuilder {
      */
     private function drawWrappedParagraph(string $text, string $font, float $size, array $rgb): void {
         $contentW = self::PAGE_W - (2 * self::MARGIN_X);
-        $lines = $this->wrapText($text, $size, $contentW);
+        $lines = $this->wrapText($text, $size, $contentW, $font);
         $leading = $size * 1.42;
         foreach ($lines as $line) {
             $this->ensureSpace($leading + 2.0);
@@ -437,9 +479,9 @@ class PdfBuilder {
             $this->drawFilledRect(self::MARGIN_X, $bot, $contentW, $headerH, $headerRgb);
             $cx = self::MARGIN_X;
             foreach ($cols as $c) {
-                $txt = $this->truncateToWidth($c['label'], 8.3, $c['w'] - 10.0);
+                $txt = $this->truncateToWidth($c['label'], 8.3, $c['w'] - 10.0, 'F2');
                 $tx = $c['align'] === 'R'
-                    ? ($cx + $c['w'] - 5.0 - $this->estimateTextWidth($txt, 8.3))
+                    ? ($cx + $c['w'] - 5.0 - $this->estimateTextWidth($txt, 8.3, 'F2'))
                     : ($cx + 5.0);
                 $this->drawText($tx, $bot + 6.5, $txt, 'F2', 8.3, [1.0, 1.0, 1.0]);
                 $cx += $c['w'];
@@ -464,12 +506,12 @@ class PdfBuilder {
             $cx = self::MARGIN_X;
             foreach ($cols as $cIdx => $c) {
                 $val = (string)($r[$cIdx] ?? '');
-                $txt = $this->truncateToWidth($val, 8.5, $c['w'] - 10.0);
                 $isBold = ($cIdx === 1 || str_starts_with($val, 'Elected'));
                 $font = $isBold ? 'F2' : 'F1';
+                $txt = $this->truncateToWidth($val, 8.5, $c['w'] - 10.0, $font);
                 $color = str_starts_with($val, 'Elected') ? [0.08, 0.48, 0.24] : [0.12, 0.16, 0.23];
                 $tx = $c['align'] === 'R'
-                    ? ($cx + $c['w'] - 5.0 - $this->estimateTextWidth($txt, 8.5))
+                    ? ($cx + $c['w'] - 5.0 - $this->estimateTextWidth($txt, 8.5, $font))
                     : ($cx + 5.0);
                 $this->drawText($tx, $bot + 6.0, $txt, $font, 8.5, $color);
                 $cx += $c['w'];
@@ -523,8 +565,8 @@ class PdfBuilder {
     /**
      * @return array<int, string>
      */
-    private function wrapText(string $text, float $fontSize, float $maxWidth): array {
-        $clean = trim(preg_replace('/\s+/', ' ', self::normalizeAsciiText($text)));
+    private function wrapText(string $text, float $fontSize, float $maxWidth, string $font = 'F1'): array {
+        $clean = trim((string)preg_replace('/\s+/u', ' ', $text));
         if ($clean === '') {
             return [];
         }
@@ -532,8 +574,27 @@ class PdfBuilder {
         $lines = [];
         $current = '';
         foreach ($words as $w) {
+            // Break overlong individual words cleanly so they never overflow page margins
+            if ($this->estimateTextWidth($w, $fontSize, $font) > $maxWidth) {
+                if ($current !== '') {
+                    $lines[] = $current;
+                    $current = '';
+                }
+                $chars = preg_split('//u', $w, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+                $chunk = '';
+                foreach ($chars as $ch) {
+                    if ($chunk !== '' && $this->estimateTextWidth($chunk . $ch, $fontSize, $font) > $maxWidth) {
+                        $lines[] = $chunk;
+                        $chunk = $ch;
+                    } else {
+                        $chunk .= $ch;
+                    }
+                }
+                $current = $chunk;
+                continue;
+            }
             $candidate = $current === '' ? $w : ($current . ' ' . $w);
-            if ($this->estimateTextWidth($candidate, $fontSize) <= $maxWidth) {
+            if ($this->estimateTextWidth($candidate, $fontSize, $font) <= $maxWidth) {
                 $current = $candidate;
             } else {
                 if ($current !== '') {
@@ -548,59 +609,67 @@ class PdfBuilder {
         return $lines;
     }
 
-    private function truncateToWidth(string $text, float $fontSize, float $maxWidth): string {
-        $clean = self::normalizeAsciiText($text);
-        if ($this->estimateTextWidth($clean, $fontSize) <= $maxWidth) {
+    private function truncateToWidth(string $text, float $fontSize, float $maxWidth, string $font = 'F1'): string {
+        $clean = trim((string)preg_replace('/\s+/u', ' ', $text));
+        if ($this->estimateTextWidth($clean, $fontSize, $font) <= $maxWidth) {
             return $clean;
         }
-        while (strlen($clean) > 3 && $this->estimateTextWidth($clean . '...', $fontSize) > $maxWidth) {
-            $clean = substr($clean, 0, -1);
+        $ellipsis = '...';
+        while (mb_strlen($clean, 'UTF-8') > 1 && $this->estimateTextWidth($clean . $ellipsis, $fontSize, $font) > $maxWidth) {
+            $clean = mb_substr($clean, 0, mb_strlen($clean, 'UTF-8') - 1, 'UTF-8');
         }
-        return rtrim($clean) . '...';
+        return rtrim($clean) . $ellipsis;
     }
 
-    private function estimateTextWidth(string $text, float $fontSize): float {
-        $ascii = self::normalizeAsciiText($text);
-        $units = 0.0;
-        $len = strlen($ascii);
+    public static function measureTextWidth(string $text, float $fontSize, string $font = 'F1'): float {
+        $winBytes = self::encodeWinAnsiBytes($text);
+        $table = ($font === 'F2') ? self::HELVETICA_BOLD_WIDTHS : self::HELVETICA_WIDTHS;
+        $totalThousandths = 0;
+        $len = strlen($winBytes);
         for ($i = 0; $i < $len; $i++) {
-            $ch = $ascii[$i];
-            if ($ch === 'i' || $ch === 'l' || $ch === 'I' || $ch === '.' || $ch === ',' || $ch === ':' || $ch === ' ') {
-                $units += 0.28;
-            } elseif ($ch === 'm' || $ch === 'w' || $ch === 'M' || $ch === 'W') {
-                $units += 0.78;
-            } elseif ($ch >= 'A' && $ch <= 'Z') {
-                $units += 0.64;
-            } else {
-                $units += 0.52;
-            }
+            $idx = ord($winBytes[$i]) - 0x20;
+            $totalThousandths += ($idx >= 0 && $idx < 224) ? $table[$idx] : 556;
         }
-        return $units * $fontSize;
+        return ($totalThousandths / 1000.0) * $fontSize;
     }
 
-    private static function normalizeAsciiText(string $text): string {
-        $map = [
-            "\xE2\x80\x94" => ' - ', // em-dash
-            "\xE2\x80\x93" => '-',   // en-dash
-            "\xE2\x80\x98" => "'",
-            "\xE2\x80\x99" => "'",
-            "\xE2\x80\x9C" => '"',
-            "\xE2\x80\x9D" => '"',
-            "\xE2\x80\xA2" => '*',
-            "\xE2\x80\xA6" => '...',
-            "\xC2\xA0"     => ' ',
-        ];
-        $text = strtr($text, $map);
-        $conv = @iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text);
-        if (is_string($conv) && $conv !== '') {
-            $text = $conv;
+    private function estimateTextWidth(string $text, float $fontSize, string $font = 'F1'): float {
+        return self::measureTextWidth($text, $fontSize, $font);
+    }
+
+    /**
+     * Encode UTF-8 text into PDF WinAnsiEncoding (Windows-1252) bytes, preserving accented Latin-1
+     * names (e.g. José, Élodie, François) and typographic dashes/quotes natively.
+     */
+    private static function encodeWinAnsiBytes(string $text): string {
+        $text = str_replace("\xC2\xA0", ' ', $text);
+        $conv = @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $text);
+        if (!is_string($conv) || ($conv === '' && $text !== '')) {
+            $conv = @iconv('UTF-8', 'ISO-8859-1//IGNORE', $text);
         }
-        return (string)preg_replace('/[^\x20-\x7E]/', '', $text);
+        if (!is_string($conv)) {
+            $conv = $text;
+        }
+        // Strip disallowed C0 control bytes while keeping printable ASCII (0x20-0x7E) & WinAnsi (0x80-0xFF)
+        return (string)preg_replace('/[\x00-\x1F\x7F]/', '', $conv);
     }
 
     private static function escapePdfText(string $text): string {
-        $ascii = self::normalizeAsciiText($text);
-        return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $ascii);
+        $winBytes = self::encodeWinAnsiBytes($text);
+        $out = '';
+        $len = strlen($winBytes);
+        for ($i = 0; $i < $len; $i++) {
+            $c = $winBytes[$i];
+            $o = ord($c);
+            if ($c === '\\' || $c === '(' || $c === ')') {
+                $out .= '\\' . $c;
+            } elseif ($o >= 0x80) {
+                $out .= sprintf('\\%03o', $o);
+            } else {
+                $out .= $c;
+            }
+        }
+        return $out;
     }
 
     /**
@@ -624,10 +693,11 @@ class PdfBuilder {
         $contentW = self::PAGE_W - (2 * self::MARGIN_X);
 
         // Stamp clean footers with Page X of Y on every page
+        $safeFooter = $this->truncateToWidth($this->footerTitle, 7.6, $contentW - 84.0);
         for ($i = 0; $i < $totalPages; $i++) {
             $this->currentPage = $i;
             $this->drawLine(self::MARGIN_X, 38.0, self::MARGIN_X + $contentW, 38.0, [0.85, 0.88, 0.92], 0.5);
-            $this->drawText(self::MARGIN_X, 26.0, $this->footerTitle, 'F1', 7.6, [0.42, 0.47, 0.55]);
+            $this->drawText(self::MARGIN_X, 26.0, $safeFooter, 'F1', 7.6, [0.42, 0.47, 0.55]);
             $pageLbl = sprintf('Page %d of %d', $i + 1, $totalPages);
             $px = self::PAGE_W - self::MARGIN_X - $this->estimateTextWidth($pageLbl, 7.6);
             $this->drawText($px, 26.0, $pageLbl, 'F1', 7.6, [0.42, 0.47, 0.55]);
@@ -637,9 +707,9 @@ class PdfBuilder {
         // 1 = Catalog, 2 = Pages, 3 = F1 (Helvetica), 4 = F2 (Helvetica-Bold), 5 = F3 (Helvetica-Oblique)
         // 6.. = alternating Page obj and Content stream obj
         $objects = [];
-        $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
-        $objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
-        $objects[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>';
+        $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+        $objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+        $objects[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>';
 
         $pageRefs = [];
         $nextId = 6;

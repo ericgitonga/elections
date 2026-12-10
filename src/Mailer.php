@@ -48,8 +48,12 @@ class Mailer {
         };
     }
 
+    public static function stripHeaderControls(string $value): string {
+        return trim((string)preg_replace('/[\r\n\x00-\x1F\x7F]+/', ' ', $value));
+    }
+
     public static function sanitizeHeaderValue(string $value): string {
-        return trim(preg_replace('/[\r\n<>",;]+/', ' ', $value));
+        return trim((string)preg_replace('/[\r\n\x00-\x1F\x7F<>",;]+/', ' ', $value));
     }
 
     /**
@@ -174,9 +178,20 @@ HTML;
             ];
         }
 
-        $fromEmail = trim((string)ee_cfg('MAIL_FROM_EMAIL', (string)ee_cfg('SMTP_USER', 'elections@ericgitonga.com')));
-        $fromName = self::sanitizeHeaderValue($tenant->orgName . ' Elections');
-        $fromHeader = "{$fromName} <{$fromEmail}>";
+        $fromEmail = self::resolveValidatedFromEmail();
+        if ($fromEmail === null) {
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => $mode,
+                'message'   => 'Configured MAIL_FROM_EMAIL is invalid or contains disallowed header characters.',
+                'preview'   => $email,
+            ];
+        }
+        $fromName = self::stripHeaderControls($tenant->orgName . ' Elections');
+        $fromHeader = self::formatAddressHeader($fromName, $fromEmail);
+        $plainFromHeader = self::sanitizeHeaderValue($fromName) . " <{$fromEmail}>";
+        $encodedSubject = self::encodeMimeHeader(self::stripHeaderControls($email['subject']));
 
         if ($mode === 'smtp') {
             $smtpHost = trim((string)ee_cfg('SMTP_HOST', 'smtp.gmail.com'));
@@ -191,7 +206,7 @@ HTML;
                 $fromEmail,
                 $fromName,
                 $to,
-                self::sanitizeHeaderValue($email['subject']),
+                self::stripHeaderControls($email['subject']),
                 $email['text'],
                 $email['html']
             );
@@ -216,7 +231,7 @@ HTML;
         if ($mode === 'resend') {
             $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
             $payload = json_encode([
-                'from'    => $fromHeader,
+                'from'    => $plainFromHeader,
                 'to'      => [$to],
                 'subject' => self::sanitizeHeaderValue($email['subject']),
                 'html'    => $email['html'],
@@ -259,7 +274,7 @@ HTML;
                 'Content-Type: text/plain; charset=UTF-8',
                 'From: ' . $fromHeader,
             ];
-            $sent = @mail($to, self::sanitizeHeaderValue($email['subject']), $email['text'], implode("\r\n", $headers));
+            $sent = @mail($to, $encodedSubject, $email['text'], implode("\r\n", $headers));
             return [
                 'ok'        => $sent,
                 'status'    => $sent ? 'sent' : 'failed',
@@ -384,9 +399,20 @@ HTML;
             ];
         }
 
-        $fromEmail = trim((string)ee_cfg('MAIL_FROM_EMAIL', (string)ee_cfg('SMTP_USER', 'elections@ericgitonga.com')));
-        $fromName = self::sanitizeHeaderValue($tenant->orgName . ' Electoral Committee');
-        $fromHeader = "{$fromName} <{$fromEmail}>";
+        $fromEmail = self::resolveValidatedFromEmail();
+        if ($fromEmail === null) {
+            return [
+                'ok'        => false,
+                'status'    => 'failed',
+                'transport' => $mode,
+                'message'   => 'Configured MAIL_FROM_EMAIL is invalid or contains disallowed header characters.',
+                'preview'   => $email,
+            ];
+        }
+        $fromName = self::stripHeaderControls($tenant->orgName . ' Electoral Committee');
+        $fromHeader = self::formatAddressHeader($fromName, $fromEmail);
+        $plainFromHeader = self::sanitizeHeaderValue($fromName) . " <{$fromEmail}>";
+        $encodedSubject = self::encodeMimeHeader(self::stripHeaderControls($email['subject']));
 
         if ($mode === 'smtp') {
             $err = self::sendViaSmtp(
@@ -397,7 +423,7 @@ HTML;
                 $fromEmail,
                 $fromName,
                 $to,
-                self::sanitizeHeaderValue($email['subject']),
+                self::stripHeaderControls($email['subject']),
                 $email['text'],
                 $email['html']
             );
@@ -413,7 +439,7 @@ HTML;
         if ($mode === 'resend') {
             $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
             $payload = json_encode([
-                'from'    => $fromHeader,
+                'from'    => $plainFromHeader,
                 'to'      => [$to],
                 'subject' => self::sanitizeHeaderValue($email['subject']),
                 'html'    => $email['html'],
@@ -448,7 +474,7 @@ HTML;
                 'Content-Type: text/plain; charset=UTF-8',
                 'From: ' . $fromHeader,
             ];
-            $sent = @mail($to, self::sanitizeHeaderValue($email['subject']), $email['text'], implode("\r\n", $headers));
+            $sent = @mail($to, $encodedSubject, $email['text'], implode("\r\n", $headers));
             return [
                 'ok'        => $sent,
                 'status'    => $sent ? 'sent' : 'failed',
@@ -468,6 +494,90 @@ HTML;
     }
 
     /**
+     * Strictly validate configured sender address as a single RFC mailbox with zero CR/LF or control characters.
+     */
+    public static function resolveValidatedFromEmail(): ?string {
+        $raw = (string)ee_cfg('MAIL_FROM_EMAIL', (string)ee_cfg('SMTP_USER', 'elections@ericgitonga.com'));
+        if (preg_match('/[\r\n\x00-\x1F\x7F<>,;]/', $raw)) {
+            return null;
+        }
+        $clean = trim($raw);
+        if ($clean === '' || !filter_var($clean, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        return $clean;
+    }
+
+    /**
+     * RFC 2047 UTF-8 Base64 header encoder with <=76-char line budget (including header field-name prefix)
+     * and CRLF+SP folding.
+     */
+    public static function encodeMimeHeader(string $value, int $headerPrefixLen = 9, bool $forceEncode = false): string {
+        $value = self::stripHeaderControls($value);
+        if ($value === '') {
+            return '';
+        }
+        $prefixLen = max(0, min(32, $headerPrefixLen));
+        if (!$forceEncode && preg_match('/^[\x20-\x7E]+$/', $value) && ($prefixLen + strlen($value)) <= 76) {
+            return $value;
+        }
+        // RFC 2047 encoded-word overhead: "=?UTF-8?B?" (10) + "?=" (2) = 12 chars
+        $firstLineMaxBytes = max(12, (int)floor((76 - $prefixLen - 12) / 4) * 3);
+        $contLineMaxBytes = max(12, (int)floor((76 - 1 - 12) / 4) * 3);
+        $words = [];
+        $buf = '';
+        $chars = preg_split('//u', $value, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($chars as $ch) {
+            $limit = empty($words) ? $firstLineMaxBytes : $contLineMaxBytes;
+            if (strlen($buf . $ch) > $limit) {
+                $words[] = '=?UTF-8?B?' . base64_encode($buf) . '?=';
+                $buf = $ch;
+            } else {
+                $buf .= $ch;
+            }
+        }
+        if ($buf !== '') {
+            $words[] = '=?UTF-8?B?' . base64_encode($buf) . '?=';
+        }
+        return implode("\r\n ", $words);
+    }
+
+    /**
+     * Format a safe RFC 5322 From/To display-name + angle-addr header, quoting ASCII specials
+     * and folding lines to remain strictly within RFC 2047/5322 76-character limits.
+     */
+    public static function formatAddressHeader(string $displayName, string $mailbox): string {
+        $cleanName = self::stripHeaderControls($displayName);
+        $addrSpec = "<{$mailbox}>";
+        if ($cleanName === '') {
+            return $addrSpec;
+        }
+        $isAscii = (bool)preg_match('/^[\x20-\x7E]+$/', $cleanName);
+        $hasSpecials = $isAscii && (bool)preg_match('/[()<>@,;:\\\\".\[\]]/', $cleanName);
+        if ($isAscii) {
+            $formattedName = $hasSpecials
+                ? ('"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $cleanName) . '"')
+                : $cleanName;
+            // Account for "From: " (6 chars) on line 1 so every line stays strictly <= 76 chars
+            if ((6 + strlen($formattedName) + 1 + strlen($addrSpec)) <= 76) {
+                return "{$formattedName} {$addrSpec}";
+            }
+            if ((6 + strlen($formattedName)) <= 76) {
+                return "{$formattedName}\r\n {$addrSpec}";
+            }
+        }
+        // Force RFC 2047 encoding when ASCII display name contained specials so required quotes are never dropped
+        $encoded = self::encodeMimeHeader($cleanName, 6, $hasSpecials);
+        $parts = explode("\r\n ", $encoded);
+        $lastLineLen = strlen((string)end($parts));
+        $prefixPad = count($parts) === 1 ? 6 : 1;
+        if (($prefixPad + $lastLineLen + 1 + strlen($addrSpec)) <= 76) {
+            return "{$encoded} {$addrSpec}";
+        }
+        return "{$encoded}\r\n {$addrSpec}";
+    }
+
+    /**
      * Minimal, zero-dependency RFC 5321 SMTP client supporting STARTTLS (587) & implicit TLS (465) + AUTH LOGIN.
      * Returns null on success or an error string on failure.
      */
@@ -483,6 +593,12 @@ HTML;
         string $textBody,
         string $htmlBody
     ): ?string {
+        if (preg_match('/[\r\n\x00-\x1F\x7F<>]/', $fromEmail) || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
+            return 'Invalid sender email address.';
+        }
+        if (preg_match('/[\r\n\x00-\x1F\x7F<>]/', $toEmail) || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+            return 'Invalid recipient email address.';
+        }
         $useImplicitTls = ($port === 465);
         $remote = ($useImplicitTls ? 'ssl://' : 'tcp://') . $host . ':' . $port;
         $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
@@ -536,9 +652,10 @@ HTML;
             if ($e = $cmd($sock, 'DATA', [354])) return $e;
 
             $boundary = 'ee_alt_' . bin2hex(random_bytes(8));
-            $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+            $encodedSubject = self::encodeMimeHeader($subject, 9);
+            $encodedFrom = self::formatAddressHeader($fromName, $fromEmail);
             $mime = implode("\r\n", [
-                "From: {$fromName} <{$fromEmail}>",
+                "From: {$encodedFrom}",
                 "To: <{$toEmail}>",
                 "Subject: {$encodedSubject}",
                 'Date: ' . date('r'),

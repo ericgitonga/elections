@@ -17,15 +17,17 @@ $pageSubtitle = $pageSubtitle ?? ($isPractice ?? false ? ($tenant->tagline . ' â
 $showHeaderNav = $showHeaderNav ?? true;
 $showRoHeaderBtn = $showRoHeaderBtn ?? false;
 $isPracticeFlag = !empty($isPractice);
+$sessKey = $tenant->sessionKey();
 $isCommitteeOrAdmin = (
-    (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false)
+    ee_is_ro_session($sessKey)
     || ee_is_super_admin_session()
 );
+$isTenantOperator = $tenant->isDemo || ee_is_tenant_operator_session($tenant);
 $themeVars = $tenant->cssThemeVariables();
-$demoResetCsrf = ($tenant->isDemo || $tenant->isSandbox()) ? ee_csrf_token($tenant->tenantId, 'demo_reset_csrf') : '';
-$demoFlash = ($tenant->isDemo || $tenant->isSandbox()) ? ee_session_get($tenant->tenantId, 'demo_flash', '') : '';
+$demoResetCsrf = ($tenant->isDemo || ($tenant->isSandbox() && $isTenantOperator)) ? ee_csrf_token($sessKey, 'demo_reset_csrf') : '';
+$demoFlash = ($tenant->isDemo || $tenant->isSandbox()) ? ee_session_get($sessKey, 'demo_flash', '') : '';
 if ($demoFlash !== '') {
-    ee_session_unset($tenant->tenantId, 'demo_flash');
+    ee_session_unset($sessKey, 'demo_flash');
 }
 ?>
 <!DOCTYPE html>
@@ -91,10 +93,12 @@ if ($demoFlash !== '') {
                 <a href="<?= htmlspecialchars($tenant->url('results#portal-review')) ?>" class="demo-action-btn">RO &amp; Review</a>
             <?php endif; ?>
             <a href="/setup" class="demo-action-btn">Submit Proof of Payment</a>
+            <?php if ($isTenantOperator): ?>
             <form method="POST" action="<?= htmlspecialchars($tenant->url('demo-reset')) ?>" style="display:inline;margin:0;">
                 <input type="hidden" name="demo_reset_csrf" value="<?= htmlspecialchars($demoResetCsrf) ?>">
                 <button type="submit" class="demo-action-btn">&#8635; Reset Sandbox</button>
             </form>
+            <?php endif; ?>
         </div>
     </div>
 </div>
@@ -134,7 +138,7 @@ if ($demoFlash !== '') {
                 <img src="<?= htmlspecialchars($tenant->logoUrl) ?>" alt="<?= htmlspecialchars($tenant->orgName) ?> logo">
             </div>
         <?php else: ?>
-            <div class="crest-icon"><?= $tenant->crestIcon ?></div>
+            <div class="crest-icon"><?= htmlspecialchars($tenant->crestIcon) ?></div>
         <?php endif; ?>
         <h1 class="site-title"><?= htmlspecialchars($tenant->orgName) ?></h1>
         <p class="site-subtitle"><?= htmlspecialchars($pageSubtitle) ?></p>

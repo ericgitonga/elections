@@ -32,19 +32,40 @@ $authError = '';
 $authSuccess = '';
 $activeAuthTab = 'admin';
 
+$clearSetupSession = static function (): void {
+    ee_session_unset(
+        '__platform__',
+        'setup_authenticated',
+        'setup_role',
+        'setup_user_id',
+        'setup_user_email',
+        'setup_user_name',
+        'setup_session_version',
+        'setup_auth_at',
+        'setup_last_activity',
+        'setup_csrf',
+        'last_created_tenant',
+        'last_dispatch_rows',
+        'last_dispatch_slug',
+        'setup_flash_ok',
+        'setup_flash_err'
+    );
+};
+
 // Enforce session idle & absolute timeouts
 if (ee_session_get('__platform__', 'setup_authenticated', false)) {
     $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
     $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
     if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
-        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        $clearSetupSession();
         $authError = 'Your session expired due to inactivity. Please sign in again.';
     } else {
         ee_session_set('__platform__', 'setup_last_activity', $now);
     }
 }
 
-$establishSession = static function (string $role, ?int $userId, string $email, string $name) use ($now): void {
+$establishSession = static function (string $role, ?int $userId, string $email, string $name, int $sessionVersion = 1) use ($now, $clearSetupSession): void {
+    $clearSetupSession();
     if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
         session_regenerate_id(true);
     }
@@ -53,6 +74,7 @@ $establishSession = static function (string $role, ?int $userId, string $email, 
     ee_session_set('__platform__', 'setup_user_id', $userId);
     ee_session_set('__platform__', 'setup_user_email', $email);
     ee_session_set('__platform__', 'setup_user_name', $name);
+    ee_session_set('__platform__', 'setup_session_version', $sessionVersion);
     ee_session_set('__platform__', 'setup_auth_at', $now);
     ee_session_set('__platform__', 'setup_last_activity', $now);
     ee_session_set('__platform__', 'setup_csrf', bin2hex(random_bytes(24)));
@@ -117,7 +139,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
             if ($check['ok']) {
                 VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
                 $u = $check['user'];
-                $establishSession('client', (int)$u['id'], (string)$u['email'], (string)$u['full_name']);
+                $establishSession('client', (int)$u['id'], (string)$u['email'], (string)$u['full_name'], (int)($u['session_version'] ?? 1));
             } elseif ($check['reason'] === 'pending') {
                 VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
                 $authError = 'Your organizer account is pending administrator approval. You will be able to sign in once approved.';
@@ -170,35 +192,23 @@ $currentUserId = ($currentUserId !== null && $currentUserId !== '') ? (int)$curr
 $currentUserEmail = (string)ee_session_get('__platform__', 'setup_user_email', '');
 $currentUserName = (string)ee_session_get('__platform__', 'setup_user_name', '');
 
-// If a client user was suspended while signed in, immediately terminate their session
+// If a client user was suspended or had their password reset while signed in, immediately terminate their session
 if ($isAuthenticated && !$isSuperAdmin && $currentUserId !== null) {
     $freshUser = PlatformAuth::getUserById($currentUserId);
-    if (!$freshUser || $freshUser['status'] !== 'approved') {
-        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+    $sessVer = (int)ee_session_get('__platform__', 'setup_session_version', 0);
+    if (!$freshUser || $freshUser['status'] !== 'approved' || (int)($freshUser['session_version'] ?? 1) !== $sessVer) {
+        $clearSetupSession();
         $isAuthenticated = false;
-        $authError = 'Your organizer account access is no longer active.';
+        $authError = 'Your organizer session is no longer valid (account status or password changed). Please sign in again.';
     }
 }
 
 $setupCsrf = ee_csrf_token('__platform__', 'setup_csrf');
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
-$lastCreated = ee_session_get('__platform__', 'last_created_tenant', null);
-if (
-    !is_array($lastCreated)
-    || empty($lastCreated['slug'])
-    || !TenantManager::tenantExists((string)$lastCreated['slug'])
-) {
-    $lastCreated = null;
-    ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
-}
 ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err');
 
-$scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
-$host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
-    ? $_SERVER['HTTP_HOST']
-    : 'elections.ericgitonga.com';
-$portalOrigin = $scheme . '://' . $host;
+$portalOrigin = ee_canonical_base_url();
 
 $canManageTenant = static function (TenantConfig $t) use ($isSuperAdmin, $currentUserId): bool {
     if ($isSuperAdmin) {
@@ -206,6 +216,23 @@ $canManageTenant = static function (TenantConfig $t) use ($isSuperAdmin, $curren
     }
     return $currentUserId !== null && $t->ownerUserId === $currentUserId;
 };
+
+$lastCreated = ee_session_get('__platform__', 'last_created_tenant', null);
+$lastCreatedValid = false;
+if ($isAuthenticated && is_array($lastCreated) && !empty($lastCreated['slug']) && !empty($lastCreated['instanceId'])) {
+    $liveCreated = TenantManager::loadTenant((string)$lastCreated['slug']);
+    if (
+        $liveCreated !== null
+        && $canManageTenant($liveCreated)
+        && hash_equals($liveCreated->instanceId, (string)$lastCreated['instanceId'])
+    ) {
+        $lastCreatedValid = true;
+    }
+}
+if (!$lastCreatedValid) {
+    $lastCreated = null;
+    ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
+}
 
 // Authenticated GET Downloads (Dispatch CSV, Standalone ZIP, Payment Receipt)
 if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])) {
@@ -221,13 +248,12 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
             exit('Voter Dispatch CSV is locked while this organization is in Unpaid Sandbox mode. Submit proof of payment to activate.');
         }
 
-        // Rebuild deterministically (or fall back to session cache if seed_voters absent)
-        $dispatchRows = TenantManager::rebuildDispatchRows($tenantObj, $portalOrigin);
-        if (empty($dispatchRows)) {
-            $sessRows = ee_session_get('__platform__', 'last_dispatch_rows', []);
-            if (is_array($sessRows) && ee_session_get('__platform__', 'last_dispatch_slug', '') === $slug) {
-                $dispatchRows = $sessRows;
-            }
+        // Rebuild deterministically under the shared tenant lock (re-verifies instance, ownership, billing & DB voters)
+        try {
+            $dispatchRows = TenantManager::rebuildDispatchRows($tenantObj, $portalOrigin, $isSuperAdmin ? null : $currentUserId);
+        } catch (\Throwable $dispErr) {
+            http_response_code(403);
+            exit($dispErr->getMessage());
         }
         if (empty($dispatchRows)) {
             http_response_code(404);
@@ -237,7 +263,7 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
         header('Content-Type: text/csv; charset=utf-8');
         header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $slug) . '_voter_dispatch_' . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
-        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c));
+        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c), ',', '"', '', "\r\n");
         $writeRow(['Member Name', 'Email', 'Telephone', 'Group', 'Voting Eligible', 'Access Code', 'Personal Voting Link']);
         foreach ($dispatchRows as $r) {
             $writeRow([
@@ -266,7 +292,12 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
             exit('Standalone deployment ZIP is locked until payment is verified.');
         }
         try {
-            $zipPath = TenantManager::buildStandaloneExportZip($slug, $isSuperAdmin);
+            $zipPath = TenantManager::buildStandaloneExportZip(
+                $slug,
+                $isSuperAdmin,
+                $tenantObj->instanceId,
+                $isSuperAdmin ? null : $currentUserId
+            );
             header('Content-Type: application/zip');
             header('Content-Disposition: attachment; filename="' . $slug . '-standalone-pack.zip"');
             header('Content-Length: ' . (string)filesize($zipPath));
@@ -301,7 +332,8 @@ if ($isAuthenticated && isset($_GET['download']) && is_string($_GET['download'])
         header('Content-Type: ' . ($mimeMap[$ext] ?? 'application/octet-stream'));
         header('Content-Length: ' . (string)filesize($full));
         header('X-Content-Type-Options: nosniff');
-        header('Content-Disposition: inline; filename="' . basename($full) . '"');
+        header('Content-Security-Policy: sandbox');
+        header('Content-Disposition: ' . ($ext === 'pdf' ? 'attachment' : 'inline') . '; filename="' . basename($full) . '"');
         readfile($full);
         exit;
     }
@@ -367,13 +399,17 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             } elseif ($act === 'set_user_status') {
                 $uid = (int)($_POST['user_id'] ?? 0);
                 $st = (string)($_POST['status'] ?? '');
-                PlatformAuth::setUserStatus($uid, $st);
+                if (!PlatformAuth::setUserStatus($uid, $st)) {
+                    throw new \InvalidArgumentException('Organizer account not found; status was not changed.');
+                }
                 ee_session_set('__platform__', 'setup_flash_ok', "Organizer account status updated to '{$st}'.");
             } elseif ($act === 'reset_user_password') {
                 $uid = (int)($_POST['user_id'] ?? 0);
                 $newPw = (string)($_POST['new_password'] ?? '');
-                PlatformAuth::resetUserPassword($uid, $newPw);
-                ee_session_set('__platform__', 'setup_flash_ok', 'Organizer password updated successfully.');
+                if (!PlatformAuth::resetUserPassword($uid, $newPw)) {
+                    throw new \InvalidArgumentException('Organizer account not found; password was not changed.');
+                }
+                ee_session_set('__platform__', 'setup_flash_ok', 'Organizer password updated successfully (prior sessions revoked).');
             } elseif ($act === 'review_payment') {
                 $pid = (int)($_POST['payment_id'] ?? 0);
                 $decision = (string)($_POST['decision'] ?? '');
@@ -413,14 +449,17 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             ) {
                 throw new \InvalidArgumentException('Please choose a valid PDF, DOCX, or TXT constitution / election rules file to upload.');
             }
-            $stored = TenantManager::storeGoverningDocument(
-                (string)$_FILES['governing_doc']['tmp_name'],
-                $slug,
-                (string)($_FILES['governing_doc']['name'] ?? '')
-            );
             $ruleTitle = trim((string)($_POST['governing_rule'] ?? ''));
-            TenantManager::updateGoverningDocument($slug, $stored['url'], $stored['name'], $ruleTitle !== '' ? $ruleTitle : null);
-            ee_session_set('__platform__', 'setup_flash_ok', "Constitution / election rules document '{$stored['name']}' attached to {$tenantObj->orgName}.");
+            $docRes = TenantManager::uploadAndAttachGoverningDocument(
+                $slug,
+                (string)$_FILES['governing_doc']['tmp_name'],
+                (string)($_FILES['governing_doc']['name'] ?? ''),
+                $ruleTitle !== '' ? $ruleTitle : null,
+                $tenantObj->instanceId,
+                $isSuperAdmin ? null : $currentUserId
+            );
+            $stored = $docRes['stored'];
+            ee_session_set('__platform__', 'setup_flash_ok', "Constitution / election rules document '{$stored['name']}' attached to {$docRes['tenant']->orgName}.");
             header('Location: /setup', true, 303);
             exit;
         }
@@ -434,7 +473,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 throw new \RuntimeException('You do not have permission to modify the voter roll for that organization.');
             }
             $csvLines = trim((string)($_POST['voter_csv_text'] ?? ''));
-            $addedRes = TenantManager::addVotersToTenant($slug, $csvLines, $portalOrigin);
+            $addedRes = TenantManager::addVotersToTenant(
+                $slug,
+                $csvLines,
+                $portalOrigin,
+                $tenantObj->instanceId,
+                $isSuperAdmin ? null : $currentUserId
+            );
             $msg = sprintf(
                 'Added %d accredited voter%s to %s (total roll: %d).',
                 $addedRes['added'],
@@ -460,7 +505,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             }
             $resetTest = !isset($_POST['reset_test_data']) || $_POST['reset_test_data'] !== '0';
             $actor = $isSuperAdmin ? 'Platform Administrator' : ($currentUserName . ' (' . $currentUserEmail . ')');
-            TenantManager::finalizeTenantDesign($slug, $actor, $resetTest);
+            TenantManager::finalizeTenantDesign(
+                $slug,
+                $actor,
+                $resetTest,
+                $tenantObj->instanceId,
+                $isSuperAdmin ? null : $currentUserId
+            );
             ee_session_set('__platform__', 'setup_flash_ok', "Design confirmed and baked in stone for {$tenantObj->orgName}. Pre-election edits are now permanently locked.");
             header('Location: /setup', true, 303);
             exit;
@@ -478,22 +529,45 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 throw new \InvalidArgumentException('This organization is already active for live elections.');
             }
 
+            // Validate required payment fields BEFORE writing any uploaded receipt file to disk
+            $txRefRaw = strtoupper(trim((string)($_POST['transaction_ref'] ?? '')));
+            $amtRaw = trim((string)($_POST['amount_kes'] ?? ''));
+            $payerRaw = trim((string)($_POST['payer_name'] ?? $currentUserName));
+            if (strlen($txRefRaw) < 4 || strlen($txRefRaw) > 80) {
+                throw new \InvalidArgumentException('Please enter a valid transaction / M-Pesa reference code.');
+            }
+            if ($amtRaw === '' || $payerRaw === '') {
+                throw new \InvalidArgumentException('Amount paid and payer name are required.');
+            }
+
             $receiptFile = null;
             if (isset($_FILES['payment_receipt']) && is_array($_FILES['payment_receipt']) && ($_FILES['payment_receipt']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
                 $receiptFile = PlatformAuth::storePaymentProofFile((string)$_FILES['payment_receipt']['tmp_name'], $slug);
             }
 
-            PlatformAuth::submitPaymentProof(
-                $slug,
-                $currentUserId,
-                $currentUserEmail ?: 'admin',
-                (string)($_POST['payment_method'] ?? 'M-Pesa'),
-                (string)($_POST['transaction_ref'] ?? ''),
-                (string)($_POST['amount_kes'] ?? ''),
-                (string)($_POST['payer_name'] ?? $currentUserName),
-                (string)($_POST['payment_notes'] ?? ''),
-                $receiptFile
-            );
+            try {
+                PlatformAuth::submitPaymentProof(
+                    $slug,
+                    $currentUserId,
+                    $currentUserEmail ?: 'admin',
+                    (string)($_POST['payment_method'] ?? 'M-Pesa'),
+                    $txRefRaw,
+                    $amtRaw,
+                    $payerRaw,
+                    (string)($_POST['payment_notes'] ?? ''),
+                    $receiptFile,
+                    $tenantObj->instanceId,
+                    $isSuperAdmin ? null : $currentUserId
+                );
+            } catch (\Throwable $payErr) {
+                if ($receiptFile !== null) {
+                    $proofPath = PlatformAuth::paymentProofsDir() . '/' . basename($receiptFile);
+                    if (is_file($proofPath)) {
+                        @unlink($proofPath);
+                    }
+                }
+                throw $payErr;
+            }
             ee_session_set('__platform__', 'setup_flash_ok', "Proof of payment submitted for {$tenantObj->orgName}. Your portal remains in Sandbox mode until the administrator verifies payment and activates live voting.");
             header('Location: /setup', true, 303);
             exit;
@@ -526,8 +600,11 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $pollsOpenRaw = trim((string)($_POST['polls_open_at'] ?? ''));
             $tzObj = new \DateTimeZone($timezone);
             if ($pollsOpenRaw !== '') {
-                $dt = new \DateTimeImmutable($pollsOpenRaw, $tzObj);
-                $pollsOpenIso = $dt->format('c');
+                $openTsParsed = TenantConfig::parseScheduleTimestamp($pollsOpenRaw, $tzObj);
+                if ($openTsParsed === null) {
+                    throw new \InvalidArgumentException("Invalid Polls Opening date/time: '{$pollsOpenRaw}'.");
+                }
+                $pollsOpenIso = (new \DateTimeImmutable('@' . $openTsParsed))->setTimezone($tzObj)->format('c');
             } else {
                 $pollsOpenIso = (new \DateTimeImmutable('+1 hour', $tzObj))->format('c');
             }
@@ -540,13 +617,16 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $pollsCloseIso = '';
             $openCheckTsW = strtotime($pollsOpenIso);
             if ($pollsCloseRaw !== '') {
-                $cDt = new \DateTimeImmutable($pollsCloseRaw, $tzObj);
-                if ($openCheckTsW !== false && $cDt->getTimestamp() <= $openCheckTsW) {
+                $closeTsParsed = TenantConfig::parseScheduleTimestamp($pollsCloseRaw, $tzObj);
+                if ($closeTsParsed === null) {
+                    throw new \InvalidArgumentException("Invalid Polls Closing date/time: '{$pollsCloseRaw}'.");
+                }
+                if ($openCheckTsW !== false && $closeTsParsed <= $openCheckTsW) {
                     throw new \InvalidArgumentException('Scheduled Polls Closing time must be later than Polls Opening time.');
                 }
-                $pollsCloseIso = $cDt->format('c');
+                $pollsCloseIso = (new \DateTimeImmutable('@' . $closeTsParsed))->setTimezone($tzObj)->format('c');
                 if ($openCheckTsW !== false) {
-                    $votingWindowHrs = max(1, (int)round(($cDt->getTimestamp() - $openCheckTsW) / 3600));
+                    $votingWindowHrs = max(1, (int)round(($closeTsParsed - $openCheckTsW) / 3600));
                 }
             } elseif ($votingWindowHrs > 0 && $openCheckTsW !== false) {
                 $pollsCloseIso = (new \DateTimeImmutable('@' . ($openCheckTsW + $votingWindowHrs * 3600)))->setTimezone($tzObj)->format('c');
@@ -560,10 +640,14 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $editDeadlineRaw = trim((string)($_POST['edit_deadline_at'] ?? ''));
             $editDeadlineIso = '';
             if ($editDeadlineRaw !== '') {
-                $dDt = new \DateTimeImmutable($editDeadlineRaw, $tzObj);
+                $deadTsParsed = TenantConfig::parseScheduleTimestamp($editDeadlineRaw, $tzObj);
+                if ($deadTsParsed === null) {
+                    throw new \InvalidArgumentException("Invalid Constitutional Modification Deadline date/time: '{$editDeadlineRaw}'.");
+                }
+                $dDt = (new \DateTimeImmutable('@' . $deadTsParsed))->setTimezone($tzObj);
                 $editDeadlineIso = $dDt->format('c');
                 $openCheckTs = strtotime($pollsOpenIso);
-                if ($openCheckTs !== false && $dDt->getTimestamp() > $openCheckTs && $statusOverride !== 'open') {
+                if ($openCheckTs !== false && $deadTsParsed > $openCheckTs && $statusOverride !== 'open') {
                     $openDtLocal = (new \DateTimeImmutable('@' . $openCheckTs))->setTimezone($tzObj);
                     throw new \InvalidArgumentException(sprintf(
                         'Constitutional modification deadline (%s) cannot be later than the scheduled Polls Opening time (%s). Move Polls Opening later, select "Open Immediately Upon Activation", or leave the freeze deadline blank.',
@@ -574,191 +658,231 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             }
             $editDeadlineNote = mb_substr(trim((string)($_POST['edit_deadline_note'] ?? '')), 0, 220);
 
-            $logoUrl = '';
-            if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
-                $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
-            }
+            // Atomically reserve the brand-new slug BEFORE storing ANY tenant-scoped uploads
+            $reservedNewSlug = false;
+            TenantManager::reserveNewTenantSlug($slug);
+            $reservedNewSlug = true;
 
-            $governingDocumentUrl = '';
-            $governingDocumentName = '';
-            if (isset($_FILES['governing_doc']) && is_array($_FILES['governing_doc']) && ($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
-                if (($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-                    throw new \InvalidArgumentException('Constitution / election rules upload failed. Please try again with a file under 10 MB.');
+            try {
+                $logoUrl = '';
+                if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                    $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
                 }
-                $storedDoc = TenantManager::storeGoverningDocument(
-                    (string)$_FILES['governing_doc']['tmp_name'],
-                    $slug,
-                    (string)($_FILES['governing_doc']['name'] ?? '')
-                );
-                $governingDocumentUrl = $storedDoc['url'];
-                $governingDocumentName = $storedDoc['name'];
-            }
 
-            $quorumPreset = trim((string)($_POST['quorum_preset'] ?? '2/3'));
-            $quorumEnabled = ($quorumPreset !== 'none');
-            [$qNum, $qDen] = match ($quorumPreset) {
-                '1/2'   => [1, 2],
-                '1/3'   => [1, 3],
-                '1/4'   => [1, 4],
-                default => [2, 3],
-            };
+                $governingDocumentUrl = '';
+                $governingDocumentName = '';
+                if (isset($_FILES['governing_doc']) && is_array($_FILES['governing_doc']) && ($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                    if (($_FILES['governing_doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                        throw new \InvalidArgumentException('Constitution / election rules upload failed. Please try again with a file under 10 MB.');
+                    }
+                    $storedDoc = TenantManager::storeGoverningDocument(
+                        (string)$_FILES['governing_doc']['tmp_name'],
+                        $slug,
+                        (string)($_FILES['governing_doc']['name'] ?? '')
+                    );
+                    $governingDocumentUrl = $storedDoc['url'];
+                    $governingDocumentName = $storedDoc['name'];
+                }
 
-            $registrarPin = trim((string)($_POST['registrar_pin'] ?? ''));
+                $quorumPreset = trim((string)($_POST['quorum_preset'] ?? '2/3'));
+                $quorumEnabled = ($quorumPreset !== 'none');
+                [$qNum, $qDen] = match ($quorumPreset) {
+                    '1/2'   => [1, 2],
+                    '1/3'   => [1, 3],
+                    '1/4'   => [1, 4],
+                    default => [2, 3],
+                };
 
-            $rawPositions = $_POST['positions'] ?? [];
-            if (!is_array($rawPositions) || empty($rawPositions)) {
-                throw new \InvalidArgumentException('Add at least one election position.');
-            }
-            $positions = [];
-            foreach ($rawPositions as $pIdx => $pData) {
-                if (!is_array($pData)) continue;
-                $pTitle = trim((string)($pData['title'] ?? ''));
-                if ($pTitle === '') continue;
-                $pDesc = trim((string)($pData['description'] ?? ''));
-                $pSeats = max(1, (int)($pData['seats'] ?? 1));
-                $pMin = max(0, (int)($pData['min'] ?? 1));
-                $pMax = max(1, (int)($pData['max'] ?? $pSeats));
+                $registrarPin = trim((string)($_POST['registrar_pin'] ?? ''));
 
-                $cands = [];
-                $rawCands = $pData['candidates'] ?? [];
-                if (is_array($rawCands)) {
-                    foreach ($rawCands as $cIdx => $cData) {
-                        if (!is_array($cData)) continue;
-                        $cName = trim((string)($cData['name'] ?? ''));
-                        if ($cName === '') continue;
-                        $photoUrl = '';
-                        if (
-                            isset($_FILES['positions']['error'][$pIdx]['candidates'][$cIdx]['photo'])
-                            && $_FILES['positions']['error'][$pIdx]['candidates'][$cIdx]['photo'] === UPLOAD_ERR_OK
-                        ) {
-                            $tmpPhoto = (string)$_FILES['positions']['tmp_name'][$pIdx]['candidates'][$cIdx]['photo'];
-                            $photoUrl = TenantManager::storeSanitizedImage($tmpPhoto, $slug, 'cand_' . $pIdx . '_' . $cIdx);
+                $rawPositions = $_POST['positions'] ?? [];
+                if (!is_array($rawPositions) || empty($rawPositions)) {
+                    throw new \InvalidArgumentException('Add at least one election position.');
+                }
+                if (count($rawPositions) > TenantConfig::MAX_POSITIONS) {
+                    throw new \InvalidArgumentException('Too many election positions configured (maximum ' . TenantConfig::MAX_POSITIONS . ').');
+                }
+                $positions = [];
+                $seenNewPosIds = [];
+                $totalSeatsSum = 0;
+                foreach ($rawPositions as $pIdx => $pData) {
+                    if (!is_array($pData)) continue;
+                    $pTitle = trim((string)($pData['title'] ?? ''));
+                    if ($pTitle === '') continue;
+                    $pDesc = trim((string)($pData['description'] ?? ''));
+                    $pSeats = max(1, (int)($pData['seats'] ?? 1));
+                    if ($pSeats > TenantConfig::MAX_SEATS_PER_POSITION) {
+                        throw new \InvalidArgumentException("Position '{$pTitle}' exceeds the maximum of " . TenantConfig::MAX_SEATS_PER_POSITION . ' seats.');
+                    }
+                    $totalSeatsSum += $pSeats;
+                    if ($totalSeatsSum > 150) {
+                        throw new \InvalidArgumentException('Total seats across all positions cannot exceed 150.');
+                    }
+                    $pMin = max(0, (int)($pData['min'] ?? 1));
+                    $pMax = max(1, min(TenantConfig::MAX_SEATS_PER_POSITION, (int)($pData['max'] ?? $pSeats)));
+
+                    $cands = [];
+                    $pendingSetupPhotos = [];
+                    $rawCands = $pData['candidates'] ?? [];
+                    if (is_array($rawCands)) {
+                        foreach ($rawCands as $cIdx => $cData) {
+                            if (!is_array($cData)) continue;
+                            $cName = trim((string)($cData['name'] ?? ''));
+                            if ($cName === '') continue;
+                            if (
+                                isset($_FILES['positions']['error'][$pIdx]['candidates'][$cIdx]['photo'])
+                                && $_FILES['positions']['error'][$pIdx]['candidates'][$cIdx]['photo'] === UPLOAD_ERR_OK
+                            ) {
+                                $pendingSetupPhotos[count($cands)] = [
+                                    'tmp'  => (string)$_FILES['positions']['tmp_name'][$pIdx]['candidates'][$cIdx]['photo'],
+                                    'base' => 'cand_' . $pIdx . '_' . $cIdx,
+                                ];
+                            }
+                            $cands[] = [
+                                'id'        => 'p' . $pIdx . '_c' . $cIdx,
+                                'name'      => $cName,
+                                'subtitle'  => trim((string)($cData['subtitle'] ?? '')),
+                                'manifesto' => trim((string)($cData['manifesto'] ?? '')),
+                                'photoUrl'  => '',
+                            ];
                         }
-                        $cands[] = [
-                            'id'        => 'p' . $pIdx . '_c' . $cIdx,
-                            'name'      => $cName,
-                            'subtitle'  => trim((string)($cData['subtitle'] ?? '')),
-                            'manifesto' => trim((string)($cData['manifesto'] ?? '')),
-                            'photoUrl'  => $photoUrl,
-                        ];
+                    }
+                    // Validate candidate-name uniqueness BEFORE decoding/writing any uploaded candidate photos
+                    if (!empty($cands)) {
+                        TenantConfig::assertUniqueCandidateNames($cands, $pTitle);
+                        foreach ($pendingSetupPhotos as $candArrIdx => $upInfo) {
+                            $cands[$candArrIdx]['photoUrl'] = TenantManager::storeSanitizedImage($upInfo['tmp'], $slug, $upInfo['base']);
+                        }
+                    }
+                    $positions[] = [
+                        'id'            => TenantConfig::canonicalizePositionId($pTitle, (int)$pIdx, $seenNewPosIds),
+                        'title'         => $pTitle,
+                        'description'   => $pDesc,
+                        'seats'         => empty($cands) ? $pSeats : min($pSeats, count($cands)),
+                        'minSelections' => empty($cands) ? min($pMin, $pMax) : min($pMin, count($cands)),
+                        'maxSelections' => empty($cands) ? $pMax : min($pMax, count($cands)),
+                        'candidates'    => $cands,
+                    ];
+                }
+                if (empty($positions)) {
+                    throw new \InvalidArgumentException('Add at least one election position with a title.');
+                }
+
+                $voterCsv = trim((string)($_POST['voter_csv_text'] ?? ''));
+                if (isset($_FILES['voter_csv_file']) && is_array($_FILES['voter_csv_file']) && ($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                    $csvTmpPath = (string)$_FILES['voter_csv_file']['tmp_name'];
+                    if (is_file($csvTmpPath) && filesize($csvTmpPath) > 5 * 1024 * 1024) {
+                        throw new \InvalidArgumentException('Uploaded voter roster CSV exceeds the 5 MB limit.');
+                    }
+                    $uploadedCsv = file_get_contents($csvTmpPath);
+                    if (is_string($uploadedCsv) && trim($uploadedCsv) !== '') {
+                        $voterCsv = trim($uploadedCsv);
                     }
                 }
-                $positions[] = [
-                    'id'            => strtolower(preg_replace('/[^a-z0-9]+/i', '_', $pTitle)),
-                    'title'         => $pTitle,
-                    'description'   => $pDesc,
-                    'seats'         => empty($cands) ? $pSeats : min($pSeats, count($cands)),
-                    'minSelections' => empty($cands) ? min($pMin, $pMax) : min($pMin, count($cands)),
-                    'maxSelections' => empty($cands) ? $pMax : min($pMax, count($cands)),
-                    'candidates'    => $cands,
-                ];
-            }
-            if (empty($positions)) {
-                throw new \InvalidArgumentException('Add at least one election position with a title.');
-            }
-
-            $voterCsv = trim((string)($_POST['voter_csv_text'] ?? ''));
-            if (isset($_FILES['voter_csv_file']) && is_array($_FILES['voter_csv_file']) && ($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
-                $uploadedCsv = file_get_contents((string)$_FILES['voter_csv_file']['tmp_name']);
-                if (is_string($uploadedCsv) && trim($uploadedCsv) !== '') {
-                    $voterCsv = trim($uploadedCsv);
+                if ($voterCsv === '') {
+                    throw new \InvalidArgumentException('Please upload or paste at least one accredited voter row in Step 2.');
                 }
+
+                $configPayload = [
+                    'tenantId'     => $slug,
+                    'isDemo'       => false,
+                    'organization' => [
+                        'name'               => $orgName,
+                        'shortCode'          => $shortCode,
+                        'tagline'            => $tagline,
+                        'electionTitle'      => $electionTitle,
+                        'logoUrl'            => $logoUrl,
+                        'crestIcon'          => "\u{2696}",
+                        'primaryColor'       => $primaryColor,
+                        'accentColor'        => $accentColor,
+                        'timezone'           => $timezone,
+                        'contactLabel'       => $contactLabel,
+                        'registrationNumber' => $regNumber,
+                        'governingRule'         => $governingRule,
+                        'governingDocumentUrl'  => $governingDocumentUrl,
+                        'governingDocumentName' => $governingDocumentName,
+                        'privacyLawName'        => $privacyLaw,
+                        'footerLinks'        => [],
+                    ],
+                    'schedule' => [
+                        'pollsOpenAt'             => $pollsOpenIso,
+                        'pollsCloseAt'            => $pollsCloseIso,
+                        'votingWindowHours'       => $votingWindowHrs,
+                        'tallyRevealDelaySeconds' => $tallyDelayMin * 60,
+                        'statusOverride'          => $statusOverride,
+                    ],
+                    'design' => [
+                        'status'           => 'review',
+                        'finalizedAt'      => '',
+                        'finalizedBy'      => '',
+                        'editDeadlineAt'   => $editDeadlineIso,
+                        'editDeadlineNote' => $editDeadlineNote,
+                    ],
+                    'governance' => [
+                        'electionMode'        => $electionMode,
+                        'quorumEnabled'       => $quorumEnabled,
+                        'quorumNumerator'     => $qNum,
+                        'quorumDenominator'   => $qDen,
+                        'quorumRuleLabel'     => $quorumEnabled
+                            ? ($electionMode === 'standalone' ? "{$qNum}/{$qDen} minimum voter turnout" : "{$qNum}/{$qDen} of accredited voting members")
+                            : 'Disabled',
+                        'allowEarlyVoting'    => !empty($_POST['allow_early_voting']),
+                        'enableRunoffs'       => !empty($_POST['enable_runoffs']),
+                        'allowSelfNomination' => $allowSelfNomIn,
+                        'publicReportMode'    => $publicReportModeIn,
+                    ],
+                    'modules' => [
+                        'nominees'    => !empty($_POST['mod_nominees']),
+                        'nominations' => !empty($_POST['mod_nominations']),
+                        'register'    => !empty($_POST['mod_register']),
+                        'jd'          => !empty($_POST['mod_jd']),
+                        'safeguards'  => !empty($_POST['mod_safeguards']),
+                        'guide'       => !array_key_exists('mod_guide_present', $_POST) || !empty($_POST['mod_guide']),
+                        'practice'    => !empty($_POST['mod_practice']),
+                    ],
+                    'voterGuide' => [
+                        'nominationsWindowLabel' => mb_substr(trim((string)($_POST['guide_nominations_window'] ?? '')), 0, 180),
+                        'customNotices'          => mb_substr(trim((string)($_POST['guide_custom_notices'] ?? '')), 0, 4000),
+                        'supportContactNote'     => mb_substr(trim((string)($_POST['guide_support_contact'] ?? '')), 0, 300),
+                    ],
+                    'positions' => $positions,
+                ];
+
+                // Security Enforcement: Client Organizers ALWAYS start strictly in 'sandbox' (unpaid demo state)
+                $initialBilling = $isSuperAdmin
+                    ? (($_POST['initial_billing_status'] ?? 'active') === 'sandbox' ? 'sandbox' : 'active')
+                    : 'sandbox';
+
+                $result = TenantManager::instantiateTenant(
+                    $configPayload,
+                    $registrarPin,
+                    $voterCsv,
+                    $portalOrigin,
+                    false,
+                    $initialBilling,
+                    $currentUserId,
+                    $currentUserEmail
+                );
+                $reservedNewSlug = false;
+            } catch (\Throwable $createErr) {
+                if ($reservedNewSlug) {
+                    TenantManager::releaseFailedTenantReservation($slug);
+                }
+                throw $createErr;
             }
-            if ($voterCsv === '') {
-                throw new \InvalidArgumentException('Please upload or paste at least one accredited voter row in Step 2.');
-            }
-
-            $configPayload = [
-                'tenantId'     => $slug,
-                'isDemo'       => false,
-                'organization' => [
-                    'name'               => $orgName,
-                    'shortCode'          => $shortCode,
-                    'tagline'            => $tagline,
-                    'electionTitle'      => $electionTitle,
-                    'logoUrl'            => $logoUrl,
-                    'crestIcon'          => '&#9878;',
-                    'primaryColor'       => $primaryColor,
-                    'accentColor'        => $accentColor,
-                    'timezone'           => $timezone,
-                    'contactLabel'       => $contactLabel,
-                    'registrationNumber' => $regNumber,
-                    'governingRule'         => $governingRule,
-                    'governingDocumentUrl'  => $governingDocumentUrl,
-                    'governingDocumentName' => $governingDocumentName,
-                    'privacyLawName'        => $privacyLaw,
-                    'footerLinks'        => [],
-                ],
-                'schedule' => [
-                    'pollsOpenAt'             => $pollsOpenIso,
-                    'pollsCloseAt'            => $pollsCloseIso,
-                    'votingWindowHours'       => $votingWindowHrs,
-                    'tallyRevealDelaySeconds' => $tallyDelayMin * 60,
-                    'statusOverride'          => $statusOverride,
-                ],
-                'design' => [
-                    'status'           => 'review',
-                    'finalizedAt'      => '',
-                    'finalizedBy'      => '',
-                    'editDeadlineAt'   => $editDeadlineIso,
-                    'editDeadlineNote' => $editDeadlineNote,
-                ],
-                'governance' => [
-                    'electionMode'        => $electionMode,
-                    'quorumEnabled'       => $quorumEnabled,
-                    'quorumNumerator'     => $qNum,
-                    'quorumDenominator'   => $qDen,
-                    'quorumRuleLabel'     => $quorumEnabled
-                        ? ($electionMode === 'standalone' ? "{$qNum}/{$qDen} minimum voter turnout" : "{$qNum}/{$qDen} of accredited voting members")
-                        : 'Disabled',
-                    'allowEarlyVoting'    => !empty($_POST['allow_early_voting']),
-                    'enableRunoffs'       => !empty($_POST['enable_runoffs']),
-                    'allowSelfNomination' => $allowSelfNomIn,
-                    'publicReportMode'    => $publicReportModeIn,
-                ],
-                'modules' => [
-                    'nominees'    => !empty($_POST['mod_nominees']),
-                    'nominations' => !empty($_POST['mod_nominations']),
-                    'register'    => !empty($_POST['mod_register']),
-                    'jd'          => !empty($_POST['mod_jd']),
-                    'safeguards'  => !empty($_POST['mod_safeguards']),
-                    'guide'       => !array_key_exists('mod_guide_present', $_POST) || !empty($_POST['mod_guide']),
-                    'practice'    => !empty($_POST['mod_practice']),
-                ],
-                'voterGuide' => [
-                    'nominationsWindowLabel' => mb_substr(trim((string)($_POST['guide_nominations_window'] ?? '')), 0, 180),
-                    'customNotices'          => mb_substr(trim((string)($_POST['guide_custom_notices'] ?? '')), 0, 4000),
-                    'supportContactNote'     => mb_substr(trim((string)($_POST['guide_support_contact'] ?? '')), 0, 300),
-                ],
-                'positions' => $positions,
-            ];
-
-            // Security Enforcement: Client Organizers ALWAYS start strictly in 'sandbox' (unpaid demo state)
-            $initialBilling = $isSuperAdmin
-                ? (($_POST['initial_billing_status'] ?? 'active') === 'sandbox' ? 'sandbox' : 'active')
-                : 'sandbox';
-
-            $result = TenantManager::instantiateTenant(
-                $configPayload,
-                $registrarPin,
-                $voterCsv,
-                $portalOrigin,
-                false,
-                $initialBilling,
-                $currentUserId,
-                $currentUserEmail
-            );
             $newTenant = $result['tenant'];
 
             if (!$newTenant->isSandbox()) {
-                ee_session_set('__platform__', 'last_dispatch_rows', $result['dispatch_rows']);
                 ee_session_set('__platform__', 'last_dispatch_slug', $newTenant->tenantId);
+                ee_session_unset('__platform__', 'last_dispatch_rows');
             } else {
                 ee_session_unset('__platform__', 'last_dispatch_rows', 'last_dispatch_slug');
             }
 
             ee_session_set('__platform__', 'last_created_tenant', [
                 'slug'          => $newTenant->tenantId,
+                'instanceId'    => $newTenant->instanceId,
+                'ownerUserId'   => $newTenant->ownerUserId,
                 'orgName'       => $newTenant->orgName,
                 'shortCode'     => $newTenant->shortCode,
                 'testToken'     => $newTenant->testVoterToken,
@@ -1182,7 +1306,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominations" value="1" checked> Nominations Module</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1" checked> Public Register</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1"> Public Register (publishes member names &amp; eligibility &mdash; enable only with lawful basis &amp; member notice)</label>
                         <input type="hidden" name="allow_self_nomination_present" value="1">
                         <input type="hidden" name="mod_guide_present" value="1">
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_self_nomination" value="1" checked> Allow Self-Nomination</label>

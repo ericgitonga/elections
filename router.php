@@ -9,11 +9,30 @@ $path = parse_url($requestUri, PHP_URL_PATH);
 $path = is_string($path) ? $path : '/';
 
 // 1. Block direct access to internal directories & dotfiles (defense-in-depth under php -S)
-if (preg_match('#^/(tenants|data|src|fixtures|tests|\.git|\.github)(/|$)#i', $path) || preg_match('#(^|/)\.(env|htaccess|gitignore)#i', $path)) {
+if (preg_match('#^/(tenants|data|src|fixtures|tests|\.git|\.github)(/|$)#i', $path) || preg_match('#(^|/)\.(env|htaccess|gitignore|maintenance_deploy|deploy_manifest|release_sha)#i', $path)) {
     http_response_code(403);
     header('Content-Type: text/plain; charset=utf-8');
     echo '403 Forbidden';
     exit;
+}
+
+// 1b. Enforce FTPS deployment maintenance gate before loading bootstrap or any application classes
+$eeMaintFile = __DIR__ . '/.maintenance_deploy.json';
+if (is_file($eeMaintFile)) {
+    $eeMaintRaw = @file_get_contents($eeMaintFile);
+    $eeMaint = is_string($eeMaintRaw) ? json_decode($eeMaintRaw, true) : null;
+    $eeRollbackFailed = is_array($eeMaint) && !empty($eeMaint['rollback_failed']);
+    $eeStartedAt = is_array($eeMaint) ? (int)($eeMaint['started_at_ts'] ?? 0) : 0;
+    $eeIsActive = !is_array($eeMaint) || !empty($eeMaint['active']);
+    // Fail closed indefinitely while active, rollback_failed, or unreadable — never auto-reopen a half-promoted release
+    if ($eeRollbackFailed || !is_array($eeMaint) || $eeIsActive) {
+        http_response_code(503);
+        header('Retry-After: 30');
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        header('Content-Type: text/html; charset=utf-8');
+        echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>System Update In Progress</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:540px;margin:4rem auto;padding:1.5rem;text-align:center;"><h1>System Update In Progress</h1><p>The election portal is briefly paused while a release update completes. Please wait a moment and refresh your browser.</p></body></html>';
+        exit;
+    }
 }
 
 // 2. Serve static files directly under PHP built-in server
@@ -76,6 +95,8 @@ $knownRootActions = [
     'register', 'register.php',
     'jd', 'jd.php',
     'safeguards', 'safeguards.php',
+    'guide', 'guide.php',
+    'info', 'info.php',
     'practice', 'test_poll',
     'media', 'demo-reset',
 ];
@@ -123,19 +144,44 @@ if (isset($subSegments[0]) && strtolower($subSegments[0]) === 'media' && isset($
     exit;
 }
 
-// One-click Demo / Sandbox Reset (strictly Demo or Unpaid Sandbox tenants only, POST + CSRF required)
+// One-click Demo / Sandbox Reset (public strictly for bundled Demo; requires authorized operator for organization Sandboxes)
 if ($subPath === 'demo-reset' && ($tenant->isDemo || $tenant->isSandbox())) {
     ee_start_session(true);
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        $sessKey = $tenant->sessionKey();
         $postedCsrf = (isset($_POST['demo_reset_csrf']) && is_string($_POST['demo_reset_csrf'])) ? $_POST['demo_reset_csrf'] : '';
-        $expectedCsrf = ee_csrf_token($tenant->tenantId, 'demo_reset_csrf');
-        if ($postedCsrf !== '' && hash_equals($expectedCsrf, $postedCsrf)) {
-            $engine = new VoteEngine($tenant);
-            $engine->resetElectionState(true);
-            ee_session_unset($tenant->tenantId, 'verified_voter_token', 'verified_voter_scope', 'practice_voter_token', 'last_receipt', 'authorized_receipt_id');
-            ee_session_set($tenant->tenantId, 'demo_flash', $tenant->isSandbox()
-                ? 'Sandbox rehearsal data reset cleanly.'
-                : 'Demo election reset cleanly — all sample votes, turnout, and run-offs are back to zero for your next presentation.');
+        $expectedCsrf = ee_csrf_token($sessKey, 'demo_reset_csrf');
+        $authorized = $tenant->isDemo || ee_is_tenant_operator_session($tenant);
+        if ($authorized && $postedCsrf !== '' && hash_equals($expectedCsrf, $postedCsrf)) {
+            if ($tenant->isDemo) {
+                $engine = new VoteEngine($tenant);
+                $engine->resetElectionState(true);
+                ee_session_unset($sessKey, 'verified_voter_token', 'verified_voter_scope', 'practice_voter_token', 'last_receipt', 'authorized_receipt_id');
+                ee_session_set($sessKey, 'demo_flash', 'Demo election reset cleanly — all sample votes, turnout, and run-offs are back to zero for your next presentation.');
+            } else {
+                $expectedInstanceId = $tenant->instanceId;
+                $resetBlocked = false;
+                TenantManager::withTenantLock($tenant->tenantId, static function () use ($tenant, $sessKey, $expectedInstanceId, &$resetBlocked): void {
+                    $fresh = TenantManager::loadTenant($tenant->tenantId, $tenant->baseUrlPath);
+                    if ($fresh === null || !$fresh->isSandbox() || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                        $resetBlocked = true;
+                        return;
+                    }
+                    $engine = new VoteEngine($fresh);
+                    $engine->resetElectionState(true);
+                    ee_session_unset($sessKey, 'verified_voter_token', 'verified_voter_token_hash', 'verified_voter_scope', 'practice_voter_token', 'practice_voter_token_hash', 'last_receipt', 'authorized_receipt_id');
+                    ee_session_set($sessKey, 'demo_flash', 'Sandbox rehearsal data reset cleanly.');
+                });
+                if ($resetBlocked) {
+                    http_response_code(409);
+                    header('Content-Type: text/plain; charset=utf-8');
+                    exit('Conflict: This organization instance has changed or is no longer in sandbox mode.');
+                }
+            }
+        } elseif (!$authorized) {
+            http_response_code(403);
+            header('Content-Type: text/plain; charset=utf-8');
+            exit('Forbidden: Organization sandbox resets require an authorized Returning Officer, organizer, or platform administrator.');
         }
     }
     header('Location: ' . $tenant->url(), true, 303);
@@ -168,6 +214,11 @@ switch ($subPath) {
     case 'test_poll':
     case 'test_poll/index':
     case 'test_poll/index.php':
+        if (empty($tenant->modules['practice'])) {
+            ee_send_security_headers(true);
+            http_response_code(404);
+            exit('Not Found: Practice Sandbox module is disabled for this organization.');
+        }
         $isPractice = true;
         require __DIR__ . '/src/Pages/voter_portal.php';
         break;
@@ -176,6 +227,11 @@ switch ($subPath) {
     case 'practice/submit.php':
     case 'test_poll/submit':
     case 'test_poll/submit.php':
+        if (empty($tenant->modules['practice'])) {
+            ee_send_security_headers(true);
+            http_response_code(404);
+            exit('Not Found: Practice Sandbox module is disabled for this organization.');
+        }
         $isPractice = true;
         require __DIR__ . '/src/Pages/submit_ballot.php';
         break;
@@ -184,6 +240,11 @@ switch ($subPath) {
     case 'practice/receipt.php':
     case 'test_poll/receipt':
     case 'test_poll/receipt.php':
+        if (empty($tenant->modules['practice'])) {
+            ee_send_security_headers(true);
+            http_response_code(404);
+            exit('Not Found: Practice Sandbox module is disabled for this organization.');
+        }
         $isPractice = true;
         require __DIR__ . '/src/Pages/receipt.php';
         break;

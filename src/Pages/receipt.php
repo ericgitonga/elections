@@ -8,18 +8,28 @@
 
 ee_start_session(false);
 
+$sessKey = $tenant->sessionKey();
 $rawBallotId = (isset($_GET['id']) && is_string($_GET['id'])) ? trim($_GET['id']) : '';
 $ballotId = $tenant->isValidBallotId($rawBallotId) ? $rawBallotId : '';
-$receipt = ee_session_get($tenant->tenantId, 'last_receipt', null);
-$authorizedId = ee_session_get($tenant->tenantId, 'authorized_receipt_id', '');
+$receiptKey = $isPractice ? 'practice_last_receipt' : 'last_receipt';
+$authReceiptKey = $isPractice ? 'practice_authorized_receipt_id' : 'authorized_receipt_id';
+$receipt = ee_session_get($sessKey, $receiptKey, null);
+$authorizedId = ee_session_get($sessKey, $authReceiptKey, '');
 $authorizedId = is_string($authorizedId) ? $authorizedId : '';
 
 $isValidReceipt = $ballotId !== '' && $authorizedId !== '' && hash_equals($authorizedId, $ballotId) && is_array($receipt);
 $hasReceiptProof = false;
 
 if (!$isValidReceipt && $ballotId !== '' && isset($_GET['rp']) && is_string($_GET['rp'])) {
-    $rpData = ee_verify_stateless_proof($tenant->appSecret, $tenant->tenantId, $_GET['rp'], 'receipt_view');
-    if (is_array($rpData) && isset($rpData['id']) && is_string($rpData['id']) && hash_equals($rpData['id'], $ballotId)) {
+    $rpData = ee_verify_stateless_proof($tenant->appSecret, $sessKey, $_GET['rp'], 'receipt_view');
+    $expectedTp = $isPractice ? 1 : 0;
+    if (
+        is_array($rpData)
+        && isset($rpData['id'])
+        && is_string($rpData['id'])
+        && hash_equals($rpData['id'], $ballotId)
+        && (!isset($rpData['tp']) || (int)$rpData['tp'] === $expectedTp)
+    ) {
         $receipt = [
             'ballot_id'    => $ballotId,
             'timestamp'    => isset($rpData['ts']) && is_string($rpData['ts']) ? $rpData['ts'] : date('Y-m-d H:i:s'),

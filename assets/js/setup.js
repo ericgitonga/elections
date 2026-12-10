@@ -468,28 +468,76 @@ document.addEventListener('DOMContentLoaded', function () {
         const csvFileName = hasCsvFile ? voterCsvFileInput.files[0].name : '';
         const csvRows = csvTextarea ? csvTextarea.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean) : [];
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
-        const lines = [];
-        lines.push('<strong>Organization:</strong> ' + (org || '<span style="color:#b91c1c;">Missing (Step 1)</span>'));
-        lines.push('<strong>Election Format:</strong> ' + modeLabel);
-        lines.push('<strong>Portal URL:</strong> /' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
-        lines.push('<strong>Polls Opening:</strong> ' + (pollsOpenVal ? pollsOpenVal.replace('T', ' ') : '(default)'));
-        lines.push('<strong>Returning Officer PIN:</strong> ' + (pinLen >= 6 ? 'Configured (' + pinLen + ' characters)' : '<span style="color:#b91c1c;font-weight:600;">Missing or under 6 characters — required in Step 2</span>'));
-        lines.push('<strong>Voter Roster:</strong> ' + (hasCsvFile ? ('Uploaded file: ' + csvFileName.replace(/[<>&"']/g, '')) : (csvRows.length > 0 ? (csvRows.length + ' pasted line(s)') : '<span style="color:#b91c1c;font-weight:600;">Missing — upload or paste CSV in Step 2</span>')));
-        lines.push('<strong>Initial Lifecycle State:</strong> Review Mode (editable until confirmed in stone' + (editDeadlineVal ? (' or ' + editDeadlineVal.replace(/[<>&"']/g, '')) : '') + ')');
+
+        // Build review summary strictly via DOM nodes & textContent (zero innerHTML interpolation)
+        reviewSummary.textContent = '';
+        function appendLine(label, valueText, opts) {
+            opts = opts || {};
+            const row = document.createElement('div');
+            if (label) {
+                const strong = document.createElement('strong');
+                strong.textContent = label + ' ';
+                row.appendChild(strong);
+            }
+            if (opts.warn) {
+                const span = document.createElement('span');
+                span.style.color = '#b91c1c';
+                span.style.fontWeight = '600';
+                span.textContent = valueText;
+                row.appendChild(span);
+            } else {
+                row.appendChild(document.createTextNode(valueText));
+            }
+            if (opts.emText) {
+                row.appendChild(document.createTextNode(' '));
+                const em = document.createElement('em');
+                em.textContent = opts.emText;
+                row.appendChild(em);
+            }
+            reviewSummary.appendChild(row);
+        }
+
+        appendLine('Organization:', org || 'Missing (Step 1)', { warn: !org });
+        appendLine('Election Format:', modeLabel);
+        appendLine('Portal URL:', '/' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
+        appendLine('Polls Opening:', pollsOpenVal ? pollsOpenVal.replace('T', ' ') : '(default)');
+        appendLine(
+            'Returning Officer PIN:',
+            pinLen >= 6 ? ('Configured (' + pinLen + ' characters)') : 'Missing or under 6 characters — required in Step 2',
+            { warn: pinLen < 6 }
+        );
+        appendLine(
+            'Voter Roster:',
+            hasCsvFile ? ('Uploaded file: ' + csvFileName) : (csvRows.length > 0 ? (csvRows.length + ' pasted line(s)') : 'Missing — upload or paste CSV in Step 2'),
+            { warn: !hasCsvFile && csvRows.length === 0 }
+        );
+        appendLine(
+            'Initial Lifecycle State:',
+            'Review Mode (editable until confirmed in stone' + (editDeadlineVal ? (' or ' + editDeadlineVal) : '') + ')'
+        );
         if (editDeadlineNoteVal) {
-            lines.push('<strong>Freeze Rule Citation:</strong> ' + editDeadlineNoteVal.replace(/[<>&"']/g, ''));
+            appendLine('Freeze Rule Citation:', editDeadlineNoteVal);
         }
         if (govDocName) {
-            lines.push('<strong>Constitution / Rules File:</strong> ' + govDocName.replace(/[<>&"']/g, ''));
+            appendLine('Constitution / Rules File:', govDocName);
         }
-        lines.push('<strong>Positions Configured:</strong> ' + posCards.length + ' <em>(Candidates will be auto-populated via the Nominations Process)</em>');
+        appendLine(
+            'Positions Configured:',
+            String(posCards.length),
+            { emText: '(Candidates will be auto-populated via the Nominations Process)' }
+        );
         posCards.forEach(function (card, idx) {
             const titleEl = card.querySelector('input[name$="[title]"]');
             const seatsEl = card.querySelector('input[name$="[seats]"]');
             const seatsNum = seatsEl ? (parseInt(seatsEl.value, 10) || 1) : 1;
-            lines.push('&bull; Position ' + (idx + 1) + ': <strong>' + (titleEl ? titleEl.value.trim() : 'Untitled') + '</strong> (' + seatsNum + ' seat' + (seatsNum === 1 ? '' : 's') + ')');
+            const row = document.createElement('div');
+            row.appendChild(document.createTextNode('\u2022 Position ' + (idx + 1) + ': '));
+            const st = document.createElement('strong');
+            st.textContent = titleEl ? (titleEl.value.trim() || 'Untitled') : 'Untitled';
+            row.appendChild(st);
+            row.appendChild(document.createTextNode(' (' + seatsNum + ' seat' + (seatsNum === 1 ? '' : 's') + ')'));
+            reviewSummary.appendChild(row);
         });
-        reviewSummary.innerHTML = lines.join('<br>');
     }
 
     document.querySelectorAll('.toggle-doc-upload-btn').forEach(function (btn) {

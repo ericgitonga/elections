@@ -37,9 +37,10 @@ header('Content-Length: ' . (string)filesize($fullPath));
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: public, max-age=86400');
 if (in_array($ext, ['pdf', 'docx', 'txt'], true)) {
-    $disposition = $ext === 'docx' ? 'attachment' : 'inline';
+    // Always serve uploaded documents as downloads with strict sandbox CSP to isolate active content from election origin
+    header('Content-Security-Policy: sandbox');
     $safeDownloadName = preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($fullPath));
-    header('Content-Disposition: ' . $disposition . '; filename="' . $safeDownloadName . '"');
+    header('Content-Disposition: attachment; filename="' . $safeDownloadName . '"');
 }
 readfile($fullPath);
 exit;

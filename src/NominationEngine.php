@@ -57,6 +57,35 @@ class NominationEngine {
             ");
             $stmt = $this->db->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
             $stmt->execute([':at' => date('Y-m-d H:i:s')]);
+        } else {
+            $this->db->exec("
+                CREATE TABLE IF NOT EXISTS nominations (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    nominator_voter_id INT NOT NULL DEFAULT 0,
+                    source VARCHAR(20) NOT NULL DEFAULT 'online',
+                    submitted_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_nominations_entry (position_id, nominee_voter_id, nominator_voter_id),
+                    INDEX idx_nominations_position (position_id),
+                    INDEX idx_nominations_nominee (nominee_voter_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS nomination_decisions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                    photo_url VARCHAR(255) DEFAULT '',
+                    writeup_text TEXT NULL,
+                    request_sent_at DATETIME NULL,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
+                    INDEX idx_nom_decisions_pos_status (position_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            ");
+            $stmt = $this->db->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
+            $stmt->execute([':at' => date('Y-m-d H:i:s')]);
         }
     }
 
@@ -80,19 +109,72 @@ class NominationEngine {
         }
     }
 
+    /**
+     * Execute a mutation under the per-tenant exclusive lock (for non-demo tenants),
+     * refreshing tenant config before running the callback so concurrent finalization/freeze cannot race.
+     */
+    private function runUnderTenantLock(callable $callback): mixed {
+        if ($this->tenant->isDemo) {
+            return $callback();
+        }
+        return TenantManager::withTenantLock($this->tenant->tenantId, function () use ($callback): mixed {
+            if (is_file($this->tenant->tenantDir . '/config.json')) {
+                $reloaded = TenantManager::loadTenant($this->tenant->tenantId, $this->tenant->baseUrlPath);
+                if ($reloaded === null) {
+                    throw new ElectionRuleException('Target election portal no longer exists.');
+                }
+                $this->tenant = $reloaded;
+                $this->voteEngine = new VoteEngine($reloaded, $this->db);
+            }
+            return $callback();
+        });
+    }
+
+    /**
+     * Centralized mutability guard: blocks nomination mutations when polls are formally closed,
+     * official voting has begun, or portal design is locked/finalized.
+     */
+    public function assertNominationsMutable(string $actionLabel = 'Nominations'): void {
+        if ($this->tenant->isDemo) {
+            return;
+        }
+        if ($this->voteEngine->isPollsFormallyClosed()) {
+            throw new ElectionRuleException("{$actionLabel} cannot be modified after polls have formally closed.");
+        }
+        if (!$this->tenant->isSandbox() && $this->voteEngine->hasOfficialBallots()) {
+            throw new ElectionRuleException("{$actionLabel} cannot be modified after official voting has begun.");
+        }
+        if (!$this->tenant->isDesignEditable()) {
+            $reason = $this->tenant->designLockReason();
+            throw new ElectionRuleException(
+                $reason !== ''
+                    ? ("{$actionLabel} cannot be modified because the portal design is locked. " . $reason)
+                    : "{$actionLabel} cannot be modified because the portal design is locked or finalized."
+            );
+        }
+    }
+
     public function isNominationsOpen(): bool {
-        if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
-            return false;
+        if (!$this->tenant->isDemo) {
+            if ($this->voteEngine->isPollsFormallyClosed()) {
+                return false;
+            }
+            if (!$this->tenant->isSandbox() && $this->voteEngine->hasOfficialBallots()) {
+                return false;
+            }
+            if (!$this->tenant->isDesignEditable()) {
+                return false;
+            }
         }
         return $this->getSetting('nominations_open', '1') === '1';
     }
 
     public function setNominationsOpen(bool $open): void {
-        if (!$this->tenant->isDemo && $open && !$this->tenant->isDesignEditable()) {
-            throw new ElectionRuleException('Cannot reopen nominations after the portal design is locked or finalized.');
-        }
-        $this->setSetting('nominations_open', $open ? '1' : '0');
-        $this->recordAudit($open ? 'NOMINATIONS_OPENED' : 'NOMINATIONS_CLOSED', ['open' => $open]);
+        $this->runUnderTenantLock(function () use ($open): void {
+            $this->assertNominationsMutable('Nominations window');
+            $this->setSetting('nominations_open', $open ? '1' : '0');
+            $this->recordAudit($open ? 'NOMINATIONS_OPENED' : 'NOMINATIONS_CLOSED', ['open' => $open]);
+        });
     }
 
     public function getLastProcessedAt(): string {
@@ -114,7 +196,8 @@ class NominationEngine {
     }
 
     /**
-     * Verify a member in good standing by Personal Access Code OR Registered Email address.
+     * Verify a member in good standing strictly by their Personal Access Code.
+     * Unauthenticated email-only lookup is explicitly refused to prevent member impersonation.
      *
      * @return array<string, mixed>|null
      */
@@ -124,20 +207,12 @@ class NominationEngine {
             return null;
         }
 
-        // 1. Registered Email match (case-insensitive against voting_eligible = 1)
-        if (str_contains($credential, '@') && filter_var($credential, FILTER_VALIDATE_EMAIL)) {
-            $stmt = $this->db->prepare('
-                SELECT id, member_name, member_group, voting_eligible
-                FROM voters
-                WHERE voting_eligible = 1 AND LOWER(TRIM(email)) = :email
-                LIMIT 1
-            ');
-            $stmt->execute([':email' => strtolower($credential)]);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
-            return $row ?: null;
+        // Explicitly reject raw email-only impersonation attempts
+        if (str_contains($credential, '@')) {
+            return null;
         }
 
-        // 2. Personal Access Code match via VoteEngine HMAC verification
+        // Personal Access Code match via VoteEngine HMAC verification
         $verified = $this->voteEngine->verifyToken($credential, false);
         if (is_array($verified) && !empty($verified['id']) && !empty($verified['voting_eligible'])) {
             return [
@@ -145,13 +220,15 @@ class NominationEngine {
                 'member_name'     => (string)$verified['member_name'],
                 'member_group'    => (string)($verified['member_group'] ?? 'Member'),
                 'voting_eligible' => 1,
+                'is_test'         => false,
             ];
         }
 
-        // Demo/Sandbox dry-run token helper maps to first eligible member
+        // Demo/Sandbox dry-run token helper maps to first eligible member (tagged as rehearsal)
         if (is_array($verified) && !empty($verified['is_test']) && ($this->tenant->isDemo || $this->tenant->isSandbox())) {
             $first = $this->db->query('SELECT id, member_name, member_group, voting_eligible FROM voters WHERE voting_eligible = 1 ORDER BY id ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
             if ($first) {
+                $first['is_test'] = true;
                 return $first;
             }
         }
@@ -189,55 +266,47 @@ class NominationEngine {
      * @return array{submitted_count: int, positions_filled: int, entries: array<int, array<string, mixed>>}
      */
     public function submitNominationForm(int $nominatorVoterId, array $selectionsByPosition, string $source = 'online'): array {
-        if ($source === 'online' && !$this->isNominationsOpen()) {
-            throw new ElectionRuleException('The nominations period is currently closed.');
-        }
-        if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
-            throw new ElectionRuleException('Nominations cannot be modified because the portal design is locked.');
-        }
-
-        if ($source === 'online') {
-            $chk = $this->db->prepare('SELECT id FROM voters WHERE id = :id AND voting_eligible = 1 LIMIT 1');
-            $chk->execute([':id' => $nominatorVoterId]);
-            if (!$chk->fetchColumn()) {
-                throw new ElectionRuleException('Only members in good standing may submit nominations.');
-            }
-        } else {
-            $nominatorVoterId = max(0, $nominatorVoterId);
-        }
-
-        // Index all valid good-standing members
-        $goodStanding = [];
-        foreach ($this->getGoodStandingMembers(false) as $m) {
-            $goodStanding[(int)$m['id']] = $m;
-        }
+        return $this->runUnderTenantLock(function () use ($nominatorVoterId, $selectionsByPosition, $source): array {
+            $this->assertNominationsMutable('Nominations');
 
         $positionsById = [];
         foreach ($this->tenant->positions as $pos) {
             $positionsById[(string)$pos['id']] = $pos;
         }
 
-        $cleanEntries = [];
-        $positionsTouched = [];
-
+        // Pre-validate scalar positive integer nominee IDs before locking
+        $parsedSelections = [];
         foreach ($positionsById as $posId => $pos) {
             if (!array_key_exists($posId, $selectionsByPosition)) {
                 continue;
             }
             $rawSel = $selectionsByPosition[$posId];
             $ids = is_array($rawSel) ? $rawSel : [$rawSel];
-            $maxSlots = max(1, (int)($pos['seats'] ?? 1));
+            $maxSlots = max(1, min(TenantConfig::MAX_SEATS_PER_POSITION, (int)($pos['configuredSeats'] ?? $pos['seats'] ?? 1)));
             $pickedForPos = [];
             foreach ($ids as $rawId) {
-                $vid = (int)$rawId;
+                if (is_string($rawId)) {
+                    $trimmed = trim($rawId);
+                    if ($trimmed === '' || $trimmed === '0') {
+                        continue;
+                    }
+                    if (!ctype_digit($trimmed)) {
+                        throw new InvalidArgumentException("Invalid nominee identifier supplied for {$pos['title']}.");
+                    }
+                    $vid = (int)$trimmed;
+                } elseif (is_int($rawId)) {
+                    if ($rawId === 0) {
+                        continue;
+                    }
+                    if ($rawId < 0) {
+                        throw new InvalidArgumentException("Invalid nominee identifier supplied for {$pos['title']}.");
+                    }
+                    $vid = $rawId;
+                } else {
+                    throw new InvalidArgumentException("Invalid nominee identifier format supplied for {$pos['title']}.");
+                }
                 if ($vid <= 0) {
                     continue;
-                }
-                if (!isset($goodStanding[$vid])) {
-                    throw new InvalidArgumentException("Selected nominee ID {$vid} is not a member in good standing.");
-                }
-                if ($source === 'online' && !$this->tenant->allowSelfNomination && $vid === $nominatorVoterId) {
-                    throw new ElectionRuleException('Self-nomination is not permitted under this organization\'s election rules. Please select another member in good standing.');
                 }
                 if (in_array($vid, $pickedForPos, true)) {
                     continue;
@@ -246,40 +315,88 @@ class NominationEngine {
                     break;
                 }
                 $pickedForPos[] = $vid;
-                $cleanEntries[] = [
-                    'position_id'    => $posId,
-                    'position_title' => (string)$pos['title'],
-                    'nominee_id'     => $vid,
-                    'nominee_name'   => (string)$goodStanding[$vid]['member_name'],
-                ];
             }
             if (!empty($pickedForPos)) {
-                $positionsTouched[$posId] = true;
+                $parsedSelections[$posId] = $pickedForPos;
             }
         }
 
-        if (empty($cleanEntries)) {
+        if (empty($parsedSelections)) {
             throw new InvalidArgumentException('Please select at least one member in good standing to nominate.');
         }
 
         $now = date('Y-m-d H:i:s');
-        $this->db->beginTransaction();
+        $isSqlite = ($this->tenant->dbType === 'sqlite');
+        $startedTx = false;
+        if ($isSqlite) {
+            $this->db->exec('BEGIN IMMEDIATE');
+            $startedTx = true;
+        } elseif (!$this->db->inTransaction()) {
+            $this->db->beginTransaction();
+            $startedTx = true;
+        }
+
         try {
+            // Re-verify closure, official-voting freeze, and nominations-open window UNDER exclusive write lock
+            $this->assertNominationsMutable('Nominations');
+            if ($source === 'online' && $this->getSetting('nominations_open', '1') !== '1') {
+                throw new ElectionRuleException('The nominations period is currently closed.');
+            }
+
+            if ($source === 'online') {
+                $chk = $this->db->prepare('SELECT id FROM voters WHERE id = :id AND voting_eligible = 1 LIMIT 1');
+                $chk->execute([':id' => $nominatorVoterId]);
+                if (!$chk->fetchColumn()) {
+                    throw new ElectionRuleException('Only members in good standing may submit nominations.');
+                }
+            } else {
+                $nominatorVoterId = max(0, $nominatorVoterId);
+            }
+
+            $goodStanding = [];
+            foreach ($this->getGoodStandingMembers(false) as $m) {
+                $goodStanding[(int)$m['id']] = $m;
+            }
+
+            $cleanEntries = [];
+            $positionsTouched = [];
+            foreach ($parsedSelections as $posId => $pickedForPos) {
+                $pos = $positionsById[$posId];
+                foreach ($pickedForPos as $vid) {
+                    if (!isset($goodStanding[$vid])) {
+                        throw new InvalidArgumentException("Selected nominee ID {$vid} is not a member in good standing.");
+                    }
+                    if ($source === 'online' && !$this->tenant->allowSelfNomination && $vid === $nominatorVoterId) {
+                        throw new ElectionRuleException('Self-nomination is not permitted under this organization\'s election rules. Please select another member in good standing.');
+                    }
+                    $cleanEntries[] = [
+                        'position_id'    => $posId,
+                        'position_title' => (string)$pos['title'],
+                        'nominee_id'     => $vid,
+                        'nominee_name'   => (string)$goodStanding[$vid]['member_name'],
+                    ];
+                }
+                $positionsTouched[$posId] = true;
+            }
+
             if ($source === 'online') {
                 // Allow a member to cleanly revise their own online nomination form while nominations remain open
                 $delOwn = $this->db->prepare("DELETE FROM nominations WHERE nominator_voter_id = :nid AND source = 'online'");
                 $delOwn->execute([':nid' => $nominatorVoterId]);
             }
 
-            $insNom = $this->db->prepare('
-                INSERT OR IGNORE INTO nominations (position_id, nominee_voter_id, nominator_voter_id, source, submitted_at)
+            $insertIgnore = ($this->tenant->dbType === 'sqlite') ? 'INSERT OR IGNORE INTO' : 'INSERT IGNORE INTO';
+            $insNom = $this->db->prepare("
+                {$insertIgnore} nominations (position_id, nominee_voter_id, nominator_voter_id, source, submitted_at)
                 VALUES (:pos, :nom, :by, :src, :at)
-            ');
+            ");
             $insDec = $this->db->prepare("
-                INSERT OR IGNORE INTO nomination_decisions (position_id, nominee_voter_id, status, photo_url, writeup_text, updated_at)
+                {$insertIgnore} nomination_decisions (position_id, nominee_voter_id, status, photo_url, writeup_text, updated_at)
                 VALUES (:pos, :nom, 'pending', '', '', :at)
             ");
 
+            $insertedEntries = [];
+            $insertedPositions = [];
             foreach ($cleanEntries as $e) {
                 $insNom->execute([
                     ':pos' => $e['position_id'],
@@ -288,30 +405,99 @@ class NominationEngine {
                     ':src' => $source,
                     ':at'  => $now,
                 ]);
-                $insDec->execute([
-                    ':pos' => $e['position_id'],
-                    ':nom' => $e['nominee_id'],
-                    ':at'  => $now,
-                ]);
+                $wasInserted = $insNom->rowCount() > 0;
+                if ($wasInserted) {
+                    $insertedEntries[] = $e;
+                    $insertedPositions[$e['position_id']] = true;
+                    $insDec->execute([
+                        ':pos' => $e['position_id'],
+                        ':nom' => $e['nominee_id'],
+                        ':at'  => $now,
+                    ]);
+                }
             }
 
-            // Clean up any pending decision rows that no longer have any backing nominations (if a member revised their form)
+            if ($source !== 'online' && empty($insertedEntries)) {
+                throw new ElectionRuleException('That member is already nominated by the committee for the selected position(s).');
+            }
+
+            // Capture any previously accepted decisions losing their last backing nomination so we also prune published config.json
+            $orphanedAccepted = [];
+            if (!$this->tenant->isDemo) {
+                $orphanedAccepted = $this->db->query("
+                    SELECT d.position_id, d.nominee_voter_id, COALESCE(v.token_hash, '') AS token_hash
+                    FROM nomination_decisions d
+                    LEFT JOIN voters v ON v.id = d.nominee_voter_id
+                    WHERE d.status = 'accepted'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM nominations n
+                          WHERE n.position_id = d.position_id
+                            AND n.nominee_voter_id = d.nominee_voter_id
+                      )
+                ")->fetchAll(PDO::FETCH_ASSOC);
+            }
+
+            $cfgFile = $this->tenant->tenantDir . '/config.json';
+            $origCfgBytes = null;
+            $configMutated = false;
+            if (!empty($orphanedAccepted)) {
+                $rawBackup = is_file($cfgFile) ? file_get_contents($cfgFile) : false;
+                if (!is_string($rawBackup) || $rawBackup === '') {
+                    throw new RuntimeException('Unable to read tenant configuration backup before pruning withdrawn nominee.');
+                }
+                $origCfgBytes = $rawBackup;
+            }
+
+            // Reconcile decision rows: invalidate ANY decision (including previously accepted) that no longer has any backing nomination
             $this->db->exec("
                 DELETE FROM nomination_decisions
-                WHERE status = 'pending'
-                  AND photo_url = ''
-                  AND writeup_text = ''
-                  AND NOT EXISTS (
-                      SELECT 1 FROM nominations n
-                      WHERE n.position_id = nomination_decisions.position_id
-                        AND n.nominee_voter_id = nomination_decisions.nominee_voter_id
-                  )
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM nominations n
+                    WHERE n.position_id = nomination_decisions.position_id
+                      AND n.nominee_voter_id = nomination_decisions.nominee_voter_id
+                )
             ");
 
-            $this->db->commit();
+            // Prune any previously accepted & published nominee whose last supporting nomination was just withdrawn
+            foreach ($orphanedAccepted as $orph) {
+                $pruned = TenantManager::removeNomineeCandidateFromTenant(
+                    $this->tenant->tenantId,
+                    (string)$orph['position_id'],
+                    (int)$orph['nominee_voter_id'],
+                    (string)$orph['token_hash'],
+                    true
+                );
+                if ($pruned) {
+                    $configMutated = true;
+                }
+            }
+
+            if ($startedTx) {
+                if ($isSqlite) {
+                    $this->db->exec('COMMIT');
+                } else {
+                    $this->db->commit();
+                }
+            }
+            if ($configMutated) {
+                $reloaded = TenantManager::loadTenant($this->tenant->tenantId, $this->tenant->baseUrlPath);
+                if ($reloaded !== null) {
+                    $this->tenant = $reloaded;
+                }
+            }
         } catch (\Throwable $ex) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
+            if ($startedTx) {
+                if ($isSqlite) {
+                    @$this->db->exec('ROLLBACK');
+                } elseif ($this->db->inTransaction()) {
+                    $this->db->rollBack();
+                }
+            }
+            if (!empty($configMutated) && is_string($origCfgBytes) && $origCfgBytes !== '') {
+                $decodedOrig = json_decode($origCfgBytes, true);
+                if (is_array($decodedOrig)) {
+                    TenantManager::writeJsonAtomic($cfgFile, $decodedOrig);
+                }
             }
             throw $ex;
         }
@@ -319,15 +505,16 @@ class NominationEngine {
         $this->recordAudit('NOMINATION_SUBMITTED', [
             'source'           => $source,
             'nominator_id'     => $nominatorVoterId,
-            'submitted_count'  => count($cleanEntries),
-            'positions_filled' => count($positionsTouched),
+            'submitted_count'  => count($insertedEntries),
+            'positions_filled' => count($insertedPositions),
         ]);
 
-        return [
-            'submitted_count'  => count($cleanEntries),
-            'positions_filled' => count($positionsTouched),
-            'entries'          => $cleanEntries,
-        ];
+            return [
+                'submitted_count'  => count($insertedEntries),
+                'positions_filled' => count($insertedPositions),
+                'entries'          => $insertedEntries,
+            ];
+        });
     }
 
     /**
@@ -351,10 +538,18 @@ class NominationEngine {
                 v.telephone,
                 (
                     SELECT COUNT(*) FROM nominations n
-                    WHERE n.position_id = d.position_id AND n.nominee_voter_id = d.nominee_voter_id
+                    WHERE n.position_id = d.position_id
+                      AND n.nominee_voter_id = d.nominee_voter_id
+                      AND (
+                          n.nominator_voter_id = 0
+                          OR EXISTS (
+                              SELECT 1 FROM voters nv
+                              WHERE nv.id = n.nominator_voter_id AND nv.voting_eligible = 1
+                          )
+                      )
                 ) AS nomination_count
             FROM nomination_decisions d
-            INNER JOIN voters v ON v.id = d.nominee_voter_id
+            INNER JOIN voters v ON v.id = d.nominee_voter_id AND v.voting_eligible = 1
             ORDER BY nomination_count DESC, v.member_name COLLATE NOCASE ASC
         ")->fetchAll(PDO::FETCH_ASSOC);
 
@@ -411,7 +606,7 @@ class NominationEngine {
                 'position_id'    => $pid,
                 'position_title' => (string)$pos['title'],
                 'description'    => (string)($pos['description'] ?? ''),
-                'seats'          => (int)$pos['seats'],
+                'seats'          => (int)($pos['configuredSeats'] ?? $pos['seats']),
                 'nominees'       => $byPos[$pid] ?? [],
             ];
         }
@@ -428,48 +623,118 @@ class NominationEngine {
      * @return array<string, mixed>
      */
     public function setNomineeDecision(string $positionId, int $nomineeVoterId, string $status): array {
-        if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
-            throw new ElectionRuleException('Nomination decisions are locked because the portal design has been finalized or passed its modification deadline.');
-        }
         $status = strtolower(trim($status));
         if (!in_array($status, ['pending', 'accepted', 'declined'], true)) {
             throw new InvalidArgumentException("Invalid decision status '{$status}'.");
         }
-        $stmt = $this->db->prepare('
-            UPDATE nomination_decisions
-            SET status = :st, updated_at = :at
-            WHERE position_id = :pos AND nominee_voter_id = :vid
-        ');
-        $stmt->execute([
-            ':st'  => $status,
-            ':at'  => date('Y-m-d H:i:s'),
-            ':pos' => $positionId,
-            ':vid' => $nomineeVoterId,
-        ]);
-        if ($stmt->rowCount() < 1) {
-            throw new InvalidArgumentException('Nomination entry not found for that position and member.');
-        }
+        return $this->runUnderTenantLock(function () use ($positionId, $nomineeVoterId, $status): array {
+            $this->assertNominationsMutable('Nomination decisions');
+            $cfgFile = $this->tenant->tenantDir . '/config.json';
+            $origCfgBytes = false;
+            if (!$this->tenant->isDemo && $status !== 'accepted') {
+                $origCfgBytes = is_file($cfgFile) ? file_get_contents($cfgFile) : false;
+                if (!is_string($origCfgBytes) || $origCfgBytes === '') {
+                    throw new RuntimeException('Unable to read tenant configuration backup before updating nomination decision.');
+                }
+            }
 
-        $this->recordAudit('NOMINATION_DECISION', [
-            'position_id'      => $positionId,
-            'nominee_voter_id' => $nomineeVoterId,
-            'status'           => $status,
-        ]);
+            $isSqlite = ($this->tenant->dbType === 'sqlite');
+            $txStarted = false;
+            $configMutated = false;
+            try {
+                if ($isSqlite) {
+                    $this->db->exec('BEGIN IMMEDIATE');
+                    $txStarted = true;
+                } elseif (!$this->db->inTransaction()) {
+                    $this->db->beginTransaction();
+                    $txStarted = true;
+                }
+                $stmt = $this->db->prepare('
+                    UPDATE nomination_decisions
+                    SET status = :st, updated_at = :at
+                    WHERE position_id = :pos AND nominee_voter_id = :vid
+                ');
+                $stmt->execute([
+                    ':st'  => $status,
+                    ':at'  => date('Y-m-d H:i:s'),
+                    ':pos' => $positionId,
+                    ':vid' => $nomineeVoterId,
+                ]);
+                if ($stmt->rowCount() < 1) {
+                    throw new InvalidArgumentException('Nomination entry not found for that position and member.');
+                }
 
-        return $this->getCommitteeNominationsByPosition()['summary'];
+                // Immediately prune a declined or un-accepted nominee out of published config.json so they can never stay on the ballot
+                if (!$this->tenant->isDemo && $status !== 'accepted') {
+                    $hStmt = $this->db->prepare('SELECT token_hash FROM voters WHERE id = :vid LIMIT 1');
+                    $hStmt->execute([':vid' => $nomineeVoterId]);
+                    $nomHash = (string)($hStmt->fetchColumn() ?: '');
+                    $configMutated = TenantManager::removeNomineeCandidateFromTenant(
+                        $this->tenant->tenantId,
+                        $positionId,
+                        $nomineeVoterId,
+                        $nomHash,
+                        true
+                    );
+                }
+
+                if ($isSqlite) {
+                    $this->db->exec('COMMIT');
+                } elseif ($txStarted) {
+                    $this->db->commit();
+                }
+            } catch (\Throwable $e) {
+                if ($txStarted) {
+                    try {
+                        if ($isSqlite) {
+                            $this->db->exec('ROLLBACK');
+                        } elseif ($this->db->inTransaction()) {
+                            $this->db->rollBack();
+                        }
+                    } catch (\Throwable $ignored) {
+                    }
+                }
+                if ($configMutated && is_string($origCfgBytes) && $origCfgBytes !== '') {
+                    $decodedOrig = json_decode($origCfgBytes, true);
+                    if (is_array($decodedOrig)) {
+                        TenantManager::writeJsonAtomic($cfgFile, $decodedOrig);
+                    }
+                }
+                throw $e;
+            }
+
+            if ($configMutated) {
+                $reloaded = TenantManager::loadTenant($this->tenant->tenantId);
+                if ($reloaded !== null) {
+                    $this->tenant = $reloaded;
+                }
+            }
+
+            $this->recordAudit('NOMINATION_DECISION', [
+                'position_id'      => $positionId,
+                'nominee_voter_id' => $nomineeVoterId,
+                'status'           => $status,
+                'pruned_ballot'    => $configMutated,
+            ]);
+
+            return $this->getCommitteeNominationsByPosition()['summary'];
+        });
     }
 
     public function markProfileRequestSent(string $positionId, int $nomineeVoterId): void {
-        $stmt = $this->db->prepare('
-            UPDATE nomination_decisions
-            SET request_sent_at = :at, updated_at = :at
-            WHERE position_id = :pos AND nominee_voter_id = :vid
-        ');
-        $stmt->execute([
-            ':at'  => date('Y-m-d H:i:s'),
-            ':pos' => $positionId,
-            ':vid' => $nomineeVoterId,
-        ]);
+        $this->runUnderTenantLock(function () use ($positionId, $nomineeVoterId): void {
+            $this->assertNominationsMutable('Nominee profile requests');
+            $stmt = $this->db->prepare('
+                UPDATE nomination_decisions
+                SET request_sent_at = :at, updated_at = :at
+                WHERE position_id = :pos AND nominee_voter_id = :vid
+            ');
+            $stmt->execute([
+                ':at'  => date('Y-m-d H:i:s'),
+                ':pos' => $positionId,
+                ':vid' => $nomineeVoterId,
+            ]);
+        });
     }
 
     /**
@@ -481,35 +746,35 @@ class NominationEngine {
         ?string $writeupText = null,
         ?string $photoTmpPath = null
     ): void {
-        if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
-            throw new ElectionRuleException('Nominee profiles cannot be edited after the portal design is locked.');
-        }
-        $stmt = $this->db->prepare('
-            SELECT d.id, v.member_name
-            FROM nomination_decisions d
-            INNER JOIN voters v ON v.id = d.nominee_voter_id
-            WHERE d.position_id = :pos AND d.nominee_voter_id = :vid
-            LIMIT 1
-        ');
-        $stmt->execute([':pos' => $positionId, ':vid' => $nomineeVoterId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$row) {
-            throw new InvalidArgumentException('Nomination entry not found.');
-        }
+        $this->runUnderTenantLock(function () use ($positionId, $nomineeVoterId, $writeupText, $photoTmpPath): void {
+            $this->assertNominationsMutable('Nominee profiles');
+            $stmt = $this->db->prepare('
+                SELECT d.id, v.member_name
+                FROM nomination_decisions d
+                INNER JOIN voters v ON v.id = d.nominee_voter_id
+                WHERE d.position_id = :pos AND d.nominee_voter_id = :vid
+                LIMIT 1
+            ');
+            $stmt->execute([':pos' => $positionId, ':vid' => $nomineeVoterId]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                throw new InvalidArgumentException('Nomination entry not found.');
+            }
 
-        $now = date('Y-m-d H:i:s');
-        if ($photoTmpPath !== null && $photoTmpPath !== '' && is_file($photoTmpPath)) {
-            $safeBase = 'nom_' . preg_replace('/[^a-zA-Z0-9_-]/', '_', (string)$row['member_name']);
-            $photoUrl = TenantManager::storeSanitizedImage($photoTmpPath, $this->tenant->tenantId, $safeBase);
-            $updP = $this->db->prepare('UPDATE nomination_decisions SET photo_url = :p, updated_at = :at WHERE id = :id');
-            $updP->execute([':p' => $photoUrl, ':at' => $now, ':id' => (int)$row['id']]);
-        }
+            $now = date('Y-m-d H:i:s');
+            if ($photoTmpPath !== null && $photoTmpPath !== '' && is_file($photoTmpPath)) {
+                $safeBase = 'nom_' . preg_replace('/[^a-zA-Z0-9_-]/', '_', (string)$row['member_name']);
+                $photoUrl = TenantManager::storeSanitizedImage($photoTmpPath, $this->tenant->tenantId, $safeBase);
+                $updP = $this->db->prepare('UPDATE nomination_decisions SET photo_url = :p, updated_at = :at WHERE id = :id');
+                $updP->execute([':p' => $photoUrl, ':at' => $now, ':id' => (int)$row['id']]);
+            }
 
-        if ($writeupText !== null) {
-            $cleanText = self::sanitizePlainWriteup($writeupText);
-            $updW = $this->db->prepare('UPDATE nomination_decisions SET writeup_text = :w, updated_at = :at WHERE id = :id');
-            $updW->execute([':w' => $cleanText, ':at' => $now, ':id' => (int)$row['id']]);
-        }
+            if ($writeupText !== null) {
+                $cleanText = self::sanitizePlainWriteup($writeupText);
+                $updW = $this->db->prepare('UPDATE nomination_decisions SET writeup_text = :w, updated_at = :at WHERE id = :id');
+                $updW->execute([':w' => $cleanText, ':at' => $now, ':id' => (int)$row['id']]);
+            }
+        });
     }
 
     /**
@@ -523,25 +788,24 @@ class NominationEngine {
      * @return array{matched_photos: int, matched_writeups: int, unmatched_files: array<int, string>, errors: array<int, string>}
      */
     public function ingestNomineeFolderUploads(array $fileItems, ?string $zipTmpPath = null): array {
-        if (!$this->tenant->isDemo && !$this->tenant->isDesignEditable()) {
-            throw new ElectionRuleException('Cannot upload nominee folder because the portal design is locked.');
-        }
+        return $this->runUnderTenantLock(function () use ($fileItems, $zipTmpPath): array {
+            $this->assertNominationsMutable('Nominee profile uploads');
 
-        $acceptedRows = $this->db->query("
-            SELECT d.id, d.position_id, d.nominee_voter_id, v.member_name, v.email
-            FROM nomination_decisions d
-            INNER JOIN voters v ON v.id = d.nominee_voter_id
-            WHERE d.status = 'accepted'
-        ")->fetchAll(PDO::FETCH_ASSOC);
+            $acceptedRows = $this->db->query("
+                SELECT d.id, d.position_id, d.nominee_voter_id, v.member_name, v.email
+                FROM nomination_decisions d
+                INNER JOIN voters v ON v.id = d.nominee_voter_id
+                WHERE d.status = 'accepted'
+            ")->fetchAll(PDO::FETCH_ASSOC);
 
-        if (empty($acceptedRows)) {
-            throw new ElectionRuleException('Mark at least one nominee as Accepted before uploading the nominees photos & write-ups folder.');
-        }
+            if (empty($acceptedRows)) {
+                throw new ElectionRuleException('Mark at least one nominee as Accepted before uploading the nominees photos & write-ups folder.');
+            }
 
-        $posTitles = [];
-        foreach ($this->tenant->positions as $p) {
-            $posTitles[(string)$p['id']] = (string)$p['title'];
-        }
+            $posTitles = [];
+            foreach ($this->tenant->positions as $p) {
+                $posTitles[(string)$p['id']] = (string)$p['title'];
+            }
 
         $tempExtractDir = null;
         $workItems = [];
@@ -576,12 +840,14 @@ class NominationEngine {
                 $totalUncompressed = 0;
                 $maxTotalBytes = 60 * 1024 * 1024;
 
+                $maxSingleEntryBytes = 10 * 1024 * 1024;
                 for ($i = 0; $i < $zip->numFiles; $i++) {
                     $stat = $zip->statIndex($i);
                     if (!is_array($stat)) {
                         continue;
                     }
-                    $entryName = str_replace('\\', '/', (string)($stat['name'] ?? ''));
+                    $rawArchiveName = (string)($stat['name'] ?? '');
+                    $entryName = str_replace('\\', '/', $rawArchiveName);
                     if ($entryName === '' || str_ends_with($entryName, '/')) {
                         continue;
                     }
@@ -592,23 +858,50 @@ class NominationEngine {
                         continue;
                     }
                     $size = (int)($stat['size'] ?? 0);
+                    if ($size > $maxSingleEntryBytes) {
+                        $zip->close();
+                        throw new InvalidArgumentException("ZIP entry '{$entryName}' exceeds the 10 MB per-file safety limit.");
+                    }
                     $totalUncompressed += $size;
                     if ($totalUncompressed > $maxTotalBytes) {
                         $zip->close();
                         throw new InvalidArgumentException('ZIP archive exceeds the 60 MB uncompressed safety limit.');
                     }
-                    $stream = $zip->getStream($entryName);
+                    // Open strictly by archive index or original raw entry name so Windows backslash entries work reliably
+                    $stream = method_exists($zip, 'getStreamIndex')
+                        ? $zip->getStreamIndex($i)
+                        : $zip->getStream($rawArchiveName);
                     if (!$stream) {
                         continue;
                     }
                     $destFile = $tempExtractDir . '/item_' . $i . '_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($entryName));
                     $out = fopen($destFile, 'wb');
-                    if ($out) {
-                        stream_copy_to_stream($stream, $out, 10 * 1024 * 1024);
-                        fclose($out);
-                        $workItems[] = ['path' => $destFile, 'rel' => $entryName];
+                    if (!$out) {
+                        fclose($stream);
+                        continue;
                     }
+                    $copied = 0;
+                    $truncated = false;
+                    while (!feof($stream)) {
+                        $chunk = fread($stream, 65536);
+                        if ($chunk === false) {
+                            break;
+                        }
+                        $copied += strlen($chunk);
+                        if ($copied > $maxSingleEntryBytes) {
+                            $truncated = true;
+                            break;
+                        }
+                        fwrite($out, $chunk);
+                    }
+                    fclose($out);
                     fclose($stream);
+                    if ($truncated) {
+                        @unlink($destFile);
+                        $zip->close();
+                        throw new InvalidArgumentException("ZIP entry '{$entryName}' exceeded the 10 MB decompressed size limit.");
+                    }
+                    $workItems[] = ['path' => $destFile, 'rel' => $entryName];
                 }
                 $zip->close();
             }
@@ -637,7 +930,12 @@ class NominationEngine {
                     continue;
                 }
 
-                $targets = self::matchAcceptedNomineesForFile($relPath, $acceptedRows, $posTitles);
+                $matchResult = self::matchAcceptedNomineesForFile($relPath, $acceptedRows, $posTitles);
+                if (!empty($matchResult['ambiguous'])) {
+                    $errors[] = "{$relPath}: ambiguous match across multiple distinct nominees — please assign manually.";
+                    continue;
+                }
+                $targets = $matchResult['targets'];
                 if (empty($targets)) {
                     $unmatchedFiles[] = $relPath;
                     continue;
@@ -684,15 +982,16 @@ class NominationEngine {
                 'errors'           => $errors,
             ];
         } finally {
-            if ($tempExtractDir !== null && is_dir($tempExtractDir)) {
-                foreach (scandir($tempExtractDir) ?: [] as $f) {
-                    if ($f !== '.' && $f !== '..') {
-                        @unlink($tempExtractDir . '/' . $f);
+                if ($tempExtractDir !== null && is_dir($tempExtractDir)) {
+                    foreach (scandir($tempExtractDir) ?: [] as $f) {
+                        if ($f !== '.' && $f !== '..') {
+                            @unlink($tempExtractDir . '/' . $f);
+                        }
                     }
+                    @rmdir($tempExtractDir);
                 }
-                @rmdir($tempExtractDir);
             }
-        }
+        });
     }
 
     /**
@@ -737,75 +1036,142 @@ class NominationEngine {
      * @return array{populated_positions: int, populated_candidates: int, photos_attached: int, writeups_attached: int, unchanged_positions: array<int, string>}
      */
     public function processAndPopulateNomineesList(string $actorLabel = 'Electoral Committee'): array {
-        $reg = $this->getCommitteeNominationsByPosition();
-        $acceptedByPos = [];
-        $photosAttached = 0;
-        $writeupsAttached = 0;
+        return $this->runUnderTenantLock(function () use ($actorLabel): array {
+            $this->assertNominationsMutable('Ballot candidate publication');
 
-        foreach ($reg['positions'] as $posBlock) {
-            $posId = (string)$posBlock['position_id'];
-            $cands = [];
-            foreach ($posBlock['nominees'] as $idx => $nom) {
-                if (($nom['status'] ?? '') !== 'accepted') {
-                    continue;
+            $reg = $this->getCommitteeNominationsByPosition();
+            $acceptedByPos = [];
+            $photosAttached = 0;
+            $writeupsAttached = 0;
+
+            foreach ($reg['positions'] as $posBlock) {
+                $posId = (string)$posBlock['position_id'];
+                $cands = [];
+                foreach ($posBlock['nominees'] as $nom) {
+                    // Require accepted decision AND at least one valid supporting nomination
+                    if (($nom['status'] ?? '') !== 'accepted' || (int)($nom['nomination_count'] ?? 0) < 1) {
+                        continue;
+                    }
+                    $photoUrl = trim((string)($nom['photo_url'] ?? ''));
+                    $writeup = trim((string)($nom['writeup_text'] ?? ''));
+                    $paragraphs = $writeup !== ''
+                        ? array_values(array_filter(array_map('trim', preg_split('/\R{2,}/', $writeup) ?: [])))
+                        : [];
+                    if ($photoUrl !== '') {
+                        $photosAttached++;
+                    }
+                    if (!empty($paragraphs)) {
+                        $writeupsAttached++;
+                    }
+                    $cands[] = [
+                        'id'         => $posId . '_nom_' . (int)$nom['nominee_voter_id'],
+                        'voter_id'   => (int)$nom['nominee_voter_id'],
+                        'name'       => (string)$nom['member_name'],
+                        'subtitle'   => ((string)$nom['member_group'] !== '' && (string)$nom['member_group'] !== 'Member')
+                            ? (string)$nom['member_group']
+                            : 'Accredited Nominee',
+                        'photoUrl'   => $photoUrl,
+                        'statements' => $paragraphs,
+                    ];
                 }
-                $photoUrl = trim((string)($nom['photo_url'] ?? ''));
-                $writeup = trim((string)($nom['writeup_text'] ?? ''));
-                $paragraphs = $writeup !== ''
-                    ? array_values(array_filter(array_map('trim', preg_split('/\R{2,}/', $writeup) ?: [])))
-                    : [];
-                if ($photoUrl !== '') {
-                    $photosAttached++;
+                if (!empty($cands)) {
+                    $acceptedByPos[$posId] = $cands;
                 }
-                if (!empty($paragraphs)) {
-                    $writeupsAttached++;
-                }
-                $cands[] = [
-                    'id'         => $posId . '_nom_' . (int)$nom['nominee_voter_id'],
-                    'name'       => (string)$nom['member_name'],
-                    'subtitle'   => ((string)$nom['member_group'] !== '' && (string)$nom['member_group'] !== 'Member')
-                        ? (string)$nom['member_group']
-                        : 'Accredited Nominee',
-                    'photoUrl'   => $photoUrl,
-                    'statements' => $paragraphs,
-                ];
             }
-            if (!empty($cands)) {
-                $acceptedByPos[$posId] = $cands;
+
+            if (empty($acceptedByPos)) {
+                // If previously published nominees were all declined/withdrawn, still reconcile stale nomination-sourced candidates out of config.json
+                if (!$this->tenant->isDemo) {
+                    TenantManager::applyNominatedCandidatesToTenant($this->tenant->tenantId, [], true, true);
+                }
+                throw new ElectionRuleException('No accepted nominations with valid support were found (any previously published nominees without active acceptance have been cleared). Mark at least one nominated member as Accepted before pressing Submit.');
             }
-        }
 
-        if (empty($acceptedByPos)) {
-            throw new ElectionRuleException('No accepted nominations found. Mark at least one nominee as Accepted before pressing Submit.');
-        }
+            // Require a verified config.json backup on non-demo tenants before mutating DB/config
+            $cfgFile = $this->tenant->tenantDir . '/config.json';
+            $origCfgBytes = false;
+            if (!$this->tenant->isDemo) {
+                $origCfgBytes = is_file($cfgFile) ? file_get_contents($cfgFile) : false;
+                if (!is_string($origCfgBytes) || $origCfgBytes === '' || !is_array(json_decode($origCfgBytes, true))) {
+                    throw new RuntimeException('Unable to read tenant configuration backup before publishing nominees.');
+                }
+            }
 
-        $applied = TenantManager::applyNominatedCandidatesToTenant($this->tenant->tenantId, $acceptedByPos);
-        $now = date('Y-m-d H:i:s');
-        $this->setSetting('nominations_processed_at', $now);
-        $this->setSetting('nominations_open', '0');
+            $now = date('Y-m-d H:i:s');
+            $isSqlite = ($this->tenant->dbType === 'sqlite');
+            $txStarted = false;
+            $configPublished = false;
+            $applied = null;
+            try {
+                if ($isSqlite) {
+                    $this->db->exec('BEGIN IMMEDIATE');
+                    $txStarted = true;
+                } elseif (!$this->db->inTransaction()) {
+                    $this->db->beginTransaction();
+                    $txStarted = true;
+                }
+                $this->setSetting('nominations_open', '0');
+                $this->setSetting('nominations_processed_at', $now);
 
-        $this->recordAudit('NOMINATIONS_PROCESSED', [
-            'actor'                => $actorLabel,
-            'populated_positions'  => $applied['populated_positions'],
-            'populated_candidates' => $applied['populated_candidates'],
-            'photos_attached'      => $photosAttached,
-            'writeups_attached'    => $writeupsAttached,
-            'unchanged_positions'  => $applied['unchanged_positions'],
-        ]);
+                $applied = TenantManager::applyNominatedCandidatesToTenant($this->tenant->tenantId, $acceptedByPos, true, false, true);
+                $configPublished = true;
 
-        return [
-            'populated_positions'  => $applied['populated_positions'],
-            'populated_candidates' => $applied['populated_candidates'],
-            'photos_attached'      => $photosAttached,
-            'writeups_attached'    => $writeupsAttached,
-            'unchanged_positions'  => $applied['unchanged_positions'],
-        ];
+                if ($isSqlite) {
+                    $this->db->exec('COMMIT');
+                } elseif ($txStarted) {
+                    $this->db->commit();
+                }
+            } catch (\Throwable $e) {
+                if ($txStarted) {
+                    try {
+                        if ($isSqlite) {
+                            $this->db->exec('ROLLBACK');
+                        } elseif ($this->db->inTransaction()) {
+                            $this->db->rollBack();
+                        }
+                    } catch (\Throwable $ignored) {
+                    }
+                }
+                // Restore prior config.json atomically if config was published before DB commit failed
+                if ($configPublished && is_string($origCfgBytes) && $origCfgBytes !== '') {
+                    $decodedOrig = json_decode($origCfgBytes, true);
+                    if (is_array($decodedOrig)) {
+                        TenantManager::writeJsonAtomic($cfgFile, $decodedOrig);
+                        Database::resetConnections();
+                    }
+                }
+                throw $e;
+            }
+
+            if (is_array($applied) && isset($applied['tenant']) && $applied['tenant'] instanceof TenantConfig) {
+                $this->tenant = $applied['tenant'];
+            }
+
+            $this->recordAudit('NOMINATIONS_PROCESSED', [
+                'actor'                => $actorLabel,
+                'populated_positions'  => $applied['populated_positions'],
+                'populated_candidates' => $applied['populated_candidates'],
+                'photos_attached'      => $photosAttached,
+                'writeups_attached'    => $writeupsAttached,
+                'cleared_positions'    => $applied['cleared_positions'] ?? [],
+                'unchanged_positions'  => $applied['unchanged_positions'],
+            ]);
+
+            return [
+                'populated_positions'  => $applied['populated_positions'],
+                'populated_candidates' => $applied['populated_candidates'],
+                'photos_attached'      => $photosAttached,
+                'writeups_attached'    => $writeupsAttached,
+                'cleared_positions'    => $applied['cleared_positions'] ?? [],
+                'unchanged_positions'  => $applied['unchanged_positions'],
+            ];
+        });
     }
 
     /**
      * Whether full nominations reset (clearing nominees, photos, bios, and populated ballot candidates)
      * is permitted. Strictly allowed ONLY during the testing/review period (Demo, Unpaid Sandbox,
-     * or Review Mode before constitutional modification deadline and poll closure).
+     * or Review Mode before constitutional modification deadline, official ballots, and poll closure).
      */
     public function canResetNominations(): bool {
         if ($this->tenant->isDemo) {
@@ -814,103 +1180,153 @@ class NominationEngine {
         if ($this->tenant->isDesignFinalized() || $this->voteEngine->isPollsFormallyClosed()) {
             return false;
         }
+        if (!$this->tenant->isSandbox() && $this->voteEngine->hasOfficialBallots()) {
+            return false;
+        }
         return $this->tenant->isSandbox() || $this->tenant->isDesignEditable();
     }
 
     /**
-     * Testing-period full nominations reset:
-     *  - Removes all member & committee nomination entries (nominations)
-     *  - Removes all Accept/Decline decisions, photo links, and goals write-up bios (nomination_decisions)
-     *  - Deletes uploaded nominee/candidate passport photos from tenants/<slug>/uploads/ (preserving org logo & constitution)
-     *  - For non-demo tenants: clears populated candidates from config.json positions (returning /nominees & ballot to awaiting nominations)
-     *  - Reopens the nominations period and clears the last-processed timestamp for fresh testing.
+     * Testing-period full nominations reset (atomic DB transaction first, then config update,
+     * deferring photo file deletion until authoritative DB and config mutations succeed).
      *
      * @return array{cleared_nominations: int, cleared_decisions: int, cleared_bios: int, cleared_candidates: int, deleted_photos: int}
      */
     public function resetNominationsState(string $actorLabel = 'Electoral Committee'): array {
-        if (!$this->canResetNominations()) {
-            if ($this->tenant->isDesignFinalized()) {
-                throw new ElectionRuleException('Nominations cannot be reset after the portal design has been finalized and baked in stone.');
+        $slug = $this->tenant->tenantId;
+        $runReset = function () use ($actorLabel): array {
+            if (!$this->canResetNominations()) {
+                if ($this->tenant->isDesignFinalized()) {
+                    throw new ElectionRuleException('Nominations cannot be reset after the portal design has been finalized and baked in stone.');
+                }
+                if ($this->voteEngine->isPollsFormallyClosed()) {
+                    throw new ElectionRuleException('Nominations cannot be reset after polls have formally closed.');
+                }
+                if (!$this->tenant->isSandbox() && $this->voteEngine->hasOfficialBallots()) {
+                    throw new ElectionRuleException('Nominations cannot be reset after official voting has begun.');
+                }
+                $reason = $this->tenant->designLockReason();
+                throw new ElectionRuleException(
+                    $reason !== ''
+                        ? ('Nominations reset is only available during the testing period. ' . $reason)
+                        : 'Nominations reset is strictly prohibited on locked live production elections.'
+                );
             }
-            if ($this->voteEngine->isPollsFormallyClosed()) {
-                throw new ElectionRuleException('Nominations cannot be reset after polls have formally closed.');
-            }
-            $reason = $this->tenant->designLockReason();
-            throw new ElectionRuleException(
-                $reason !== ''
-                    ? ('Nominations reset is only available during the testing period. ' . $reason)
-                    : 'Nominations reset is strictly prohibited on locked live production elections.'
-            );
-        }
 
-        // Snapshot counts & referenced media URLs before clearing
-        $clearedNominations = (int)$this->db->query('SELECT COUNT(*) FROM nominations')->fetchColumn();
-        $clearedDecisions = (int)$this->db->query('SELECT COUNT(*) FROM nomination_decisions')->fetchColumn();
-        $clearedBios = (int)$this->db->query("SELECT COUNT(*) FROM nomination_decisions WHERE writeup_text IS NOT NULL AND TRIM(writeup_text) != ''")->fetchColumn();
-        $decisionPhotoUrls = [];
-        $photoRows = $this->db->query("SELECT DISTINCT photo_url FROM nomination_decisions WHERE photo_url IS NOT NULL AND TRIM(photo_url) != ''")->fetchAll(PDO::FETCH_COLUMN);
-        if (is_array($photoRows)) {
-            foreach ($photoRows as $u) {
-                $uStr = trim((string)$u);
-                if ($uStr !== '') {
-                    $decisionPhotoUrls[] = $uStr;
+            // Snapshot counts & referenced media URLs before clearing
+            $clearedNominations = (int)$this->db->query('SELECT COUNT(*) FROM nominations')->fetchColumn();
+            $clearedDecisions = (int)$this->db->query('SELECT COUNT(*) FROM nomination_decisions')->fetchColumn();
+            $clearedBios = (int)$this->db->query("SELECT COUNT(*) FROM nomination_decisions WHERE writeup_text IS NOT NULL AND TRIM(writeup_text) != ''")->fetchColumn();
+            $decisionPhotoUrls = [];
+            $photoRows = $this->db->query("SELECT DISTINCT photo_url FROM nomination_decisions WHERE photo_url IS NOT NULL AND TRIM(photo_url) != ''")->fetchAll(PDO::FETCH_COLUMN);
+            if (is_array($photoRows)) {
+                foreach ($photoRows as $u) {
+                    $uStr = trim((string)$u);
+                    if ($uStr !== '') {
+                        $decisionPhotoUrls[] = $uStr;
+                    }
                 }
             }
-        }
 
-        // Clear populated candidates from config.json first for non-demo tenants (before mutating SQLite)
-        $clearedCandidates = 0;
-        $deletedPhotos = 0;
-        if (!$this->tenant->isDemo) {
-            $clearRes = TenantManager::clearTenantCandidates($this->tenant->tenantId, true);
-            $this->tenant = $clearRes['tenant'];
-            $clearedCandidates = (int)$clearRes['cleared_candidates'];
-            $deletedPhotos += (int)$clearRes['deleted_photos'];
-            $this->db = Database::forTenant($this->tenant);
-            $this->voteEngine = new VoteEngine($this->tenant, $this->db);
-            $this->ensureSchema();
-        }
-
-        // Transactionally clear nominations & decisions tables and reopen nominations
-        $startedTx = false;
-        if (!$this->db->inTransaction()) {
-            $this->db->beginTransaction();
-            $startedTx = true;
-        }
-        try {
-            $this->db->exec('DELETE FROM nominations');
-            $this->db->exec('DELETE FROM nomination_decisions');
-            $this->setSetting('nominations_open', '1');
-            $this->setSetting('nominations_processed_at', '');
-            if ($startedTx) {
-                $this->db->commit();
+            // Require verified config.json backup before mutating DB/config so reset is all-or-nothing
+            $cfgFile = $this->tenant->tenantDir . '/config.json';
+            $origCfgBytes = false;
+            if (!$this->tenant->isDemo) {
+                $origCfgBytes = is_file($cfgFile) ? file_get_contents($cfgFile) : false;
+                if (!is_string($origCfgBytes) || $origCfgBytes === '' || !is_array(json_decode($origCfgBytes, true))) {
+                    throw new RuntimeException('Unable to read tenant configuration backup before resetting nominations.');
+                }
             }
-        } catch (\Throwable $e) {
-            if ($startedTx && $this->db->inTransaction()) {
-                $this->db->rollBack();
+
+            // 1. Hold open DB transaction while clearing nominations/decisions AND config.json together
+            $isSqlite = ($this->tenant->dbType === 'sqlite');
+            $startedTx = false;
+            $configCleared = false;
+            $clearedCandidates = 0;
+            $configPhotoUrls = [];
+            $reloadedTenant = $this->tenant;
+            try {
+                if ($isSqlite) {
+                    $this->db->exec('BEGIN IMMEDIATE');
+                    $startedTx = true;
+                } elseif (!$this->db->inTransaction()) {
+                    $this->db->beginTransaction();
+                    $startedTx = true;
+                }
+                $this->db->exec('DELETE FROM nominations');
+                $this->db->exec('DELETE FROM nomination_decisions');
+                $this->setSetting('nominations_open', '1');
+                $this->setSetting('nominations_processed_at', '');
+
+                if (!$this->tenant->isDemo) {
+                    $clearRes = TenantManager::clearTenantCandidates($this->tenant->tenantId, false, true, true);
+                    $reloadedTenant = $clearRes['tenant'];
+                    $clearedCandidates = (int)$clearRes['cleared_candidates'];
+                    $configPhotoUrls = is_array($clearRes['photo_urls'] ?? null) ? $clearRes['photo_urls'] : [];
+                    $configCleared = true;
+                }
+
+                if ($startedTx) {
+                    if ($isSqlite) {
+                        $this->db->exec('COMMIT');
+                    } else {
+                        $this->db->commit();
+                    }
+                }
+            } catch (\Throwable $e) {
+                if ($startedTx) {
+                    try {
+                        if ($isSqlite) {
+                            $this->db->exec('ROLLBACK');
+                        } elseif ($this->db->inTransaction()) {
+                            $this->db->rollBack();
+                        }
+                    } catch (\Throwable $ignored) {
+                    }
+                }
+                if ($configCleared && is_string($origCfgBytes) && $origCfgBytes !== '') {
+                    $decodedOrig = json_decode($origCfgBytes, true);
+                    if (is_array($decodedOrig)) {
+                        TenantManager::writeJsonAtomic($cfgFile, $decodedOrig);
+                        Database::resetConnections();
+                    }
+                }
+                throw $e;
             }
-            throw $e;
-        }
 
-        // Delete any remaining uploaded nominee photos referenced by nomination_decisions (and demo uploads)
-        $deletedPhotos += TenantManager::deleteUploadedNomineePhotos($this->tenant->tenantId, $decisionPhotoUrls);
+            if (!$this->tenant->isDemo) {
+                $this->tenant = $reloadedTenant;
+                Database::resetConnections();
+                $this->db = Database::forTenant($this->tenant);
+                $this->voteEngine = new VoteEngine($this->tenant, $this->db);
+                $this->ensureSchema();
+            }
 
-        $this->recordAudit('NOMINATIONS_RESET', [
-            'actor'               => $actorLabel,
-            'cleared_nominations' => $clearedNominations,
-            'cleared_decisions'   => $clearedDecisions,
-            'cleared_bios'        => $clearedBios,
-            'cleared_candidates'  => $clearedCandidates,
-            'deleted_photos'      => $deletedPhotos,
-        ]);
+            // 3. Delete uploaded nominee photos ONLY after both DB and config commits have succeeded
+            $allPhotoUrls = array_values(array_unique(array_merge($decisionPhotoUrls, $configPhotoUrls)));
+            $deletedPhotos = TenantManager::deleteUploadedNomineePhotos($this->tenant->tenantId, $allPhotoUrls);
 
-        return [
-            'cleared_nominations' => $clearedNominations,
-            'cleared_decisions'   => $clearedDecisions,
-            'cleared_bios'        => $clearedBios,
-            'cleared_candidates'  => $clearedCandidates,
-            'deleted_photos'      => $deletedPhotos,
-        ];
+            $this->recordAudit('NOMINATIONS_RESET', [
+                'actor'               => $actorLabel,
+                'cleared_nominations' => $clearedNominations,
+                'cleared_decisions'   => $clearedDecisions,
+                'cleared_bios'        => $clearedBios,
+                'cleared_candidates'  => $clearedCandidates,
+                'deleted_photos'      => $deletedPhotos,
+            ]);
+
+            return [
+                'cleared_nominations' => $clearedNominations,
+                'cleared_decisions'   => $clearedDecisions,
+                'cleared_bios'        => $clearedBios,
+                'cleared_candidates'  => $clearedCandidates,
+                'deleted_photos'      => $deletedPhotos,
+            ];
+        };
+
+        return $this->tenant->isDemo
+            ? $runReset()
+            : TenantManager::withTenantLock($slug, $runReset);
     }
 
     private function recordAudit(string $action, array $details): void {
@@ -1007,12 +1423,21 @@ class NominationEngine {
             }
         }
 
-        $candidates = !empty($exactMatches) ? $exactMatches : [];
-        if (empty($candidates) && !empty($tokenMatches)) {
-            // Only accept token match if all matched rows refer to the SAME person
+        $candidates = [];
+        $ambiguous = false;
+        if (!empty($exactMatches)) {
+            $uniqueExactVoters = array_unique(array_map(static fn($r) => (int)$r['nominee_voter_id'], $exactMatches));
+            if (count($uniqueExactVoters) === 1) {
+                $candidates = $exactMatches;
+            } else {
+                $ambiguous = true;
+            }
+        } elseif (!empty($tokenMatches)) {
             $uniqueVoterIds = array_unique(array_map(static fn($r) => (int)$r['nominee_voter_id'], $tokenMatches));
             if (count($uniqueVoterIds) === 1) {
                 $candidates = $tokenMatches;
+            } else {
+                $ambiguous = true;
             }
         }
 
@@ -1027,11 +1452,11 @@ class NominationEngine {
                 }
             }
             if (!empty($posFiltered)) {
-                return $posFiltered;
+                return ['targets' => $posFiltered, 'ambiguous' => false];
             }
         }
 
-        return $candidates;
+        return ['targets' => $candidates, 'ambiguous' => $ambiguous];
     }
 
     private static function sanitizePlainWriteup(string $raw): string {
@@ -1054,10 +1479,48 @@ class NominationEngine {
         if ($zip->open($filePath) !== true) {
             throw new InvalidArgumentException('Invalid DOCX write-up file.');
         }
-        $xmlContent = $zip->getFromName('word/document.xml');
-        $zip->close();
-        if (!is_string($xmlContent) || trim($xmlContent) === '') {
+        if ($zip->numFiles > 250) {
+            $zip->close();
+            throw new InvalidArgumentException('DOCX archive exceeds the maximum allowed entry count.');
+        }
+        $docIdx = $zip->locateName('word/document.xml');
+        if ($docIdx === false) {
+            $zip->close();
             throw new InvalidArgumentException('DOCX write-up is missing word/document.xml.');
+        }
+        $stat = $zip->statIndex($docIdx);
+        $maxXmlBytes = 2 * 1024 * 1024;
+        if (is_array($stat) && (int)($stat['size'] ?? 0) > $maxXmlBytes) {
+            $zip->close();
+            throw new InvalidArgumentException('DOCX document XML exceeds the 2 MB decompressed safety limit.');
+        }
+        $stream = method_exists($zip, 'getStreamIndex')
+            ? $zip->getStreamIndex($docIdx)
+            : $zip->getStream('word/document.xml');
+        if (!$stream) {
+            $zip->close();
+            throw new InvalidArgumentException('Unable to stream word/document.xml from DOCX.');
+        }
+        $xmlContent = '';
+        $totalRead = 0;
+        while (!feof($stream)) {
+            $chunk = fread($stream, 65536);
+            if ($chunk === false) {
+                break;
+            }
+            $totalRead += strlen($chunk);
+            if ($totalRead > $maxXmlBytes) {
+                fclose($stream);
+                $zip->close();
+                throw new InvalidArgumentException('DOCX document XML exceeded the 2 MB decompressed safety limit.');
+            }
+            $xmlContent .= $chunk;
+        }
+        fclose($stream);
+        $zip->close();
+
+        if (trim($xmlContent) === '') {
+            throw new InvalidArgumentException('DOCX write-up XML is empty.');
         }
 
         $dom = new DOMDocument();

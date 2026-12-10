@@ -11,14 +11,18 @@ use ElectionEngine\VoteEngine;
 ee_start_session(false);
 
 $engine = new VoteEngine($tenant);
+$sessKey = $tenant->sessionKey();
 $clientIp = VoteEngine::getTrustedClientIp();
 $selfCleanUrl = $isPractice ? $tenant->url('practice') : $tenant->url();
 $submitUrl = $isPractice ? $tenant->url('practice/submit') : $tenant->url('submit');
 $tokenSessionKey = $isPractice ? 'practice_voter_token' : 'verified_voter_token';
-$csrfToken = ee_csrf_token($tenant->tenantId, 'csrf_token');
+$hashSessionKey = $isPractice ? 'practice_voter_token_hash' : 'verified_voter_token_hash';
+$csrfToken = ee_csrf_token($sessKey, 'csrf_token');
 
 $incomingGetToken = (isset($_GET['token']) && is_string($_GET['token'])) ? trim($_GET['token']) : '';
+$incomingGetInvite = (isset($_GET['invite']) && is_string($_GET['invite'])) ? trim($_GET['invite']) : '';
 $incomingPostToken = (isset($_POST['token']) && is_string($_POST['token'])) ? trim($_POST['token']) : '';
+$incomingPostInvite = (isset($_POST['invite_token']) && is_string($_POST['invite_token'])) ? trim($_POST['invite_token']) : '';
 $incomingPostPart1 = (isset($_POST['token_part1']) && is_string($_POST['token_part1'])) ? trim($_POST['token_part1']) : '';
 $incomingPostPart2 = (isset($_POST['token_part2']) && is_string($_POST['token_part2'])) ? trim($_POST['token_part2']) : '';
 if ($incomingPostPart1 !== '' || $incomingPostPart2 !== '') {
@@ -27,25 +31,32 @@ if ($incomingPostPart1 !== '' || $incomingPostPart2 !== '') {
     $p2Clean = VoteEngine::cleanToken($incomingPostPart2);
     $combinedParts = $p1Clean . $p2Clean;
     if ($combinedParts !== '') {
-        if ($prefixClean !== '' && str_starts_with($combinedParts, $prefixClean) && strlen($combinedParts) > 8 && $combinedParts !== 'TESTPREVIEW') {
+        // Only strip a duplicated org prefix when the user typed/pasted the prefix + full code (>12 chars or single-box paste),
+        // NOT when a valid 2-block payload happens to start with the org prefix (e.g. ABCDEF-234567 -> ABCDEF-ABCDEF-234567).
+        $isTwoBlockPayload = ($p1Clean !== '' && $p2Clean !== '' && strlen($p1Clean) <= 6 && strlen($p2Clean) <= 7);
+        if (!$isTwoBlockPayload && $prefixClean !== '' && str_starts_with($combinedParts, $prefixClean) && strlen($combinedParts) > 8 && $combinedParts !== 'TESTPREVIEW') {
+            $incomingPostToken = $combinedParts;
+        } elseif ($isTwoBlockPayload && $prefixClean !== '' && str_starts_with($combinedParts, $prefixClean) && strlen($combinedParts) > 12 && $combinedParts !== 'TESTPREVIEW') {
             $incomingPostToken = $combinedParts;
         } else {
             $incomingPostToken = $tenant->shortCode . '-' . $p1Clean . '-' . $p2Clean;
         }
     }
 }
-$sessionToken = ee_session_get($tenant->tenantId, $tokenSessionKey, '');
+$sessionToken = ee_session_get($sessKey, $tokenSessionKey, '');
 $sessionToken = is_string($sessionToken) ? trim($sessionToken) : '';
+$sessionTokenHash = ee_session_get($sessKey, $hashSessionKey, '');
+$sessionTokenHash = is_string($sessionTokenHash) ? trim($sessionTokenHash) : '';
 $isOperaMini = ee_is_opera_mini_ua();
 $entryProofPurpose = $isPractice ? 'entry_practice' : 'entry_official';
 
 $errorMessage = '';
-$sessErr = ee_session_get($tenant->tenantId, 'vote_error', '');
+$sessErr = ee_session_get($sessKey, 'vote_error', '');
 if (is_string($sessErr) && $sessErr !== '') {
     $errorMessage = trim($sessErr);
-    ee_session_unset($tenant->tenantId, 'vote_error');
+    ee_session_unset($sessKey, 'vote_error');
 } elseif (isset($_GET['errp']) && is_string($_GET['errp'])) {
-    $errPayload = ee_verify_stateless_proof($tenant->appSecret, $tenant->tenantId, $_GET['errp'], 'vote_error');
+    $errPayload = ee_verify_stateless_proof($tenant->appSecret, $sessKey, $_GET['errp'], 'vote_error');
     if (is_array($errPayload) && !empty($errPayload['m']) && is_string($errPayload['m'])) {
         $errorMessage = trim($errPayload['m']);
     }
@@ -54,102 +65,160 @@ if (is_string($sessErr) && $sessErr !== '') {
 $voter = null;
 $tokenInvalid = false;
 $tokenRateLimited = false;
+$pendingConfirmInvite = '';
+$pendingConfirmToken = '';
+$pendingConfirmName = '';
 $primaryPollsClosed = (!$isPractice && $engine->isPollsClosed());
 $activeRunoff = (!$isPractice && $primaryPollsClosed) ? $engine->getActiveRunoffRound() : null;
 $isRunoffActive = ($activeRunoff !== null);
 $pollsClosed = ($primaryPollsClosed && !$isRunoffActive);
 $windowExpired = (!$isPractice && !$pollsClosed && !$isRunoffActive && $tenant->isVotingWindowExpired());
+$inEditableReviewMode = (!$isPractice && !$tenant->isDemo && !$tenant->isSandbox() && $tenant->isDesignEditable());
 $scheduleOpen = $tenant->isPollsOpenBySchedule($isPractice);
 
-$submittedToken = '';
-$isTokenPost = (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $incomingPostToken !== '');
-if ($isTokenPost) {
+$isAuthPost = (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($incomingPostToken !== '' || $incomingPostInvite !== ''));
+if ($isAuthPost) {
     $postedCsrf = (isset($_POST['csrf_token']) && is_string($_POST['csrf_token'])) ? $_POST['csrf_token'] : '';
     $postedFormProof = (isset($_POST['form_proof']) && is_string($_POST['form_proof'])) ? $_POST['form_proof'] : '';
     $sessionCsrfOk = ($postedCsrf !== '' && hash_equals($csrfToken, $postedCsrf));
     $statelessProofOk = (!$sessionCsrfOk && $postedFormProof !== '' && ee_is_same_origin_post()
-        && ee_verify_stateless_proof($tenant->appSecret, $tenant->tenantId, $postedFormProof, $entryProofPurpose) !== null);
+        && ee_verify_stateless_proof($tenant->appSecret, $sessKey, $postedFormProof, $entryProofPurpose) !== null);
     if (!$sessionCsrfOk && !$statelessProofOk) {
-        $errorMessage = 'Security session expired or browser cookies were blocked. Please refresh this page and enter your access code again.';
+        $errorMessage = 'Security session expired or browser cookies were blocked. Please refresh this page and try again.';
     } else {
-        $submittedToken = $incomingPostToken;
-    }
-} elseif ($incomingGetToken !== '') {
-    $submittedToken = $incomingGetToken;
-}
+        $isDryRunSubmit = ($incomingPostToken !== '' && $engine->isDryRunToken($incomingPostToken));
+        $needsOfficialThrottle = (!$isPractice && !$isDryRunSubmit);
+        $rl = $needsOfficialThrottle
+            ? $engine->reserveAuthAttempt('token_lookup', $clientIp, 900, 15)
+            : ['allowed' => true, 'retry_after' => 0];
 
-if ($submittedToken !== '') {
-    $needsOfficialThrottle = (!$isPractice && !$engine->isDryRunToken($submittedToken));
-    $rl = $needsOfficialThrottle
-        ? $engine->reserveAuthAttempt('token_lookup', $clientIp, 900, 15)
-        : ['allowed' => true, 'retry_after' => 0];
+        if (!$rl['allowed']) {
+            http_response_code(429);
+            $tokenRateLimited = true;
+            $errorMessage = sprintf(
+                'Too many invalid access code attempts. Please wait %d minute(s) and try again.',
+                max(1, (int)ceil($rl['retry_after'] / 60))
+            );
+        } else {
+            $verified = null;
+            $verifiedHash = '';
+            $verifiedRawToken = '';
 
-    if (!$rl['allowed']) {
-        http_response_code(429);
-        $tokenRateLimited = true;
-        $errorMessage = sprintf(
-            'Too many invalid access code attempts. Please wait %d minute(s) and try again.',
-            max(1, (int)ceil($rl['retry_after'] / 60))
-        );
-    } else {
-        $verified = $engine->verifyToken($submittedToken, $isPractice);
-        if ($verified) {
-            if ($needsOfficialThrottle) {
-                $engine->clearAuthFailures('token_lookup', $clientIp);
+            if ($incomingPostInvite !== '') {
+                if ($isPractice) {
+                    $errorMessage = 'Personal voting invitation links are for official ballots only. Use the Practice Ballot code below to rehearse.';
+                } else {
+                    $verified = $engine->verifySignedInviteToken($incomingPostInvite);
+                    if (is_array($verified) && !empty($verified['token_hash'])) {
+                        $verifiedHash = (string)$verified['token_hash'];
+                    }
+                }
+            } elseif ($incomingPostToken !== '') {
+                $verified = $engine->verifyToken($incomingPostToken, $isPractice);
+                if (is_array($verified)) {
+                    $verifiedRawToken = $incomingPostToken;
+                    $verifiedHash = !empty($verified['is_test'])
+                        ? ''
+                        : VoteEngine::hashTokenWithSecret($incomingPostToken, $tenant->appSecret);
+                }
             }
-            if ($sessionToken === '' || VoteEngine::cleanToken($sessionToken) !== VoteEngine::cleanToken($submittedToken)) {
+
+            if ($verified) {
+                if ($needsOfficialThrottle) {
+                    $engine->clearAuthFailures('token_lookup', $clientIp);
+                }
                 if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                     session_regenerate_id(true);
                 }
-                ee_session_set($tenant->tenantId, 'csrf_token', bin2hex(random_bytes(24)));
-            }
-            ee_session_set($tenant->tenantId, $tokenSessionKey, $submittedToken);
-            if (!$isPractice) {
-                ee_session_set($tenant->tenantId, 'verified_voter_scope', !empty($verified['is_test']) ? 'dry_run' : 'official');
-            }
-            $shouldRedirect303 = (php_sapi_name() !== 'cli' && !$isTokenPost && !$isOperaMini);
-            if ($shouldRedirect303) {
-                $engine->recordVisit($selfCleanUrl, $submittedToken);
-                if (session_status() === PHP_SESSION_ACTIVE) {
-                    session_write_close();
+                ee_session_set($sessKey, 'csrf_token', bin2hex(random_bytes(24)));
+                ee_session_set($sessKey, $tokenSessionKey, $verifiedRawToken);
+                ee_session_set($sessKey, $hashSessionKey, $verifiedHash);
+                if (!$isPractice) {
+                    ee_session_set($sessKey, 'verified_voter_scope', !empty($verified['is_test']) ? 'dry_run' : 'official');
                 }
-                header('Location: ' . $selfCleanUrl, true, 303);
-                exit;
+                // Record AGM attendance strictly on confirmed POST (never on passive GET links)
+                if ($tenant->isAgmMode() && $scheduleOpen && !$pollsClosed && !empty($verified['id'])) {
+                    $engine->recordCheckIn((int)$verified['id']);
+                }
+                $sessionToken = $verifiedRawToken;
+                $sessionTokenHash = $verifiedHash;
+            } else {
+                $tokenInvalid = true;
+                ee_session_unset($sessKey, $tokenSessionKey, $hashSessionKey);
+                if (!$isPractice) {
+                    ee_session_unset($sessKey, 'verified_voter_scope');
+                }
+                $sessionToken = '';
+                $sessionTokenHash = '';
             }
-            $sessionToken = $submittedToken;
+        }
+    }
+} elseif ($incomingGetInvite !== '') {
+    if ($isPractice) {
+        $errorMessage = 'Personal voting invitation links cannot be used in the Practice Sandbox. Please use your practice code below.';
+    } else {
+        // GET invite link: read-only preview — NEVER mutates session or marks attendance until confirmed via POST
+        $previewVoter = $engine->verifySignedInviteToken($incomingGetInvite);
+        if (is_array($previewVoter)) {
+            $pendingConfirmInvite = $incomingGetInvite;
+            $pendingConfirmName = (string)($previewVoter['member_name'] ?? 'Accredited Member');
         } else {
             $tokenInvalid = true;
-            ee_session_unset($tenant->tenantId, $tokenSessionKey);
-            if (!$isPractice) {
-                ee_session_unset($tenant->tenantId, 'verified_voter_scope');
-            }
-            $sessionToken = '';
+            $errorMessage = 'This personal voting invitation link is invalid or has expired. Please enter your personal access code below or contact ' . $tenant->contactLabel . '.';
         }
+    }
+} elseif ($incomingGetToken !== '') {
+    // GET ?token=: allow confirmation POST interstitial ONLY for dry-run practice tokens or bundled demo;
+    // reject raw official voting credentials in URLs for live organizations
+    if ($isPractice || $tenant->isDemo || $engine->isDryRunToken($incomingGetToken)) {
+        $previewVoter = $engine->verifyToken($incomingGetToken, $isPractice);
+        if (is_array($previewVoter)) {
+            $pendingConfirmToken = $incomingGetToken;
+            $pendingConfirmName = (string)($previewVoter['member_name'] ?? 'Sample Voter');
+        } else {
+            $tokenInvalid = true;
+        }
+    } else {
+        $errorMessage = 'For your security, personal access codes are not accepted via URL links. Please enter your access code in the form below or use your signed invitation link.';
     }
 }
 
 $token = $sessionToken;
-$engine->recordVisit($_SERVER['REQUEST_URI'] ?? $selfCleanUrl, $token);
+$tokenHashActive = $isPractice ? '' : $sessionTokenHash;
+$reqMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$isPassivePreviewRead = (in_array($reqMethod, ['GET', 'HEAD'], true) && ($incomingGetInvite !== '' || $incomingGetToken !== ''));
+if (!$isPassivePreviewRead) {
+    $visitTokenMarker = $token !== '' ? $token : ($tokenHashActive !== '' ? 'verified_invite' : '');
+    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $selfCleanUrl, $visitTokenMarker);
+}
 
-if ($token !== '' && !$tokenInvalid && !$tokenRateLimited) {
-    $voter = $engine->verifyToken($token, $isPractice);
-    if ($voter) {
-        $ua = (isset($_SERVER['HTTP_USER_AGENT']) && is_string($_SERVER['HTTP_USER_AGENT'])) ? $_SERVER['HTTP_USER_AGENT'] : '';
-        $isBot = (bool)preg_match('/(WhatsApp|facebookexternalhit|Facebot|Twitterbot|Slackbot|TelegramBot|LinkedInBot|Discordbot|Googlebot|bingbot|Applebot|Preview)/i', $ua);
-        if ($tenant->isAgmMode() && $scheduleOpen && !$pollsClosed && !empty($voter['id']) && !$isBot) {
-            $engine->recordCheckIn((int)$voter['id']);
+if (!$tokenInvalid && !$tokenRateLimited) {
+    if ($token !== '') {
+        $voter = $engine->verifyToken($token, $isPractice);
+        if (!$voter) {
+            $tokenInvalid = true;
+            ee_session_unset($sessKey, $tokenSessionKey, $hashSessionKey);
+            if (!$isPractice) {
+                ee_session_unset($sessKey, 'verified_voter_scope');
+            }
+            $token = '';
+            $tokenHashActive = '';
         }
-    } else {
-        $tokenInvalid = true;
-        ee_session_unset($tenant->tenantId, $tokenSessionKey);
-        if (!$isPractice) {
-            ee_session_unset($tenant->tenantId, 'verified_voter_scope');
+    } elseif ($tokenHashActive !== '') {
+        $voter = $engine->verifyVoterByHash($tokenHashActive);
+        if (!$voter) {
+            $tokenInvalid = true;
+            ee_session_unset($sessKey, $tokenSessionKey, $hashSessionKey);
+            if (!$isPractice) {
+                ee_session_unset($sessKey, 'verified_voter_scope');
+            }
+            $tokenHashActive = '';
         }
-        $token = '';
     }
 }
 
-$isApprovedEarlyVoter = ($voter !== null && !empty($voter['early_vote_allowed']) && !$pollsClosed && !$isRunoffActive);
+$earlyVotingPermittedByDesign = ($tenant->isDemo || $tenant->isSandbox() || $tenant->isDesignFinalized() || $tenant->pollsStatusOverride === 'open');
+$isApprovedEarlyVoter = ($voter !== null && $tenant->allowEarlyVoting && !empty($voter['early_vote_allowed']) && !$pollsClosed && !$isRunoffActive && !$inEditableReviewMode && $earlyVotingPermittedByDesign);
 $canVoteNow = $isRunoffActive || ((!$pollsClosed) && ($scheduleOpen || $isApprovedEarlyVoter));
 $voterAlreadyVoted = false;
 if ($voter !== null && empty($voter['is_test'])) {
@@ -182,20 +251,27 @@ if ($isRunoffActive) {
     ]];
 }
 
-$csrfToken = ee_csrf_token($tenant->tenantId, 'csrf_token');
-$entryFormProof = ee_sign_stateless_proof($tenant->appSecret, $tenant->tenantId, $entryProofPurpose, ['tp' => $isPractice ? 1 : 0], 1800);
+$csrfToken = ee_csrf_token($sessKey, 'csrf_token');
+$entryFormProof = ee_sign_stateless_proof($tenant->appSecret, $sessKey, $entryProofPurpose, ['tp' => $isPractice ? 1 : 0], 1800);
+$ballotType = $isRunoffActive ? 'runoff' : 'primary';
+$runoffRoundId = $isRunoffActive ? (int)$activeRunoff['id'] : 0;
 $ballotProof = '';
-if ($voter !== null && $token !== '') {
-    $ballotScope = !empty($voter['is_test']) ? 'dry_run' : 'official';
-    $ballotProof = ee_sign_stateless_proof($tenant->appSecret, $tenant->tenantId, 'ballot_submit', [
-        'th' => VoteEngine::hashTokenWithSecret($token, $tenant->appSecret),
-        'sc' => $ballotScope,
-        'tp' => $isPractice ? 1 : 0,
+if ($voter !== null && ($token !== '' || $tokenHashActive !== '')) {
+    $ballotScope = ($isPractice || !empty($voter['is_test'])) ? 'dry_run' : 'official';
+    $proofTh = ($isPractice || $tokenHashActive === '')
+        ? VoteEngine::hashTokenWithSecret($token, $tenant->appSecret)
+        : $tokenHashActive;
+    $ballotProof = ee_sign_stateless_proof($tenant->appSecret, $sessKey, 'ballot_submit', [
+        'th'   => $proofTh,
+        'sc'   => $ballotScope,
+        'tp'   => $isPractice ? 1 : 0,
+        'bt'   => $ballotType,
+        'rrid' => $runoffRoundId,
     ], 1800);
 }
 
 $pageTitle = $isPractice ? 'Practice Ballot Sandbox' : $tenant->tagline;
-$scrubUrlToken = !empty($incomingGetToken);
+$scrubUrlToken = ($incomingGetToken !== '' || $incomingGetInvite !== '');
 $scrubUrlTarget = $selfCleanUrl;
 require EE_ROOT . '/src/Views/layout_top.php';
 ?>
@@ -287,6 +363,46 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </div>
     </div>
 
+<?php elseif ($inEditableReviewMode): ?>
+    <div class="card card-gold" style="text-align: center;">
+        <div style="font-size: 2.5rem; margin-bottom: 0.5rem;">&#128736;</div>
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Election Portal in Review Mode</h2>
+        <p style="color: var(--text-secondary); max-width: 560px; margin: 0 auto 1.25rem; line-height: 1.6;">
+            <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> is currently in pre-election design review<?= $tenant->effectiveEditDeadlineTimestamp() !== null ? (' (freeze deadline: ' . htmlspecialchars($tenant->editDeadlineLabel()) . ')') : '' ?>. Official ballots remain sealed until the portal design is confirmed and polls open on <strong><?= htmlspecialchars($tenant->electionDateLabel()) ?></strong>.
+        </p>
+        <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
+            <?php if (!empty($tenant->modules['practice'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('practice')) ?>" class="btn btn-primary">&#127919; Rehearse on Practice Ballot &rarr;</a>
+            <?php endif; ?>
+            <?php if (!empty($tenant->modules['nominations'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominate')) ?>" class="btn btn-secondary">&#128221; Nominations Form</a>
+            <?php endif; ?>
+        </div>
+    </div>
+
+<?php elseif ($pendingConfirmInvite !== '' || $pendingConfirmToken !== ''): ?>
+    <div class="card card-gold" style="max-width: 540px; margin: 0 auto; text-align: center;">
+        <span class="status-pill status-pill-gold" style="margin-bottom: 0.75rem;">&#128274; Confirm Voter Sign-In</span>
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Welcome, <?= htmlspecialchars($pendingConfirmName) ?></h2>
+        <p style="color: var(--text-secondary); margin-bottom: 1.25rem; line-height: 1.6;">
+            <?php if ($voter !== null): ?>
+                Another voter session (<strong><?= htmlspecialchars((string)$voter['member_name']) ?></strong>) is currently active in this browser. Confirm below to switch sessions<?= $tenant->isAgmMode() ? ' and record your attendance' : '' ?>.
+            <?php else: ?>
+                Tap the button below to confirm your identity<?= $tenant->isAgmMode() ? ', mark your AGM attendance,' : '' ?> and open your secret ballot for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong>.
+            <?php endif; ?>
+        </p>
+        <form method="POST" action="<?= htmlspecialchars($selfCleanUrl) ?>" style="display:inline-block;">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
+            <input type="hidden" name="form_proof" value="<?= htmlspecialchars($entryFormProof) ?>">
+            <?php if ($pendingConfirmInvite !== ''): ?>
+                <input type="hidden" name="invite_token" value="<?= htmlspecialchars($pendingConfirmInvite) ?>">
+            <?php else: ?>
+                <input type="hidden" name="token" value="<?= htmlspecialchars($pendingConfirmToken) ?>">
+            <?php endif; ?>
+            <button type="submit" class="btn btn-primary" style="min-width: 240px;">Continue to My Secret Ballot &rarr;</button>
+        </form>
+    </div>
+
 <?php elseif ($voter === null): ?>
     <?php if (!$scheduleOpen && !$isPractice): ?>
         <div class="card card-gold" style="text-align: center; margin-bottom: 1.5rem;">
@@ -346,6 +462,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     class="token-code-group"
                     data-token-prefix="<?= htmlspecialchars($tenant->shortCode) ?>"
                     data-allow-long-second="<?= ($isPractice || $tenant->isSandbox()) ? '1' : '0' ?>"
+                    data-seg1-len="<?= ($tenant->isDemo || $isPractice) ? '4' : '6' ?>"
                 >
                     <span class="token-code-prefix" aria-hidden="true"><?= htmlspecialchars($tenant->shortCode) ?></span>
                     <span class="token-code-dash" aria-hidden="true">-</span>
@@ -359,7 +476,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         spellcheck="false"
                         inputmode="text"
                         maxlength="24"
-                        placeholder="XXXX"
+                        placeholder="<?= ($tenant->isDemo || $isPractice) ? 'XXXX' : 'XXXXXX' ?>"
                         aria-label="Access code first block (after <?= htmlspecialchars($tenant->shortCode) ?>-)"
                         value="<?= htmlspecialchars($prefillPart1) ?>"
                         class="token-code-segment"
@@ -375,7 +492,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         spellcheck="false"
                         inputmode="text"
                         maxlength="24"
-                        placeholder="XXXX"
+                        placeholder="<?= ($tenant->isDemo || $isPractice) ? 'XXXX' : 'XXXXXX' ?>"
                         aria-label="Access code second block"
                         value="<?= htmlspecialchars($prefillPart2) ?>"
                         class="token-code-segment"
@@ -427,6 +544,14 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <?php endif; ?>
     </div>
 
+<?php elseif (!$isPractice && $tenant->hasAmbiguousCandidateNames()): ?>
+    <div class="card card-gold" style="text-align: center;">
+        <h2 class="ballot-title" style="color: var(--danger);">Ballot Slate Requires Reconciliation</h2>
+        <p style="color: var(--text-secondary); max-width: 560px; margin: 0.75rem auto 1rem;">
+            One or more contested positions contain duplicate candidate display names. Official voting is paused until <?= htmlspecialchars($tenant->contactLabel) ?> reconciles the candidate slate.
+        </p>
+    </div>
+
 <?php else: ?>
     <div class="card card-gold">
         <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem; padding-bottom: 1rem; border-bottom: 1px solid var(--border-color);">
@@ -459,6 +584,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
             <input type="hidden" name="token" value="<?= htmlspecialchars($token) ?>">
             <input type="hidden" name="ballot_proof" value="<?= htmlspecialchars($ballotProof) ?>">
+            <input type="hidden" name="ballot_type" value="<?= htmlspecialchars($ballotType) ?>">
+            <input type="hidden" name="runoff_round_id" value="<?= (int)$runoffRoundId ?>">
+            <input type="hidden" name="selections_present" value="1">
             <?php if ($isRunoffActive): ?>
                 <input type="hidden" name="is_runoff" value="1">
             <?php endif; ?>
@@ -508,7 +636,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                         <img src="<?= htmlspecialchars($cand['photo']) ?>" alt="<?= htmlspecialchars($cand['name']) ?>" class="candidate-photo" loading="lazy">
                                     <?php else: ?>
                                         <div class="candidate-photo" style="display:flex;align-items:center;justify-content:center;background:var(--brand-accent-subtle);color:var(--brand-primary);font-weight:700;font-size:1.35rem;">
-                                            <?= htmlspecialchars(strtoupper(substr($cand['name'], 0, 2))) ?>
+                                            <?= htmlspecialchars(mb_strtoupper(mb_substr((string)$cand['name'], 0, 2, 'UTF-8'), 'UTF-8')) ?>
                                         </div>
                                     <?php endif; ?>
                                 </div>
@@ -530,6 +658,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     Review &amp; Cast Secret Ballot &rarr;
                 </button>
             </div>
+            <input type="hidden" name="ballot_form_tail" value="1">
         </form>
     </div>
 

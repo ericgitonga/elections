@@ -594,7 +594,7 @@ PHP;
                 'electionTitle' => 'Annual Council Elections',
                 'governingRule' => 'KRS Constitution 2026',
             ],
-            'schedule' => ['pollsOpenAt' => date('c', time() - 600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'schedule' => ['pollsOpenAt' => date('c', time() + 86400), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
             'governance' => ['electionMode' => 'standalone', 'quorumEnabled' => false],
             'positions' => [[
                 'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
@@ -606,17 +606,29 @@ PHP;
         $tenant = $created['tenant'];
         assert_true($tenant->createdAt !== '' && strtotime($tenant->createdAt) !== false, 'createdAt ISO timestamp persisted');
 
-        // Valid PDF upload
+        // Valid PDF upload (minimal valid structure with xref + /Root)
         $pdfTmp = $tmpBase . '/sample_constitution.pdf';
-        file_put_contents($pdfTmp, "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n");
+        file_put_contents($pdfTmp, "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n");
         $storedPdf = TenantManager::storeGoverningDocument($pdfTmp, 'rules-society', 'KRS Constitution 2026.pdf');
         assert_true(str_starts_with($storedPdf['url'], '/rules-society/media/governing_rules_') && str_ends_with($storedPdf['url'], '.pdf'), 'Valid PDF stored under tenant media');
         assert_eq('KRS Constitution 2026.pdf', $storedPdf['name'], 'Sanitized PDF display name preserved');
 
-        // Valid DOCX upload (ZIP containing word/document.xml)
+        // Reject PDF containing active JavaScript actions
+        $jsPdf = $tmpBase . '/active_js.pdf';
+        file_put_contents($jsPdf, "%PDF-1.4\n1 0 obj << /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >> endobj\nxref\ntrailer << /Root 1 0 R >>\n%%EOF\n");
+        $rejectedJsPdf = false;
+        try {
+            TenantManager::storeGoverningDocument($jsPdf, 'rules-society', 'evil_js.pdf');
+        } catch (InvalidArgumentException $e) {
+            $rejectedJsPdf = true;
+        }
+        assert_true($rejectedJsPdf, 'PDF with active JavaScript/OpenAction rejected');
+
+        // Valid DOCX upload (ZIP containing [Content_Types].xml and word/document.xml)
         $docxTmp = $tmpBase . '/bylaws.docx';
         $zip = new ZipArchive();
         $zip->open($docxTmp, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
         $zip->addFromString('word/document.xml', '<w:document><w:body><w:p>Election Bylaws</w:p></w:body></w:document>');
         $zip->close();
         $storedDocx = TenantManager::storeGoverningDocument($docxTmp, 'rules-society', 'Election Bylaws.docx');
@@ -672,7 +684,7 @@ PHP;
         $listed = TenantManager::listTenants(null);
         $match = array_values(array_filter($listed, static fn($row) => ($row['slug'] ?? '') === 'rules-society'));
         assert_eq(1, count($match), 'Tenant appears in listTenants');
-        assert_eq('open', $match[0]['pollsStatus'], 'listTenants reports live pollsStatus');
+        assert_eq('scheduled', $match[0]['pollsStatus'], 'listTenants reports scheduled pollsStatus during Review Mode');
         assert_eq($storedPdf['url'], $match[0]['governingDocumentUrl'], 'listTenants includes governingDocumentUrl');
         assert_true(!empty($match[0]['createdAt']), 'listTenants includes createdAt');
 
@@ -756,12 +768,20 @@ PHP;
         assert_eq($cnOriginalCode, $allDispatch[0]['access_code'], 'Existing voter deterministic access code preserved');
         assert_eq('egmgem@gmail.com', $allDispatch[2]['email'], 'Added voter email persisted for dispatch');
 
-        // Cast rehearsal ballot with E.G's code even though pollsOpenAt is 14 days away (allowed in Review Mode)
+        // Official ballot MUST be blocked while still in editable Review Mode (rehearsal stays in Practice mode)
         $engine = new VoteEngine($reloadedAfterAdd);
-        assert_true($reloadedAfterAdd->isPollsOpenBySchedule(false), 'Review Mode permits rehearsal voting before scheduled open');
-        $cast = $engine->castBallot($egToken, ['chair' => ['Grace W']], false);
-        assert_true(!empty($cast['success']), 'Rehearsal ballot succeeded using added voter token');
-        assert_eq(1, (int)$engine->getAggregateTurnout()['ballots_cast'], 'Rehearsal ballot recorded');
+        assert_true(!$reloadedAfterAdd->isPollsOpenBySchedule(false), 'Editable Review Mode blocks official voting before finalization');
+        $blockedOfficialInReview = false;
+        try {
+            $engine->castBallot($egToken, ['chair' => ['Grace W']], false);
+        } catch (ElectionRuleException $e) {
+            $blockedOfficialInReview = str_contains($e->getMessage(), 'Review Mode');
+        }
+        assert_true($blockedOfficialInReview, 'Official castBallot rejected while portal is still in editable Review Mode');
+        $practicePos = $reloadedAfterAdd->getPracticePositions()[0];
+        $practiceCast = $engine->castBallot($egToken, [$practicePos['id'] => [$practicePos['candidates'][0]['name']]], true);
+        assert_true(!empty($practiceCast['is_test']), 'Practice rehearsal ballot succeeds without touching official ballot box');
+        assert_eq(0, (int)$engine->getAggregateTurnout()['ballots_cast'], 'Official ballot box remains untouched during Review Mode');
 
         // Update candidate list and timings in Review Mode
         $updatedCands = TenantManager::updateTenantPositionsAndCandidates('agaa-review-test', [[
@@ -857,10 +877,18 @@ PHP;
             $byName[$m['member_name']] = (int)$m['id'];
         }
 
-        // Verify nominator by registered email and submit online nominations
-        $verified = $nom->verifyNominator('david@aga.org');
-        assert_true($verified !== null && $verified['member_name'] === 'David Kamau', 'Nominator verified by registered email');
+        // Email-only lookup MUST be rejected (anti-impersonation); require Personal Access Code
+        assert_true($nom->verifyNominator('david@aga.org') === null, 'Unauthenticated email-only nominator lookup rejected');
         assert_true($nom->verifyNominator('obs@aga.org') === null, 'Non-voting observer rejected as nominator');
+        $davidCode = '';
+        foreach ($created['dispatch_rows'] as $dr) {
+            if (($dr['member_name'] ?? '') === 'David Kamau') {
+                $davidCode = (string)$dr['access_code'];
+            }
+        }
+        assert_true($davidCode !== '', 'David Kamau received a personal access code');
+        $verified = $nom->verifyNominator($davidCode);
+        assert_true($verified !== null && $verified['member_name'] === 'David Kamau', 'Nominator verified strictly by Personal Access Code');
 
         $sub1 = $nom->submitNominationForm($byName['David Kamau'], [
             'chairperson' => [$byName['Jane Wanjiku']],
@@ -1064,15 +1092,15 @@ PHP;
         $populated = TenantManager::loadTenant('pos-only-setup');
         assert_true($populated->hasPopulatedCandidates(), 'Tenant reports all positions populated after Nominations Submit');
 
-        // Official rehearsal vote & finalization now succeed cleanly
-        $eng2 = new VoteEngine($populated);
+        // Finalize design first (blocks official ballots until finalized), then official vote succeeds once polls open
+        $finalized = TenantManager::finalizeTenantDesign('pos-only-setup', 'RO', true);
+        assert_true($finalized->isDesignFinalized(), 'Finalization succeeds once all positions have vetted candidates');
+        $eng2 = new VoteEngine($finalized);
         $cast = $eng2->castBallot($created['dispatch_rows'][0]['access_code'], [
             'chair'     => ['Bob Two'],
             'exec_comm' => ['Alice One', 'Carol Three'],
-        ], false);
-        assert_true(!empty($cast['success']), 'Official vote succeeds once nominees are populated');
-        $finalized = TenantManager::finalizeTenantDesign('pos-only-setup', 'RO', true);
-        assert_true($finalized->isDesignFinalized(), 'Finalization succeeds once all positions have vetted candidates');
+        ], false, true);
+        assert_true(!empty($cast['success']), 'Official vote succeeds once nominees are populated and design finalized');
 
         TenantManager::purgeTenant('pos-only-setup');
     });
@@ -1162,10 +1190,14 @@ PHP;
         $addRes = TenantManager::addVotersToTenant('freeze-recover-test', "Carol New,carol@frz.org,Y", 'https://elections.ericgitonga.com');
         assert_true(($addRes['added'] ?? 0) === 1, 'Voter addition succeeds after freeze deadline recovery');
 
-        // Once a ballot is cast, adminAdjustEditDeadline refuses
-        $eng = new VoteEngine($updated, $pdo);
+        // Transition past freeze deadline and open polls -> cast official ballot
+        $lockedForVote = TenantManager::updateTenantTimingsAndRules('freeze-recover-test', [
+            'edit_deadline_at' => date('c', time() - 120),
+            'polls_open_at'    => date('c', time() - 60),
+        ]);
+        $eng = new VoteEngine($lockedForVote);
         $cast = $eng->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['Alice Chair']], false);
-        assert_true(!empty($cast['success']), 'Official vote cast cleanly');
+        assert_true(!empty($cast['success']), 'Official vote cast cleanly after edit deadline passed and polls opened');
 
         $caughtCast = '';
         try {
@@ -1175,8 +1207,16 @@ PHP;
         }
         assert_true(str_contains($caughtCast, 'already been cast'), 'adminAdjustEditDeadline blocks changes once ballots are cast');
 
-        // Once finalized (clearing rehearsal ballots), adminAdjustEditDeadline still refuses
-        TenantManager::finalizeTenantDesign('freeze-recover-test', 'RO', true);
+        // Finalizing WITH resetTestData=true MUST refuse to erase official ballots; resetTestData=false locks cleanly
+        $refusedWipe = false;
+        try {
+            TenantManager::finalizeTenantDesign('freeze-recover-test', 'RO', true);
+        } catch (ElectionRuleException $e) {
+            $refusedWipe = str_contains($e->getMessage(), 'official ballots');
+        }
+        assert_true($refusedWipe, 'finalizeTenantDesign refuses to wipe official ballots');
+
+        TenantManager::finalizeTenantDesign('freeze-recover-test', 'RO', false);
         $caughtFin = '';
         try {
             TenantManager::adminAdjustEditDeadline('freeze-recover-test', date('c', time() + 86400 * 3));
@@ -1434,6 +1474,1137 @@ PHP;
         assert_true(str_contains($auditPdf, 'CHRONOLOGICAL SYSTEM AUDIT LEDGER'), 'Operational Audit Log PDF contains chronological audit ledger');
 
         TenantManager::purgeTenant('agaa-ec-v010');
+    });
+
+    // 22. Audit Regression: Payment Replay/Instance-Binding, Live-Tenant Downgrade Guard, Session Version & Rate Limits (HIGH-02, MED-08, MED-10, LOW-01, LOW-02)
+    test_case('Audit Regression: Payment instance-binding, downgrade lock, session_version & registration limits', function () {
+        // Reserved slug 'demo-reset' must be rejected (LOW-02)
+        assert_true(in_array('demo-reset', TenantConfig::RESERVED_SLUGS, true), 'demo-reset is a reserved slug');
+        $caughtSlug = '';
+        try {
+            TenantManager::instantiateTenant(
+                [
+                    'tenantId'     => 'demo-reset',
+                    'organization' => ['name' => 'Demo Reset Spoof', 'shortCode' => 'DRS', 'electionTitle' => 'Spoof'],
+                    'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1]],
+                ],
+                'DRS-PIN-999',
+                "Alice,a@drs.org,Y",
+                'https://elections.ericgitonga.com',
+                false,
+                'active',
+                null,
+                'super-admin'
+            );
+        } catch (InvalidArgumentException $e) {
+            $caughtSlug = $e->getMessage();
+        }
+        assert_true(stripos($caughtSlug, 'reserved') !== false, 'Instantiating reserved slug demo-reset is rejected');
+
+        // Organizer password reset & suspension bump session_version (MED-08)
+        $u = \ElectionEngine\PlatformAuth::createUser('audituser@example.org', 'Audit Org User', 'Audit Org', 'InitPass#2027', 'admin', true);
+        $v0 = (int)(\ElectionEngine\PlatformAuth::getUserById((int)$u['id'])['session_version'] ?? 0);
+        assert_true($v0 >= 1, 'New user starts with session_version >= 1');
+        assert_true(\ElectionEngine\PlatformAuth::resetUserPassword((int)$u['id'], 'NewPass#2027'), 'resetUserPassword succeeds for real user');
+        $v1 = (int)(\ElectionEngine\PlatformAuth::getUserById((int)$u['id'])['session_version'] ?? 0);
+        assert_true($v1 === $v0 + 1, 'resetUserPassword increments session_version');
+        assert_true(!\ElectionEngine\PlatformAuth::resetUserPassword(999999, 'Missing#2027'), 'resetUserPassword returns false for nonexistent user');
+        assert_true(!\ElectionEngine\PlatformAuth::setUserStatus(999999, 'approved'), 'setUserStatus returns false for nonexistent user');
+
+        // 3-tier registration anti-spam rate limit (<= 2 per 15 min per IP) (LOW-01)
+        $ipTest = '198.51.100.42';
+        $t1 = \ElectionEngine\PlatformAuth::mintRegistrationTrap();
+        $r1 = \ElectionEngine\PlatformAuth::verifyRegistrationAntiSpam(['reg_trap' => $t1['trap'], 'reg_human' => $t1['human'], 'website' => '', 'reg_name' => 'Grace Wanjiru', 'reg_org' => 'Kilimani Club'], $ipTest, false);
+        assert_true($r1 === null, 'First registration from IP passes');
+        $t2 = \ElectionEngine\PlatformAuth::mintRegistrationTrap();
+        $r2 = \ElectionEngine\PlatformAuth::verifyRegistrationAntiSpam(['reg_trap' => $t2['trap'], 'reg_human' => $t2['human'], 'website' => '', 'reg_name' => 'Daniel Mwangi', 'reg_org' => 'Kilimani Club'], $ipTest, false);
+        assert_true($r2 === null, 'Second registration from IP passes');
+        $t3 = \ElectionEngine\PlatformAuth::mintRegistrationTrap();
+        $r3 = \ElectionEngine\PlatformAuth::verifyRegistrationAntiSpam(['reg_trap' => $t3['trap'], 'reg_human' => $t3['human'], 'website' => '', 'reg_name' => 'Faith Njeri', 'reg_org' => 'Kilimani Club'], $ipTest, false);
+        assert_true($r3 !== null && stripos($r3, 'too many') !== false, 'Third registration within 15 min from same IP blocked');
+
+        // Sandbox -> payment submission -> approval clears sandbox nominations & rotates instanceId; replay rejected; live downgrade blocked (HIGH-02, MED-10)
+        $futureOpen = (new DateTimeImmutable('+10 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'pay-audit-club',
+                'organization' => ['name' => 'Pay Audit Club', 'shortCode' => 'PAC', 'electionTitle' => 'PAC Election', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'PAC-PIN-2027',
+            "Alice One,alice@pac.org,Y\nBob Two,bob@pac.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox',
+            (int)$u['id'],
+            'client'
+        );
+        $tSand = TenantManager::loadTenant('pay-audit-club');
+        $origInstanceId = $tSand->instanceId;
+        // Seed a sandbox nomination & verify it is wiped upon activation (MED-10)
+        $nomSand = new \ElectionEngine\NominationEngine($tSand);
+        $ms = $nomSand->getGoodStandingMembers(false);
+        $nomSand->submitNominationForm((int)$ms[0]['id'], ['chair' => [(int)$ms[1]['id']]], 'committee');
+        assert_true(($nomSand->getCommitteeNominationsByPosition()['summary']['total_entries'] ?? 0) === 1, 'Sandbox nomination exists prior to activation');
+
+        $pay1 = \ElectionEngine\PlatformAuth::submitPaymentProof('pay-audit-club', (int)$u['id'], 'audituser@example.org', 'M-Pesa', 'TXAUDIT01', 'KES 35,000', 'Audit Org User');
+        $pay2 = \ElectionEngine\PlatformAuth::submitPaymentProof('pay-audit-club', (int)$u['id'], 'audituser@example.org', 'M-Pesa', 'TXAUDIT02', 'KES 35,000', 'Audit Org User');
+        $rev1 = \ElectionEngine\PlatformAuth::reviewPaymentSubmission((int)$pay1['id'], 'approved', 'Verified');
+        assert_true($rev1['status'] === 'approved', 'First payment approved');
+        $pay2Sup = \ElectionEngine\PlatformAuth::getPaymentSubmission((int)$pay2['id']);
+        assert_true(($pay2Sup['status'] ?? '') === 'superseded', 'Sibling pending payment superseded atomically upon approval');
+        $tActive = TenantManager::loadTenant('pay-audit-club');
+        assert_true($tActive->isLiveProduction(), 'Tenant promoted to active');
+        assert_true($tActive->instanceId !== $origInstanceId, 'Activation rotates tenant instanceId');
+        $nomActive = new \ElectionEngine\NominationEngine($tActive);
+        assert_true(($nomActive->getCommitteeNominationsByPosition()['summary']['total_entries'] ?? -1) === 0, 'Sandbox nominations wiped on payment activation');
+
+        // Re-reviewing an already approved payment MUST fail (HIGH-02)
+        $caughtReplay = '';
+        try {
+            \ElectionEngine\PlatformAuth::reviewPaymentSubmission((int)$pay1['id'], 'rejected', 'Replay attempt');
+        } catch (InvalidArgumentException $e) {
+            $caughtReplay = $e->getMessage();
+        }
+        assert_true(stripos($caughtReplay, 'already been reviewed') !== false, 'Payment decision replay blocked');
+
+        // Downgrading a finalized live election back to sandbox MUST be blocked
+        $nomActive->submitNominationForm((int)$ms[0]['id'], ['chair' => [(int)$ms[1]['id']]], 'committee');
+        $nomActive->setNomineeDecision('chair', (int)$ms[1]['id'], 'accepted');
+        $nomActive->processAndPopulateNomineesList('Committee');
+        TenantManager::finalizeTenantDesign('pay-audit-club', 'RO', false);
+        $caughtDown = '';
+        try {
+            TenantManager::updateBillingStatus('pay-audit-club', 'sandbox');
+        } catch (RuntimeException $e) {
+            $caughtDown = $e->getMessage();
+        }
+        assert_true($caughtDown !== '', 'Downgrading a finalized live election back to sandbox is blocked');
+        TenantManager::purgeTenant('pay-audit-club');
+
+        // Purging a sandbox tenant with pending payments retires those pending payments (HIGH-02)
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'pay-purge-club',
+                'organization' => ['name' => 'Pay Purge Club', 'shortCode' => 'PPC', 'electionTitle' => 'PPC Election', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'PPC-PIN-2027',
+            "Alice One,alice@ppc.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox',
+            (int)$u['id'],
+            'client'
+        );
+        $payPurge = \ElectionEngine\PlatformAuth::submitPaymentProof('pay-purge-club', (int)$u['id'], 'audituser@example.org', 'M-Pesa', 'TXPURGE01', 'KES 35,000', 'Audit Org User');
+        TenantManager::purgeTenant('pay-purge-club');
+        $payPurgeRow = \ElectionEngine\PlatformAuth::getPaymentSubmission((int)$payPurge['id']);
+        assert_true(($payPurgeRow['status'] ?? '') === 'superseded', 'Purging tenant retires remaining pending payment submissions');
+    });
+
+    // 23. Audit Regression: WITHOUT ROWID Run-Offs, Stale Round Rejection, All-Abstention Header, Atomic Publish & Timezone/Close Validation (HIGH-03, HIGH-08, MED-01, MED-03, MED-04)
+    test_case('Audit Regression: WITHOUT ROWID run-offs, stale round ID, all-abstention header, atomic publish & timezone parsing', function () {
+        // Explicit timezone parsing & invalid pollsCloseAt rejection (MED-03)
+        $caughtClose = '';
+        try {
+            TenantConfig::fromArray([
+                'organization' => ['name' => 'Bad Close Org', 'shortCode' => 'BCO', 'electionTitle' => 'T', 'timezone' => 'UTC'],
+                'schedule'     => ['pollsOpenAt' => '2027-03-01T08:00:00', 'pollsCloseAt' => 'not-a-valid-date'],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A']]]],
+            ], ['appSecret' => str_repeat('a', 64), 'registrarPinHash' => password_hash('123456', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/bco');
+        } catch (InvalidArgumentException $e) {
+            $caughtClose = $e->getMessage();
+        }
+        assert_true(stripos($caughtClose, 'polls closing time') !== false, 'Malformed explicit pollsCloseAt rejected');
+
+        $tUtc = TenantConfig::fromArray([
+            'organization' => ['name' => 'UTC Org', 'shortCode' => 'UTO', 'electionTitle' => 'T', 'timezone' => 'UTC'],
+            'schedule'     => ['pollsOpenAt' => '2027-03-01T08:00:00', 'pollsCloseAt' => '2027-03-03T08:00:00'],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A']]]],
+        ], ['appSecret' => str_repeat('b', 64), 'registrarPinHash' => password_hash('123456', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/uto');
+        $tNbo = TenantConfig::fromArray([
+            'organization' => ['name' => 'NBO Org', 'shortCode' => 'NBO', 'electionTitle' => 'T', 'timezone' => 'Africa/Nairobi'],
+            'schedule'     => ['pollsOpenAt' => '2027-03-01T08:00:00', 'pollsCloseAt' => '2027-03-03T08:00:00'],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A']]]],
+        ], ['appSecret' => str_repeat('c', 64), 'registrarPinHash' => password_hash('123456', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/nbo');
+        assert_true($tUtc->pollsOpenTimestamp - $tNbo->pollsOpenTimestamp === 10800, 'Offset-free timestamp parsed in tenant timezone (UTC vs Africa/Nairobi = +3h)');
+
+        // Create finalized live tenant with minSelections=0 (abstention allowed) + runoffs enabled
+        $pastOpen = (new DateTimeImmutable('-1 hour', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'runoff-audit',
+                'organization' => ['name' => 'Runoff Audit Org', 'shortCode' => 'RAO', 'electionTitle' => 'RAO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $pastOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false, 'enableRunoffs' => true],
+                'positions'    => [[
+                    'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 0, 'maxSelections' => 1,
+                    'candidates' => [['id' => 'c1', 'name' => 'Cand A'], ['id' => 'c2', 'name' => 'Cand B']],
+                ]],
+            ],
+            'RAO-PIN-2027',
+            "V1,v1@rao.org,Y\nV2,v2@rao.org,Y\nV3,v3@rao.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+        TenantManager::finalizeTenantDesign('runoff-audit', 'RO', false);
+        $t = TenantManager::loadTenant('runoff-audit');
+        $eng = new VoteEngine($t);
+        $pdo = Database::forTenant($t);
+
+        // Verify WITHOUT ROWID schema on runoff_ballot_consumption & runoff_votes (no synthetic id column) (HIGH-03)
+        $ddlCons = (string)$pdo->query("SELECT sql FROM sqlite_master WHERE type='table' AND name='runoff_ballot_consumption'")->fetchColumn();
+        $ddlVotes = (string)$pdo->query("SELECT sql FROM sqlite_master WHERE type='table' AND name='runoff_votes'")->fetchColumn();
+        assert_true(stripos($ddlCons, 'WITHOUT ROWID') !== false && stripos($ddlCons, 'AUTOINCREMENT') === false, 'runoff_ballot_consumption is WITHOUT ROWID');
+        assert_true(stripos($ddlVotes, 'WITHOUT ROWID') !== false && stripos($ddlVotes, 'AUTOINCREMENT') === false, 'runoff_votes is WITHOUT ROWID');
+
+        // Cast 1 vote for A, 1 vote for B, and 1 all-abstention ballot (MED-04)
+        $rA = $eng->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['Cand A']], false);
+        $rB = $eng->castBallot($created['dispatch_rows'][1]['access_code'], ['chair' => ['Cand B']], false);
+        $rAbst = $eng->castBallot($created['dispatch_rows'][2]['access_code'], ['chair' => []], false);
+        assert_true($rAbst['selections_count'] === 0, 'All-abstention ballot accepted when minSelections=0');
+        $integrity = $eng->getBallotIntegrityStats();
+        assert_true((int)$integrity['distinct_ballots'] === 3 && (int)$integrity['total_vote_rows'] === 2, 'All-abstention ballot counted in distinct_ballots (3) even with only 2 vote rows');
+
+        // Close primary -> open tie-break run-off -> verify stale round ID rejected (MED-01)
+        $eng->setPollsClosed(true, false, true);
+        $r1 = $eng->launchRunoffFromTie('chair');
+        $caughtStale = '';
+        try {
+            $eng->castRunoffBallot($created['dispatch_rows'][0]['access_code'], ['Cand A'], ((int)$r1['id']) + 99);
+        } catch (ElectionRuleException $e) {
+            $caughtStale = $e->getMessage();
+        }
+        assert_true(stripos($caughtStale, 'different or closed round') !== false, 'Stale run-off round ID rejected under lock');
+        $roRec = $eng->castRunoffBallot($created['dispatch_rows'][0]['access_code'], ['Cand A'], (int)$r1['id']);
+        assert_true(!empty($roRec['is_runoff']), 'Valid run-off ballot succeeds with matching round ID');
+        $eng->closeRunoffRound((int)$r1['id']);
+
+        // Atomic publication snapshot (HIGH-08)
+        $eng->setResultsPublished(true, 'winners_only');
+        $snap = $eng->getPublicationSnapshot();
+        assert_true($snap['results_published'] === true && $snap['public_report_mode'] === 'winners_only', 'Atomic getPublicationSnapshot matches setResultsPublished');
+
+        // Reset election refused on live voted tenant
+        $caughtReset = '';
+        try {
+            $eng->resetElectionState(true);
+        } catch (ElectionRuleException $e) {
+            $caughtReset = $e->getMessage();
+        }
+        assert_true(stripos($caughtReset, 'Cannot reset') !== false, 'resetElectionState refuses wiping live voted tenant');
+
+        TenantManager::purgeTenant('runoff-audit');
+    });
+
+    // 24. Audit Regression: 6+6 High-Entropy Codes, Strict CSV Allowlist, Position ID Disambiguation, Same-Name Candidates, Nomination Integrity & Bounded Uploads (MED-05, MED-09, MED-11..MED-16)
+    test_case('Audit Regression: 6+6 codes, CSV validation, position disambiguation, nomination integrity & upload bounds', function () {
+        // CSV eligibility allowlist rejects typos; conflicting duplicate email rejected (MED-16)
+        $caughtElig = '';
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Eligible\nAlice,a@x.org,MAYBE", 'TST', str_repeat('a', 64), 'https://elections.ericgitonga.com/tst');
+        } catch (InvalidArgumentException $e) {
+            $caughtElig = $e->getMessage();
+        }
+        assert_true(stripos($caughtElig, 'eligibility') !== false, 'Ambiguous CSV eligibility value rejected');
+
+        $caughtDup = '';
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Eligible\nAlice One,same@x.org,Y\nBob Two,same@x.org,Y", 'TST', str_repeat('a', 64), 'https://elections.ericgitonga.com/tst');
+        } catch (InvalidArgumentException $e) {
+            $caughtDup = $e->getMessage();
+        }
+        assert_true(stripos($caughtDup, 'Duplicate email') !== false, 'Conflicting duplicate email in CSV rejected');
+
+        // Position ID disambiguation & same-name distinct candidates preserved by voter_id (MED-05)
+        $cfg = TenantConfig::fromArray([
+            'organization' => ['name' => 'Disambig Org', 'shortCode' => 'DMO', 'electionTitle' => 'DMO'],
+            'positions'    => [
+                ['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [
+                    ['id' => 'v1', 'voter_id' => 1, 'name' => 'John Kamau'],
+                    ['id' => 'v2', 'voter_id' => 2, 'name' => 'John Kamau'],
+                ]],
+                ['id' => 'chair', 'title' => 'Chair (Branch B)', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+            ],
+        ], ['appSecret' => str_repeat('d', 64), 'registrarPinHash' => password_hash('123456', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/dmo');
+        assert_true($cfg->positions[0]['id'] === 'chair' && $cfg->positions[1]['id'] === 'chair_2', 'Duplicate normalized position IDs disambiguated cleanly');
+        assert_true(count($cfg->positions[0]['candidates']) === 2, 'Distinct voters sharing identical display name both preserved');
+
+        // 6+6 Crockford Base32 access codes (~60-bit entropy) + nomination invariants (MED-09, MED-11, MED-12, MED-13)
+        $futureOpen = (new DateTimeImmutable('+10 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'nom-audit-org',
+                'organization' => ['name' => 'Nom Audit Org', 'shortCode' => 'NAO', 'electionTitle' => 'NAO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'NAO-PIN-2027',
+            "Jane Wanjiku,jane1@nao.org,Y\nJane Wanjiku,jane2@nao.org,Y\nPeter Otieno,peter@nao.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+        $code0 = (string)$created['dispatch_rows'][0]['access_code'];
+        assert_true((bool)preg_match('/^NAO-[2-9A-HJKMNP-Z]{6}-[2-9A-HJKMNP-Z]{6}$/', $code0), 'New voter access code uses 6+6 unambiguous Base32 format (~60 bits)');
+
+        $t = TenantManager::loadTenant('nom-audit-org');
+        $nom = new \ElectionEngine\NominationEngine($t);
+        $ms = $nom->getGoodStandingMembers(false);
+        $jane1Id = (int)$ms[0]['id'];
+        $jane2Id = (int)$ms[1]['id'];
+        $peterId = (int)$ms[2]['id'];
+
+        // Nominate both Janes -> accept both -> ambiguous bulk upload for "Jane Wanjiku.txt" must NOT attach to wrong person (MED-13)
+        $nom->submitNominationForm($peterId, ['chair' => [$jane1Id]], 'online');
+        $nom->submitNominationForm($jane1Id, ['chair' => [$jane2Id]], 'online');
+        $nom->setNomineeDecision('chair', $jane1Id, 'accepted');
+        $nom->setNomineeDecision('chair', $jane2Id, 'accepted');
+        $tmpTxt = tempnam(sys_get_temp_dir(), 'ambig_');
+        file_put_contents($tmpTxt, 'Bio text for Jane');
+        $ambigRes = $nom->ingestNomineeFolderUploads([[
+            'rel_path' => 'Jane_Wanjiku.txt',
+            'tmp_name' => $tmpTxt,
+            'error' => UPLOAD_ERR_OK,
+        ]]);
+        @unlink($tmpTxt);
+        assert_true($ambigRes['matched_writeups'] === 0 && !empty($ambigRes['errors']) && stripos($ambigRes['errors'][0], 'ambiguous') !== false, 'Ambiguous filename matching 2 accepted nominees with same name is rejected with explicit ambiguity error');
+
+        // Withdrawing last supporting nomination invalidates accepted decision (MED-12)
+        $nom->submitNominationForm($peterId, ['chair' => [$peterId]], 'online'); // replaces Peter's nomination of Jane 1
+        $regAfterIds = array_column($nom->getCommitteeNominationsByPosition()['positions'][0]['nominees'] ?? [], 'nominee_voter_id');
+        assert_true(!in_array($jane1Id, $regAfterIds, true), 'Withdrawing last supporting nomination clears orphaned accepted decision');
+
+        // Removing a voter purges their nominations cleanly (MED-12)
+        TenantManager::removeVoterFromTenant('nom-audit-org', $jane1Id);
+        $nomAfterRem = new \ElectionEngine\NominationEngine(TenantManager::loadTenant('nom-audit-org'));
+        $regAfterRemIds = array_column($nomAfterRem->getCommitteeNominationsByPosition()['positions'][0]['nominees'] ?? [], 'nominee_voter_id');
+        assert_true(!in_array($jane2Id, $regAfterRemIds, true), 'Removing nominator purges their submitted nominations');
+
+        // Oversized image dimensions rejected before GD decode (MED-14)
+        $imgPath = tempnam(sys_get_temp_dir(), 'tiny_');
+        file_put_contents($imgPath, base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='));
+        $caughtDim = '';
+        try {
+            \ElectionEngine\PlatformAuth::validateImageDimensions($imgPath, 0, 1);
+        } catch (InvalidArgumentException $e) {
+            $caughtDim = $e->getMessage();
+        }
+        @unlink($imgPath);
+        assert_true(stripos($caughtDim, 'dimensions') !== false || stripos($caughtDim, 'resolution') !== false, 'validateImageDimensions enforces dimension caps before decode');
+
+        TenantManager::purgeTenant('nom-audit-org');
+    });
+
+    // 25. Audit Regression: Quorum Label Sync, Full Unbounded Audit Ledger, Mailer RFC2047/From Validation, WinAnsi PDF & Clean ZIP Export (MED-20, LOW-05, LOW-07, LOW-08)
+    test_case('Audit Regression: Quorum sync, unbounded audit ledger, Mailer RFC2047, WinAnsi PDF & clean ZIP export', function () {
+        // Mailer From validation & RFC 2047 UTF-8 folding (LOW-07)
+        $prevFrom = getenv('MAIL_FROM_EMAIL');
+        putenv("MAIL_FROM_EMAIL=evil@example.org\r\nBcc: victim@example.org");
+        assert_true(\ElectionEngine\Mailer::resolveValidatedFromEmail() === null, 'Mailer rejects CRLF-injected MAIL_FROM_EMAIL');
+        putenv('MAIL_FROM_EMAIL=elections@ericgitonga.com');
+        assert_true(\ElectionEngine\Mailer::resolveValidatedFromEmail() === 'elections@ericgitonga.com', 'Mailer accepts valid MAIL_FROM_EMAIL');
+        if ($prevFrom === false) {
+            putenv('MAIL_FROM_EMAIL');
+        } else {
+            putenv('MAIL_FROM_EMAIL=' . $prevFrom);
+        }
+        $encodedSubj = \ElectionEngine\Mailer::encodeMimeHeader('Élections Générales — Assemblée Annuelle de l’Association des Membres 2027 (Très Long Sujet)');
+        assert_true(str_contains($encodedSubj, '=?UTF-8?B?'), 'Non-ASCII subject encoded with RFC 2047 UTF-8 Base64');
+        foreach (explode("\r\n ", $encodedSubj) as $chunk) {
+            assert_true(strlen($chunk) <= 76, 'Each folded RFC 2047 encoded-word chunk stays within 75-char RFC limit');
+        }
+
+        // Unbounded audit log retrieval, ReportGenerator quorum status alignment & WinAnsi PDF (MED-20, LOW-08)
+        $pastOpen = (new DateTimeImmutable('-1 hour', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'report-sync-org',
+                'organization' => ['name' => 'José Álvarez Society', 'shortCode' => 'RSO', 'electionTitle' => 'RSO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $pastOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => true, 'quorumNumerator' => 1, 'quorumDenominator' => 2],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'José María']]]],
+            ],
+            'RSO-PIN-2027',
+            "V1,v1@rso.org,Y\nV2,v2@rso.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+        TenantManager::finalizeTenantDesign('report-sync-org', 'RO', false);
+        $t = TenantManager::loadTenant('report-sync-org');
+        $eng = new VoteEngine($t);
+        $eng->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['José María']], false);
+        $eng->setPollsClosed(true, false, true);
+
+        // Insert 520 audit events to prove full unbounded audit export doesn't truncate at 500
+        $pdo = Database::forTenant($t);
+        $ins = $pdo->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:a, :d, :c)');
+        for ($i = 0; $i < 520; $i++) {
+            $ins->execute([':a' => 'TEST_EVT', ':d' => '{"i":' . $i . '}', ':c' => '2027-01-01 00:00:00']);
+        }
+        $auditData = \ElectionEngine\ReportGenerator::buildOperationalAuditData($t, $eng);
+        assert_true(count($auditData['events']) >= 520, 'Operational audit ledger is unbounded (includes > 500 events)');
+
+        $pdfSample = \ElectionEngine\PdfBuilder::renderOperationalAuditPdf($t, $auditData);
+        assert_true(str_starts_with($pdfSample, '%PDF-1.4') && str_contains($pdfSample, '/Encoding /WinAnsiEncoding'), 'PDF declares WinAnsiEncoding for accented Latin-1 characters');
+        assert_true(str_contains($pdfSample, 'Jos' . chr(0xE9)) || str_contains($pdfSample, 'Jos\\351'), 'Accented character é preserved as WinAnsi 0xE9 instead of stripped');
+
+        $qStats = $eng->getQuorumStats();
+        assert_true(!empty($qStats['quorum_satisfied']) && !empty($qStats['is_quorum_met']), 'VoteEngine::getQuorumStats exposes both quorum_satisfied and is_quorum_met = true');
+        $repData = \ElectionEngine\ReportGenerator::buildReportData($t, $eng);
+        assert_true(!empty($repData['meta']['quorum_satisfied']), 'ReportGenerator meta.quorum_satisfied matches attained quorum');
+        assert_true(stripos((string)($repData['narrative']['overview'] ?? ''), 'attained') !== false, 'Written report narrative accurately states quorum was duly attained');
+
+        // Standalone ZIP export cleans up cleanly with no sibling temp file leak (LOW-05)
+        $zipPath = TenantManager::buildStandaloneExportZip('report-sync-org');
+        assert_true(is_file($zipPath) && filesize($zipPath) > 0, 'Standalone ZIP built cleanly');
+        assert_true(!str_ends_with($zipPath, '.zip') || !is_file(substr($zipPath, 0, -4)), 'No leaked sibling temp file from tempnam()');
+        @unlink($zipPath);
+
+        TenantManager::purgeTenant('report-sync-org');
+    });
+
+    // 26. Round 2 Audit Regressions: Candidate Name Uniqueness, WITHOUT ROWID Primary Votes, Compressed PDF JS Rejection, Strict ISO Dates, Unterminated CSV, Activation Slate Wipe, Dispatch Claiming & Mailer Folding
+    test_case('Round 2 Audit Regressions: unique candidate names, WITHOUT ROWID votes, compressed PDF scan, strict dates & Mailer RFC2047', function () {
+        // R2-HIGH-01 & R3-HIGH-03: Write-time disambiguation prevents tally merging without mutating loaded historical names
+        $disambig = TenantConfig::disambiguateCandidateNames([
+            ['id' => 'v1', 'voter_id' => 1, 'name' => 'John Kamau'],
+            ['id' => 'v2', 'voter_id' => 2, 'name' => 'John Kamau'],
+        ]);
+        assert_true(count($disambig) === 2 && $disambig[0]['name'] !== $disambig[1]['name'], 'Write-time disambiguateCandidateNames gives distinct display names');
+        $cfgPreserve = TenantConfig::fromArray([
+            'organization' => ['name' => 'Preserve Org', 'shortCode' => 'PRO', 'electionTitle' => 'PRO'],
+            'positions'    => [[
+                'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                'candidates' => [
+                    ['id' => 'c1', 'name' => 'Élodie'],
+                    ['id' => 'c2', 'name' => 'élodie'],
+                ],
+            ]],
+        ], ['appSecret' => str_repeat('f', 64), 'registrarPinHash' => password_hash('123456', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/pro');
+        assert_true($cfgPreserve->positions[0]['candidates'][0]['name'] === 'Élodie' && $cfgPreserve->positions[0]['candidates'][1]['name'] === 'élodie', 'Loading existing config preserves exact stored names so historical votes stay matched');
+
+        // R2-MED-04: Strict ISO-8601 date validation rejects Feb 30 and relative strings
+        $tz = new DateTimeZone('Africa/Nairobi');
+        assert_true(TenantConfig::parseScheduleTimestamp('2027-02-30T08:00', $tz) === null, 'Impossible calendar date 2027-02-30 rejected');
+        assert_true(TenantConfig::parseScheduleTimestamp('next monday', $tz) === null, 'Relative date expression rejected');
+        assert_true(TenantConfig::parseScheduleTimestamp('2027-03-01T08:00', $tz) !== null, 'Valid ISO-8601 local timestamp accepted');
+
+        // R2-MED-02: Compressed /FlateDecode PDF containing /JavaScript & #XX hex-escaped /J#61vaScript rejected
+        $compStream = gzcompress('<< /S /JavaScript /JS (app.alert(1)) >>');
+        $compLen = strlen((string)$compStream);
+        $evilCompPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /Filter /FlateDecode /Length {$compLen} >>\nstream\n{$compStream}\nendstream\nendobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n";
+        $tmpPdf1 = tempnam(sys_get_temp_dir(), 'pdfcomp_');
+        file_put_contents($tmpPdf1, $evilCompPdf);
+        $caughtComp = '';
+        try {
+            \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpPdf1);
+        } catch (InvalidArgumentException $e) {
+            $caughtComp = $e->getMessage();
+        }
+        @unlink($tmpPdf1);
+        assert_true(stripos($caughtComp, 'compressed active') !== false || stripos($caughtComp, 'not permitted') !== false, 'Compressed /FlateDecode PDF with /JavaScript rejected');
+
+        $evilHexPdf = "%PDF-1.4\n1 0 obj << /Type /Catalog /J#61vaScript (1) >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n";
+        $tmpPdf2 = tempnam(sys_get_temp_dir(), 'pdfhex_');
+        file_put_contents($tmpPdf2, $evilHexPdf);
+        $caughtHex = '';
+        try {
+            \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpPdf2);
+        } catch (InvalidArgumentException $e) {
+            $caughtHex = $e->getMessage();
+        }
+        @unlink($tmpPdf2);
+        assert_true(stripos($caughtHex, 'not permitted') !== false, 'Hex-escaped /J#61vaScript PDF rejected');
+
+        // R2-MED-05 & R3-MED-03: Unterminated quoted CSV rejected even with literal quote in unquoted name; duplicate observers & voters deduplicated
+        $caughtQuote = '';
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Eligible\n\"Alice Unclosed,a@x.org,Y\nBob,b@x.org,Y", 'TST', str_repeat('a', 64), 'https://elections.ericgitonga.com/tst');
+        } catch (InvalidArgumentException $e) {
+            $caughtQuote = $e->getMessage();
+        }
+        assert_true(stripos($caughtQuote, 'unterminated quoted') !== false, 'Unterminated quoted CSV field rejected');
+
+        $caughtLitQuote = '';
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Group,Eligible\nA\"B,a@x.org,\"Unclosed,Y\nBob,b@x.org,G,Y", 'TST', str_repeat('a', 64), 'https://elections.ericgitonga.com/tst');
+        } catch (InvalidArgumentException $e) {
+            $caughtLitQuote = $e->getMessage();
+        }
+        assert_true(stripos($caughtLitQuote, 'unterminated quoted') !== false, 'Literal quote inside unquoted field cannot cancel out an unterminated quoted field');
+
+        $dedupCsv = TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Eligible\nAlice,a@x.org,Y\nAlice,a@x.org,Y\nObs,o@x.org,N\nObs,o@x.org,N", 'TST', str_repeat('a', 64), 'https://elections.ericgitonga.com/tst');
+        assert_true(count($dedupCsv['seed_rows']) === 1 && count($dedupCsv['public_register']) === 2, 'Identical duplicate voters & observers each produce exactly 1 public register entry');
+
+        // R2-LOW-02 & R3-MED-06: Mailer::formatAddressHeader quotes ASCII specials and keeps line 1 <= 76 chars even for 74-char ASCII name
+        $quotedFrom = \ElectionEngine\Mailer::formatAddressHeader('Board: Elections', 'elections@ericgitonga.com');
+        assert_true(str_starts_with($quotedFrom, '"Board: Elections"'), 'ASCII display name with colon is RFC 5322 quoted');
+        foreach ([
+            \ElectionEngine\Mailer::formatAddressHeader('Élections Générales — Association Nationale des Membres', 'elections@ericgitonga.com'),
+            \ElectionEngine\Mailer::formatAddressHeader(str_repeat('A', 74), 'elections@ericgitonga.com'),
+        ] as $hdrVal) {
+            foreach (explode("\r\n", 'From: ' . $hdrVal) as $hLine) {
+                assert_true(strlen($hLine) <= 76, 'Folded From header line <= 76 chars (got ' . strlen($hLine) . ')');
+            }
+        }
+
+        // R2-HIGH-05, R2-HIGH-08, R2-HIGH-09, R2-MED-11, R2-MED-13: WITHOUT ROWID votes, activation slate wipe, voter removal candidate reconcile, atomic dispatch claim & audit PDF dispatch events
+        $futureOpen = (new DateTimeImmutable('+10 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'r2-verify-org',
+                'organization' => ['name' => 'R2 Verify Org', 'shortCode' => 'R2V', 'electionTitle' => 'R2V 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'R2V-PIN-2027',
+            "Alice One,alice@r2v.org,Y\nBob Two,bob@r2v.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox',
+            null,
+            'super-admin'
+        );
+        $tSand = TenantManager::loadTenant('r2-verify-org');
+        $pdo = Database::forTenant($tSand);
+        $votesDdl = (string)$pdo->query("SELECT sql FROM sqlite_master WHERE type='table' AND name='votes'")->fetchColumn();
+        assert_true(stripos($votesDdl, 'WITHOUT ROWID') !== false && stripos($votesDdl, 'AUTOINCREMENT') === false, 'Primary votes table uses WITHOUT ROWID');
+
+        // Populate rehearsal nominee & finalize sandbox -> activate -> rehearsal slate cleared AND design reset to review (R2-HIGH-05, R3-HIGH-02)
+        $nomSand = new \ElectionEngine\NominationEngine($tSand);
+        $ms = $nomSand->getGoodStandingMembers(false);
+        $nomSand->submitNominationForm((int)$ms[0]['id'], ['chair' => [(int)$ms[1]['id']]], 'committee');
+        $nomSand->setNomineeDecision('chair', (int)$ms[1]['id'], 'accepted');
+        $nomSand->processAndPopulateNomineesList('Committee');
+        TenantManager::finalizeTenantDesign('r2-verify-org', 'Sandbox RO', false);
+        assert_true(TenantManager::loadTenant('r2-verify-org')->isDesignFinalized(), 'Sandbox finalized during rehearsal');
+
+        TenantManager::activateTenantAfterPayment('r2-verify-org', 'R2PAY001');
+        $tLive = TenantManager::loadTenant('r2-verify-org');
+        assert_true(!$tLive->hasPopulatedCandidates(), 'Payment activation wipes rehearsal published nomination candidates from config.json');
+        assert_true(!$tLive->isDesignFinalized() && $tLive->isDesignEditable(), 'Payment activation resets sandbox design lock back to editable Review Mode');
+
+        // Populate nominee on live Review Mode org -> remove that voter -> candidate MUST be removed from config.json (R2-HIGH-09)
+        $nomLive = new \ElectionEngine\NominationEngine($tLive);
+        $nomLive->submitNominationForm((int)$ms[0]['id'], ['chair' => [(int)$ms[1]['id']]], 'online');
+        $nomLive->setNomineeDecision('chair', (int)$ms[1]['id'], 'accepted');
+        $nomLive->processAndPopulateNomineesList('Committee');
+        assert_true(TenantManager::loadTenant('r2-verify-org')->hasPopulatedCandidates(), 'Nominee published to live config.json');
+        TenantManager::removeVoterFromTenant('r2-verify-org', (int)$ms[1]['id']);
+        assert_true(!TenantManager::loadTenant('r2-verify-org')->hasPopulatedCandidates(), 'Removing nominated voter reconciles published config.json candidates');
+
+        // Atomic dispatch slot claiming prevents concurrent double-send & surfaces in audit PDF ledger (R2-MED-11, R2-MED-13)
+        $engLive = new VoteEngine(TenantManager::loadTenant('r2-verify-org'));
+        $slot1 = $engLive->claimDispatchSlot((int)$ms[0]['id'], 'alice@r2v.org', 'simulated', true);
+        assert_true($slot1 !== null && $slot1 > 0, 'First dispatch slot claimed atomically');
+        $slotDup = $engLive->claimDispatchSlot((int)$ms[0]['id'], 'alice@r2v.org', 'simulated', true);
+        assert_true($slotDup === null, 'Concurrent second dispatch claim skipped while in-flight');
+        $engLive->finalizeDispatchSlot($slot1, 'simulated', 'demo_simulator', 'OK');
+        $auditWithDisp = \ElectionEngine\ReportGenerator::buildOperationalAuditData(TenantManager::loadTenant('r2-verify-org'), $engLive);
+        $dispActions = array_filter($auditWithDisp['events'], static fn($ev) => str_starts_with((string)($ev['action'] ?? ''), 'DISPATCH_'));
+        assert_true(!empty($dispActions), 'Anonymized dispatch_log events included in chronological Operational Audit ledger');
+
+        // R2-LOW-01: canonicalPortalBaseUrl honors SINGLE_TENANT_SLUG
+        $prevSingle = getenv('SINGLE_TENANT_SLUG');
+        putenv('SINGLE_TENANT_SLUG=r2-verify-org');
+        assert_true(!str_ends_with(TenantManager::canonicalPortalBaseUrl('r2-verify-org'), '/r2-verify-org'), 'SINGLE_TENANT_SLUG omits /<slug> from canonical portal URL');
+        if ($prevSingle === false) {
+            putenv('SINGLE_TENANT_SLUG');
+        } else {
+            putenv('SINGLE_TENANT_SLUG=' . $prevSingle);
+        }
+
+        TenantManager::purgeTenant('r2-verify-org');
+    });
+
+    // =========================================================================
+    // TEST 27: Round 4 Audit Regressions (R4-H1..R4-L5)
+    // =========================================================================
+    test_case('Round 4 Regressions: PDF fail-closed streams, APP_CANONICAL_ORIGIN, 150-slot cap, CSV whitespace quotes, same-name register, pre-upload uniqueness, Mailer 76-char, PdfBuilder Ø, in_flight stats', function () {
+        // 27a. R4-H1: PDF with >512-byte dict + unreadable FlateDecode stream fails closed; indirect /Filter fails closed; valid PdfBuilder PDF passes
+        $pad = str_repeat(' ', 700);
+        $badFlate = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n3 0 obj\n<< /Filter /FlateDecode {$pad} /Length 12 >>\nstream\nNOTVALIDZLIB\nendstream\nendobj\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+        $tmpPdf1 = tempnam(sys_get_temp_dir(), 'ee_r4pdf1_');
+        file_put_contents($tmpPdf1, $badFlate);
+        $threw1 = false;
+        try {
+            \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpPdf1);
+        } catch (InvalidArgumentException $e) {
+            $threw1 = true;
+        }
+        @unlink($tmpPdf1);
+        assert_true($threw1, 'PDF with >512-byte dict and unreadable FlateDecode stream fails closed');
+
+        $indirectFilter = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n3 0 obj\n<< /Filter 9 0 R /Length 4 >>\nstream\nABCD\nendstream\nendobj\nxref\n0 1\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        $tmpPdf2 = tempnam(sys_get_temp_dir(), 'ee_r4pdf2_');
+        file_put_contents($tmpPdf2, $indirectFilter);
+        $threw2 = false;
+        try {
+            \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpPdf2);
+        } catch (InvalidArgumentException $e) {
+            $threw2 = true;
+        }
+        @unlink($tmpPdf2);
+        assert_true($threw2, 'PDF with indirect /Filter reference fails closed');
+
+        // 27b. R4-H2: ee_canonical_base_url honors APP_CANONICAL_ORIGIN
+        $prevAppUrl = getenv('APP_URL');
+        $prevAppOrig = getenv('APP_CANONICAL_ORIGIN');
+        $prevCanOrig = getenv('CANONICAL_ORIGIN');
+        putenv('APP_URL=');
+        putenv('CANONICAL_ORIGIN=');
+        putenv('APP_CANONICAL_ORIGIN=https://vote.dedicated-society.org/');
+        assert_eq('https://vote.dedicated-society.org', ee_canonical_base_url(), 'ee_canonical_base_url honors APP_CANONICAL_ORIGIN');
+        if ($prevAppUrl === false) { putenv('APP_URL'); } else { putenv('APP_URL=' . $prevAppUrl); }
+        if ($prevAppOrig === false) { putenv('APP_CANONICAL_ORIGIN'); } else { putenv('APP_CANONICAL_ORIGIN=' . $prevAppOrig); }
+        if ($prevCanOrig === false) { putenv('CANONICAL_ORIGIN'); } else { putenv('CANONICAL_ORIGIN=' . $prevCanOrig); }
+
+        // 27c. R4-H3: TenantConfig enforces MAX_TOTAL_SELECTIONS (150) across positions
+        $tooManyPos = [];
+        for ($pi = 1; $pi <= 4; $pi++) {
+            $tooManyPos[] = ['id' => 'p' . $pi, 'title' => 'Pos ' . $pi, 'seats' => 40, 'minSelections' => 0, 'maxSelections' => 40, 'candidates' => []];
+        }
+        $threwCap = false;
+        try {
+            TenantConfig::fromArray([
+                'tenantId'     => 'r4-cap-test',
+                'organization' => ['name' => 'Cap Org', 'shortCode' => 'CAP', 'electionTitle' => 'Cap 2027'],
+                'schedule'     => ['pollsOpenAt' => date('c', time() + 3600)],
+                'positions'    => $tooManyPos,
+            ], ['APP_SECRET' => str_repeat('a', 32), 'REGISTRAR_PIN_HASH' => password_hash('1234', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/r4-cap-test');
+        } catch (InvalidArgumentException $e) {
+            $threwCap = str_contains($e->getMessage(), '150');
+        }
+        assert_true($threwCap, 'TenantConfig rejects total maxSelections exceeding 150');
+
+        // 27d. R4-M1: CSV leading-whitespace unclosed quote in Group column is rejected
+        $threwCsv = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens(
+                "Name,Email,Phone,Group,Eligible\nAlice,alice@x.org,0700, \"GroupA\nBob,bob@x.org,0701,GroupB,Y",
+                'R4T',
+                str_repeat('b', 32),
+                'https://elections.ericgitonga.com/r4'
+            );
+        } catch (InvalidArgumentException $e) {
+            $threwCsv = true;
+        }
+        assert_true($threwCsv, 'CSV parser rejects leading-whitespace unclosed quote in Group column');
+
+        // 27e. R4-L4: Mailer From: & Subject: lines strictly <= 76 chars including field-name prefix
+        $ascii72 = str_repeat('A', 72);
+        $subjHeader = 'Subject: ' . \ElectionEngine\Mailer::encodeMimeHeader($ascii72, 9);
+        foreach (explode("\r\n", $subjHeader) as $line) {
+            assert_true(strlen($line) <= 76, 'Encoded Subject header line <= 76 chars (got ' . strlen($line) . ')');
+        }
+        $fromHeader = 'From: ' . \ElectionEngine\Mailer::formatAddressHeader($ascii72, 'vote@example.org');
+        foreach (explode("\r\n", $fromHeader) as $line) {
+            assert_true(strlen($line) <= 76, 'Encoded From header line <= 76 chars (got ' . strlen($line) . ')');
+        }
+
+        // 27f. R4-L5 & R6-C5: PdfBuilder truncates 45x Ø (0xD8, emitted as \330) and 49x ¾ (0xBE, emitted as \276) within 475.28 pt
+        $demoT = TenantManager::loadDemo();
+        $demoEng = new VoteEngine($demoT);
+        $rep = \ElectionEngine\ReportGenerator::buildReportData($demoT, $demoEng);
+        $decodePdfBanner = static function (string $pdf): string {
+            if (!preg_match('#/F2 14\.50 Tf [^\n]*\(([^)]*)\) Tj#', $pdf, $m)) {
+                return '';
+            }
+            $rawWin = preg_replace_callback('/\\\\([0-7]{3})/', static fn($o) => chr(octdec($o[1])), $m[1]);
+            return (string)@iconv('Windows-1252', 'UTF-8//IGNORE', (string)$rawWin);
+        };
+        $rep['meta']['org_name'] = str_repeat('Ø', 45);
+        $pdfBytes = \ElectionEngine\PdfBuilder::renderElectionReportPdf($demoT, $rep, false);
+        $bannerOslash = $decodePdfBanner($pdfBytes);
+        assert_true($bannerOslash !== '' && str_ends_with($bannerOslash, '...') && \ElectionEngine\PdfBuilder::measureTextWidth($bannerOslash, 14.5, 'F2') <= 475.28, 'PdfBuilder truncates 45x Ø banner title within 475.28 pt Helvetica-Bold bounds');
+        $rep['meta']['org_name'] = str_repeat('¾', 49);
+        $pdfFrac = \ElectionEngine\PdfBuilder::renderElectionReportPdf($demoT, $rep, false);
+        $bannerFrac = $decodePdfBanner($pdfFrac);
+        assert_true($bannerFrac !== '' && str_ends_with($bannerFrac, '...') && \ElectionEngine\PdfBuilder::measureTextWidth($bannerFrac, 14.5, 'F2') <= 475.28, 'PdfBuilder truncates 49x ¾ banner title within 475.28 pt Helvetica-Bold bounds');
+        $tmpGenPdf = tempnam(sys_get_temp_dir(), 'ee_r4gen_');
+        file_put_contents($tmpGenPdf, $pdfBytes);
+        \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpGenPdf);
+        @unlink($tmpGenPdf);
+
+        // 27g. R4-M2, R4-M3, R4-L1, R4-L3 on a fresh tenant
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 14);
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'r4-verify-org',
+                'organization' => ['name' => 'R4 Verify Org', 'shortCode' => 'R4V', 'electionTitle' => 'R4V 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true, 'register' => true],
+                'positions'    => [
+                    ['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'Cand One', 'subtitle' => 'A']]],
+                    ['id' => 'sec', 'title' => 'Secretary', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ],
+            ],
+            'R4V-PIN-2027',
+            "Name,Email,Phone,Group,Eligible\nJane Doe,jane1@r4v.org,0700111,Class 2001,Y\nBob Smith,bob@r4v.org,0700222,Class 2002,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+
+        // R4-M2: Add second Jane Doe in Class 2010 -> remove second Jane Doe -> Class 2001 Jane Doe stays in publicRegister
+        $addRes = TenantManager::addVotersToTenant('r4-verify-org', "Name,Email,Phone,Group,Eligible\nJane Doe,jane2@r4v.org,0700333,Class 2010,Y", 'https://elections.ericgitonga.com');
+        assert_eq(1, $addRes['added'], 'Added second same-name voter with distinct email & group');
+        $tAfterAdd = TenantManager::loadTenant('r4-verify-org');
+        $regJanes = array_values(array_filter($tAfterAdd->publicRegisterMeta['members'] ?? [], static fn($m) => ($m['name'] ?? '') === 'Jane Doe'));
+        assert_eq(2, count($regJanes), 'Public register keeps both same-name voters with distinct groups');
+        $jane2Id = (int)($addRes['added_dispatch_rows'][0]['voter_id'] ?? 0);
+        assert_true($jane2Id > 0, 'Located voter_id for newly added Jane Doe');
+        TenantManager::removeVoterFromTenant('r4-verify-org', $jane2Id);
+        $tAfterRem = TenantManager::loadTenant('r4-verify-org');
+        $regJanesAfter = array_values(array_filter($tAfterRem->publicRegisterMeta['members'] ?? [], static fn($m) => ($m['name'] ?? '') === 'Jane Doe'));
+        assert_eq(1, count($regJanesAfter), 'Removing second Jane Doe preserves original Jane Doe in publicRegister');
+        assert_eq('Class 2001', (string)($regJanesAfter[0]['member_group'] ?? ''), 'Remaining publicRegister entry belongs to original Class 2001 Jane Doe');
+
+        // R4-M3: Rejected duplicate-name edit does NOT overwrite existing candidate photo
+        $png1 = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+        $png2 = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mNk+M9QzwAEjDAGACCKAoFFt3mKAAAAAElFTkSuQmCC');
+        $tmpImg1 = tempnam(sys_get_temp_dir(), 'ee_r4i1_');
+        $tmpImg2 = tempnam(sys_get_temp_dir(), 'ee_r4i2_');
+        file_put_contents($tmpImg1, (string)$png1);
+        file_put_contents($tmpImg2, (string)$png2);
+        $tSaved = TenantManager::updateTenantPositionsAndCandidates('r4-verify-org', [
+            ['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'min' => 1, 'max' => 1, 'candidates' => [['name' => 'Alpha', 'subtitle' => 'A']]],
+        ], [
+            'tmp_name' => [0 => ['candidates' => [0 => ['photo' => $tmpImg1]]]],
+            'error'    => [0 => ['candidates' => [0 => ['photo' => UPLOAD_ERR_OK]]]],
+        ]);
+        $savedPhotoPath = $tSaved->tenantDir . '/uploads/' . basename((string)$tSaved->positions[0]['candidates'][0]['photo']);
+        $origHash = sha1_file($savedPhotoPath);
+        $threwDup = false;
+        try {
+            TenantManager::updateTenantPositionsAndCandidates('r4-verify-org', [
+                ['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'min' => 1, 'max' => 1, 'candidates' => [
+                    ['name' => 'Alpha', 'subtitle' => 'A', 'existing_photo' => (string)$tSaved->positions[0]['candidates'][0]['photo']],
+                    ['name' => 'Alpha', 'subtitle' => 'Dup'],
+                ]],
+            ], [
+                'tmp_name' => [0 => ['candidates' => [0 => ['photo' => $tmpImg2]]]],
+                'error'    => [0 => ['candidates' => [0 => ['photo' => UPLOAD_ERR_OK]]]],
+            ]);
+        } catch (InvalidArgumentException $e) {
+            $threwDup = true;
+        }
+        @unlink($tmpImg1);
+        @unlink($tmpImg2);
+        assert_true($threwDup, 'Duplicate candidate names rejected');
+        assert_eq($origHash, sha1_file($savedPhotoPath), 'Rejected duplicate-name edit left existing candidate photo untouched on disk');
+
+        // Prepare two positions with accepted nominees published to config.json
+        TenantManager::updateTenantPositionsAndCandidates('r4-verify-org', [
+            ['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'min' => 1, 'max' => 1, 'candidates' => [['name' => 'Manual Chair']]],
+            ['id' => 'sec', 'title' => 'Secretary', 'seats' => 1, 'min' => 1, 'max' => 1, 'candidates' => [['name' => 'Manual Sec']]],
+        ]);
+        $tForNom = TenantManager::loadTenant('r4-verify-org');
+        $nomEng = new \ElectionEngine\NominationEngine($tForNom);
+        $gs = $nomEng->getGoodStandingMembers(false);
+        $nomEng->submitNominationForm((int)$gs[0]['id'], ['chair' => [(int)$gs[1]['id']], 'sec' => [(int)$gs[0]['id']]], 'committee');
+        $nomEng->setNomineeDecision('chair', (int)$gs[1]['id'], 'accepted');
+        $nomEng->setNomineeDecision('sec', (int)$gs[0]['id'], 'accepted');
+        $nomEng->processAndPopulateNomineesList('Committee');
+
+        // R5-B1: Declining an accepted nominee IMMEDIATELY prunes them from published config.json
+        $nomEng->setNomineeDecision('sec', (int)$gs[0]['id'], 'declined');
+        $tAfterDecline = TenantManager::loadTenant('r4-verify-org');
+        assert_eq(0, count($tAfterDecline->positions[1]['candidates']), 'Declining an accepted nominee immediately prunes them from config.json');
+
+        // R4-L1: applyNominatedCandidatesToTenant distinguishes cleared_positions vs unchanged_positions when reconciling a stale nominee
+        $nomEng->setNomineeDecision('sec', (int)$gs[0]['id'], 'accepted');
+        $nomEng->processAndPopulateNomineesList('Committee');
+        $rePop = TenantManager::applyNominatedCandidatesToTenant('r4-verify-org', [
+            'chair' => [[
+                'id'         => 'chair_nom_' . (int)$gs[1]['id'],
+                'voter_id'   => (int)$gs[1]['id'],
+                'name'       => (string)$gs[1]['member_name'],
+                'subtitle'   => 'Accredited Nominee',
+                'photoUrl'   => '',
+                'statements' => [],
+            ]],
+        ], true);
+        assert_true(in_array('Secretary', $rePop['cleared_positions'] ?? [], true), 'Position with cleared stale nominees reported in cleared_positions');
+        assert_true(!in_array('Secretary', $rePop['unchanged_positions'] ?? [], true), 'Position with cleared stale nominees omitted from unchanged_positions');
+
+        // R4-L3 & R5-C8: in-flight `sending` dispatch slot counted in in_flight, NOT failed, and reports atomic skipReason
+        $engR4 = new VoteEngine(TenantManager::loadTenant('r4-verify-org'));
+        $engR4->claimDispatchSlot((int)$gs[0]['id'], 'jane1@r4v.org', 'smtp', true);
+        $skipWhy = null;
+        $dupSlot = $engR4->claimDispatchSlot((int)$gs[0]['id'], 'jane1@r4v.org', 'smtp', true, $skipWhy);
+        assert_true($dupSlot === null && $skipWhy === 'sending', 'claimDispatchSlot atomically reports skipReason=sending');
+        $dStats = $engR4->getDispatchSummaryStats();
+        assert_eq(1, $dStats['in_flight'], 'In-flight sending dispatch counted in in_flight');
+        assert_eq(0, $dStats['failed'], 'In-flight sending dispatch NOT counted as failed');
+
+        TenantManager::purgeTenant('r4-verify-org');
+    });
+
+    // =========================================================================
+    // TEST 28: Round 5 Audit Regressions (R5-A1..R5-C9)
+    // =========================================================================
+    test_case('Round 5 Regressions: locked ownership check, PDF indirect/0-byte Flate, observer register, dup IDs, APP_CANONICAL_ORIGIN precedence, seats cap, early-voting disable, numeric pos ID, fresh setPollsClosed, Mailer quotes', function () {
+        // 28a. R5-A2: Unresolved indirect /Length and 0-byte /FlateDecode fail closed
+        $unresolvedLenPdf = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n3 0 obj\n<< /Length 99 0 R /Filter /FlateDecode >>\nstream\nABCD\nendstream\nendobj\nxref\n0 1\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+        $tmpU = tempnam(sys_get_temp_dir(), 'ee_r5u_');
+        file_put_contents($tmpU, $unresolvedLenPdf);
+        $threwU = false;
+        try { \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpU); } catch (InvalidArgumentException $e) { $threwU = true; }
+        @unlink($tmpU);
+        assert_true($threwU, 'Unresolved indirect /Length fails closed');
+
+        $zeroFlatePdf = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n3 0 obj\n<< /Length 0 /Filter /FlateDecode >>\nstream\n\nendstream\nendobj\nxref\n0 1\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+        $tmpZ = tempnam(sys_get_temp_dir(), 'ee_r5z_');
+        file_put_contents($tmpZ, $zeroFlatePdf);
+        $threwZ = false;
+        try { \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpZ); } catch (InvalidArgumentException $e) { $threwZ = true; }
+        @unlink($tmpZ);
+        assert_true($threwZ, 'Zero-byte /FlateDecode stream fails closed');
+
+        // 28b. R5-A6: APP_CANONICAL_ORIGIN takes precedence over APP_URL
+        $prevU = getenv('APP_URL'); $prevA = getenv('APP_CANONICAL_ORIGIN');
+        putenv('APP_URL=https://platform.example.com');
+        putenv('APP_CANONICAL_ORIGIN=https://dedicated.example.org');
+        assert_eq('https://dedicated.example.org', ee_canonical_base_url(), 'APP_CANONICAL_ORIGIN takes precedence over APP_URL');
+        if ($prevU === false) { putenv('APP_URL'); } else { putenv('APP_URL=' . $prevU); }
+        if ($prevA === false) { putenv('APP_CANONICAL_ORIGIN'); } else { putenv('APP_CANONICAL_ORIGIN=' . $prevA); }
+
+        // 28c. R5-A7: CSV header embedded newline & vertical tab rejected
+        $threwHdr = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,\"Notes\nBreak\",Email\nAlice,x,a@b.org", 'R5H', str_repeat('a', 32), 'https://x.org');
+        } catch (InvalidArgumentException $e) { $threwHdr = true; }
+        assert_true($threwHdr, 'CSV header row with embedded newline rejected');
+
+        $threwVt = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email\n\x0B\"Alice\",a@b.org", 'R5V', str_repeat('a', 32), 'https://x.org');
+        } catch (InvalidArgumentException $e) { $threwVt = true; }
+        assert_true($threwVt, 'CSV containing vertical tab control char rejected');
+
+        // 28d. R5-B3 & R5-B7: Total seats > 150 rejected; purely numeric position ID prefixed with pos_
+        $seenP = [];
+        assert_eq('pos_123', TenantConfig::canonicalizePositionId('123', 0, $seenP), 'Purely numeric position ID prefixed with pos_');
+        $manySeats = [];
+        for ($i = 1; $i <= 4; $i++) {
+            $manySeats[] = ['id' => 's' . $i, 'title' => 'Seat ' . $i, 'seats' => 40, 'minSelections' => 0, 'maxSelections' => 5, 'candidates' => []];
+        }
+        $threwSeats = false;
+        try {
+            TenantConfig::fromArray([
+                'tenantId'     => 'r5-seats',
+                'organization' => ['name' => 'Seats', 'shortCode' => 'STS', 'electionTitle' => 'Seats 2027'],
+                'schedule'     => ['pollsOpenAt' => date('c', time() + 3600)],
+                'positions'    => $manySeats,
+            ], ['APP_SECRET' => str_repeat('s', 32), 'REGISTRAR_PIN_HASH' => password_hash('1234', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/r5-seats');
+        } catch (InvalidArgumentException $e) { $threwSeats = true; }
+        assert_true($threwSeats, 'TenantConfig rejects cumulative seats > 150 even when maxSelections is small');
+
+        // 28e. R5-C5: Mailer formatAddressHeader never drops quotes when quoted ASCII exceeds 76 chars
+        $specialName = str_repeat('A', 64) . ' (Org)'; // raw = 70 (6+70=76), quoted = 72 (6+72=78 > 76)
+        $fromHdr = \ElectionEngine\Mailer::formatAddressHeader($specialName, 'vote@example.org');
+        assert_true(str_contains($fromHdr, '=?UTF-8?B?'), 'Long ASCII display name with specials uses RFC 2047 Base64 instead of unquoted fallback');
+
+        // 28f. R5-A1, R5-A3, R5-A4, R5-B2, R5-B6 on a live Review Mode tenant
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 14);
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'r5-verify-org',
+                'organization' => ['name' => 'R5 Verify', 'shortCode' => 'R5V', 'electionTitle' => 'R5V 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false, 'allowEarlyVoting' => true],
+                'modules'      => ['nominations' => true, 'nominees' => true, 'register' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'Alpha']]]],
+            ],
+            'R5V-PIN-2027',
+            "Name,Email,Phone,Group,Eligible\nSam Same,obs@r5.org,07001,North,N\nSam Same,vot@r5.org,07002,North,Y\nBob Voter,bob@r5.org,07003,North,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            42,
+            'owner@r5.org'
+        );
+
+        // R5-A1: Wrong expectedInstanceId or expectedOwnerUserId rejected inside tenant lock
+        $threwOwn = false;
+        try {
+            TenantManager::addVotersToTenant('r5-verify-org', "Extra,e@r5.org,Y", 'https://elections.ericgitonga.com', 'wrong-instance-id', 42);
+        } catch (InvalidArgumentException $e) { $threwOwn = true; }
+        assert_true($threwOwn, 'addVotersToTenant rejects mismatched expectedInstanceId inside tenant lock');
+
+        // R5-A3: Removing eligible Sam Same preserves observer Sam Same in publicRegister
+        $t5 = TenantManager::loadTenant('r5-verify-org');
+        $pdo5 = Database::forTenant($t5);
+        $samVoterId = (int)$pdo5->query("SELECT id FROM voters WHERE email = 'vot@r5.org'")->fetchColumn();
+        TenantManager::removeVoterFromTenant('r5-verify-org', $samVoterId);
+        $t5After = TenantManager::loadTenant('r5-verify-org');
+        $samEntries = array_values(array_filter($t5After->publicRegisterMeta['members'] ?? [], static fn($m) => ($m['name'] ?? '') === 'Sam Same'));
+        assert_eq(1, count($samEntries), 'One Sam Same entry remains in publicRegister after removing voter');
+        assert_true(empty($samEntries[0]['voting_eligible']), 'Remaining Sam Same entry is the observer (voting_eligible=false)');
+
+        // R5-A4: Duplicate explicit candidate IDs do NOT silently drop distinct candidates
+        $tDupId = TenantManager::updateTenantPositionsAndCandidates('r5-verify-org', [[
+            'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'min' => 1, 'max' => 1,
+            'candidates' => [
+                ['id' => 'same_id', 'name' => 'First Cand'],
+                ['id' => 'same_id', 'name' => 'Second Cand'],
+            ],
+        ]]);
+        assert_eq(2, count($tDupId->positions[0]['candidates']), 'Duplicate explicit candidate IDs disambiguated instead of silently dropping candidate');
+
+        // R5-B6: Disabling allowEarlyVoting blocks stale early_vote_allowed while permitting revocation
+        $eng5 = new VoteEngine(TenantManager::loadTenant('r5-verify-org'));
+        $bobId = (int)$pdo5->query("SELECT id FROM voters WHERE email = 'bob@r5.org'")->fetchColumn();
+        assert_true($eng5->setEarlyVoteAllowed($bobId, true), 'Granted early vote while enabled');
+        TenantManager::updateTenantTimingsAndRules('r5-verify-org', ['allow_early_voting' => '0']);
+        $eng5Disabled = new VoteEngine(TenantManager::loadTenant('r5-verify-org'));
+        $bobHash = (string)$pdo5->query("SELECT token_hash FROM voters WHERE id = {$bobId}")->fetchColumn();
+        $threwEarly = false;
+        try {
+            $eng5Disabled->castBallotForHash($bobHash, ['chair' => ['First Cand']]);
+        } catch (ElectionRuleException $e) { $threwEarly = true; }
+        assert_true($threwEarly, 'Disabling allowEarlyVoting blocks casting via stale early_vote_allowed flag');
+        assert_true($eng5Disabled->setEarlyVoteAllowed($bobId, false), 'RO can still revoke stale early_vote_allowed after allowEarlyVoting is disabled');
+
+        // R5-B2: setPollsClosed reloads fresh config inside tenant lock (enforces newly enabled quorum)
+        $staleEng = new VoteEngine(TenantManager::loadTenant('r5-verify-org')); // quorumEnabled=false in stale snapshot
+        TenantManager::updateTenantTimingsAndRules('r5-verify-org', ['quorum_preset' => '2/3']);
+        $threwFreshQ = false;
+        try {
+            $staleEng->setPollsClosed(true, true, false);
+        } catch (ElectionRuleException $e) {
+            $threwFreshQ = str_contains($e->getMessage(), 'quorum');
+        }
+        assert_true($threwFreshQ, 'setPollsClosed reloads fresh TenantConfig inside lock and enforces newly enabled quorum');
+
+        TenantManager::purgeTenant('r5-verify-org');
+    });
+
+    // =========================================================================
+    // TEST 29: Round 6 Audit Regressions (R6-A1..R6-C8)
+    // =========================================================================
+    test_case('Round 6 Regressions: legacy numeric pos IDs & seats compat, purged DB guard, CSV strict Eligible, dup IDs/names, PDF comment stream, withdrawn nominee prune, partial slate seats, empty runoff void, certified quorum lock, audit PDF timestamps & Mailer punctuation', function () {
+        // 29a. R6-A1 & R6-A7: Legacy persisted config with numeric position ID '123' & >150 cumulative seats loads cleanly under allowLegacyCompat
+        $legacyCfg = TenantConfig::fromArray([
+            'tenantId'     => 'r6-legacy-mem',
+            'organization' => ['name' => 'Legacy Org', 'shortCode' => 'LEG', 'electionTitle' => 'Legacy 2026'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() - 3600)],
+            'positions'    => [
+                ['id' => '123', 'title' => 'Legacy Seat', 'seats' => 40, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [
+                    ['id' => 'CandA', 'name' => 'First Legacy'],
+                    ['id' => 'canda', 'name' => 'Second Legacy'], // R6-A6: case-colliding explicit IDs must NOT drop second candidate
+                ]],
+                ['id' => 'p2', 'title' => 'Board 2', 'seats' => 40, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ['id' => 'p3', 'title' => 'Board 3', 'seats' => 40, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ['id' => 'p4', 'title' => 'Board 4', 'seats' => 40, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+            ],
+        ], ['APP_SECRET' => str_repeat('k', 32), 'REGISTRAR_PIN_HASH' => password_hash('1234', PASSWORD_DEFAULT)], sys_get_temp_dir(), '/r6-legacy-mem', true);
+        assert_eq('123', $legacyCfg->positions[0]['id'], 'R6-A1: Persisted legacy numeric position ID 123 preserved on load');
+        assert_eq(2, count($legacyCfg->positions[0]['candidates']), 'R6-A6: Case-colliding explicit IDs preserve both candidates on load');
+        assert_true(
+            strtolower($legacyCfg->positions[0]['candidates'][0]['id']) !== strtolower($legacyCfg->positions[0]['candidates'][1]['id']),
+            'R6-A6: Case-colliding explicit candidate IDs are disambiguated'
+        );
+
+        // 29b. R6-A5: Explicit Eligible header rejects short row and blank cell
+        $threwShort = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Phone,Group,Eligible\nAlice,a@r6.org,07001,North", 'R6S', str_repeat('a', 32), 'https://x.org');
+        } catch (InvalidArgumentException $e) { $threwShort = true; }
+        assert_true($threwShort, 'R6-A5: Short CSV row missing declared Eligible column is rejected');
+
+        $threwBlank = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens("Name,Email,Phone,Group,Eligible\nAlice,a@r6.org,07001,North,   ", 'R6B', str_repeat('a', 32), 'https://x.org');
+        } catch (InvalidArgumentException $e) { $threwBlank = true; }
+        assert_true($threwBlank, 'R6-A5: Blank cell under declared Eligible column is rejected');
+
+        // 29c. R6-A9: Valid PDF containing a harmless `% ... stream` comment passes validateSafePdfFile()
+        $commentPdf = "%PDF-1.4\n% Generated by harmless pdf stream\n1 0 obj\n<< /Type /Catalog >>\nendobj\nxref\n0 1\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+        $tmpC = tempnam(sys_get_temp_dir(), 'ee_r6c_');
+        file_put_contents($tmpC, $commentPdf);
+        \ElectionEngine\PlatformAuth::validateSafePdfFile($tmpC);
+        @unlink($tmpC);
+
+        // 29d. R6-C6: Mailer::formatAddressHeader preserves printable punctuation like commas via quoting
+        $punctFrom = \ElectionEngine\Mailer::formatAddressHeader('Members, Ltd.', 'sender@example.test');
+        assert_eq('"Members, Ltd." <sender@example.test>', $punctFrom, 'R6-C6: Printable punctuation preserved inside quoted display name');
+
+        // 29e. R6-C4: Operational audit PDF preserves full HH:MM:SS timestamps without truncation
+        $demoT6 = TenantManager::loadDemo();
+        $demoEng6 = new VoteEngine($demoT6);
+        $auditData6 = \ElectionEngine\ReportGenerator::buildOperationalAuditData($demoT6, $demoEng6);
+        $auditData6['events'] = [[
+            'id'         => 1,
+            'created_at' => '2026-12-11 18:42:39',
+            'action'     => 'POLLS_CLOSED',
+            'summary'    => 'Formal closure test',
+        ]];
+        $auditPdf6 = \ElectionEngine\PdfBuilder::renderOperationalAuditPdf($demoT6, $auditData6);
+        assert_true(str_contains($auditPdf6, '(2026-12-11 18:42:39)'), 'R6-C4: Operational audit PDF preserves full seconds timestamp without truncation');
+
+        // 29f. R6-B1: Legacy duplicate candidate display names are detected, blocked from voting, and never double-counted in tally
+        $futureOpen6 = date('Y-m-d\TH:i', time() + 86400 * 14);
+        TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'r6-verify-org',
+                'organization' => ['name' => 'R6 Verify', 'shortCode' => 'R6V', 'electionTitle' => 'R6V 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen6, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'agm', 'quorumEnabled' => true, 'quorumNumerator' => 1, 'quorumDenominator' => 2, 'quorumRuleLabel' => '50%', 'allowEarlyVoting' => true, 'enableRunoffs' => true],
+                'modules'      => ['nominations' => true, 'nominees' => true, 'register' => true],
+                'positions'    => [['id' => 'board', 'title' => 'Board Member', 'seats' => 3, 'minSelections' => 1, 'maxSelections' => 3, 'candidates' => []]],
+            ],
+            'R6V-PIN-2027',
+            "Name,Email,Phone,Group,Eligible\nAlice One,a1@r6.org,07001,North,Y\nBob Two,b2@r6.org,07002,North,Y\nCarol Three,c3@r6.org,07003,North,Y\nDave Four,d4@r6.org,07004,North,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            42,
+            'owner@r6.org'
+        );
+
+        // R6-B3: Publishing 1 accepted nominee into a 3-seat position keeps configuredSeats=3 in config.json!
+        $t6 = TenantManager::loadTenant('r6-verify-org');
+        $nom6 = new \ElectionEngine\NominationEngine($t6);
+        $gs6 = $nom6->getGoodStandingMembers(false);
+        $nom6->submitNominationForm((int)$gs6[0]['id'], ['board' => [(int)$gs6[1]['id']]], 'online');
+        $nom6->setNomineeDecision('board', (int)$gs6[1]['id'], 'accepted');
+        $nom6->processAndPopulateNomineesList('Committee');
+        $t6Partial = TenantManager::loadTenant('r6-verify-org');
+        assert_eq(3, (int)$t6Partial->positions[0]['configuredSeats'], 'R6-B3: Partial 1-nominee publish preserves configuredSeats=3');
+        assert_eq(1, (int)$t6Partial->positions[0]['seats'], 'R6-B3: Effective runtime seats capped to current candidate count 1');
+
+        // R6-B2: Reopen nominations, then withdraw the last supporting nomination via online revision -> IMMEDIATELY prunes accepted candidate from config.json
+        $nom6->setNominationsOpen(true);
+        $nom6->submitNominationForm((int)$gs6[0]['id'], ['board' => [(int)$gs6[2]['id']]], 'online');
+        $t6Pruned = TenantManager::loadTenant('r6-verify-org');
+        assert_eq(0, count($t6Pruned->positions[0]['candidates']), 'R6-B2: Revising away the last supporting nomination immediately prunes accepted nominee from config.json');
+
+        // Now accept 3 nominees into the 3-seat position and confirm seats restores to 3 (not permanently shrunk to 1!)
+        $nom6->submitNominationForm((int)$gs6[0]['id'], ['board' => [(int)$gs6[1]['id'], (int)$gs6[2]['id'], (int)$gs6[3]['id']]], 'online');
+        $nom6->setNomineeDecision('board', (int)$gs6[1]['id'], 'accepted');
+        $nom6->setNomineeDecision('board', (int)$gs6[2]['id'], 'accepted');
+        $nom6->setNomineeDecision('board', (int)$gs6[3]['id'], 'accepted');
+        $nom6->processAndPopulateNomineesList('Committee');
+        $t6Full = TenantManager::loadTenant('r6-verify-org');
+        assert_eq(3, (int)$t6Full->positions[0]['seats'], 'R6-B3: Later 3-nominee republish elects full 3 seats');
+
+        // R6-B4: Stale VoteEngine cannot grant early vote after allowEarlyVoting is disabled in config.json
+        $staleEarlyEng = new VoteEngine(TenantManager::loadTenant('r6-verify-org')); // allowEarlyVoting=true in stale snapshot
+        TenantManager::updateTenantTimingsAndRules('r6-verify-org', ['allow_early_voting' => '0']);
+        assert_true(!$staleEarlyEng->setEarlyVoteAllowed((int)$gs6[0]['id'], true), 'R6-B4: Stale VoteEngine reloads config under lock and refuses early-vote grant after disable');
+
+        // Finalize, cast 2 tied votes (for 1-seat test) and verify R6-B6 (empty runoff void) & R6-B7 (certified quorum lock)
+        TenantManager::updateTenantPositionsAndCandidates('r6-verify-org', [[
+            'id' => 'board', 'title' => 'Chair', 'seats' => 1, 'min' => 1, 'max' => 1,
+            'candidates' => [
+                ['id' => 'c1', 'name' => 'Alpha Cand'],
+                ['id' => 'c2', 'name' => 'Beta Cand'],
+            ],
+        ]]);
+        TenantManager::updateTenantTimingsAndRules('r6-verify-org', ['polls_status_override' => 'open']);
+        TenantManager::finalizeTenantDesign('r6-verify-org', 'Tester', true);
+        $t6Live = TenantManager::loadTenant('r6-verify-org');
+        $eng6 = new VoteEngine($t6Live);
+        $pdo6 = Database::forTenant($t6Live);
+        $vRows6 = $pdo6->query('SELECT id, token_hash FROM voters WHERE voting_eligible = 1 ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        // Mark 2 of 4 voters Present (exact 50% AGM quorum) while casting 2 tied ballots (1 each -> 1-1 cutoff tie)
+        assert_true($eng6->setAttendanceStatus((int)$vRows6[0]['id'], 'Present'), 'Marked voter 1 Present before closure');
+        assert_true($eng6->setAttendanceStatus((int)$vRows6[1]['id'], 'Present'), 'Marked voter 2 Present before closure');
+        $eng6->castBallotForHash((string)$vRows6[0]['token_hash'], ['board' => ['Alpha Cand']]);
+        $eng6->castBallotForHash((string)$vRows6[1]['token_hash'], ['board' => ['Beta Cand']]);
+        assert_true($eng6->setPollsClosed(true, true, false), 'Polls closed with exact quorum');
+
+        // R6-B7: Post-closure attendance edit is rejected AND certified quorum snapshot stays intact in reports
+        $threwPostAtt = false;
+        try {
+            $eng6->setAttendanceStatus((int)$vRows6[0]['id'], 'Pending');
+        } catch (ElectionRuleException $e) { $threwPostAtt = true; }
+        assert_true($threwPostAtt, 'R6-B7: Attendance edits rejected after formal poll closure');
+        $certSnap = $eng6->getCertifiedQuorumSnapshot();
+        assert_true(is_array($certSnap) && !empty($certSnap['is_quorum_met']), 'R6-B7: Certified quorum snapshot persisted at closure');
+        $rep6 = \ElectionEngine\ReportGenerator::buildReportData($t6Live, $eng6);
+        assert_true(!empty($rep6['meta']['quorum_satisfied']), 'R6-B7: Report reads certified quorum snapshot');
+
+        // R6-B6: Launching and immediately closing an empty run-off marks it 'void' and preserves pending tie for relaunch
+        $tiesBefore = $eng6->getPendingCutoffTies();
+        assert_true(isset($tiesBefore['board']), 'Primary 1-1 cutoff tie detected');
+        $ro1 = $eng6->launchRunoffFromTie('board');
+        assert_true($eng6->closeRunoffRound((int)$ro1['id']), 'Empty run-off closed cleanly');
+        $ro1Reload = $eng6->getRunoffRoundByNumber((int)$ro1['round_number']);
+        assert_eq('void', (string)($ro1Reload['status'] ?? ''), 'R6-B6: Empty run-off closed with 0 ballots recorded as status=void');
+        $tiesAfterVoid = $eng6->getPendingCutoffTies();
+        assert_true(isset($tiesAfterVoid['board']), 'R6-B6: Pending cutoff tie remains available for relaunch after void empty run-off');
+        $ro2 = $eng6->launchRunoffFromTie('board');
+        assert_eq(2, (int)$ro2['round_number'], 'R6-B6: Fresh Round 2 run-off relaunched cleanly');
+
+        // R6-B1 & R7-B1: Exact duplicate candidate name is not double-counted, while case-variant historical name preserves all stored votes
+        $cfgPath6 = $t6Live->tenantDir . '/config.json';
+        $rawCfg6 = json_decode((string)file_get_contents($cfgPath6), true);
+        $rawCfg6['positions'][0]['candidates'][] = ['id' => 'c1_dup', 'name' => 'Alpha Cand'];
+        $rawCfg6['positions'][0]['candidates'][] = ['id' => 'c1_upper', 'name' => 'ALPHA CAND'];
+        TenantManager::writeJsonAtomic($cfgPath6, $rawCfg6);
+        // Inject a historical vote under case-variant 'ALPHA CAND'
+        $pdo6->exec("INSERT INTO ballots (ballot_id, cast_date) VALUES ('R6V-HISTUPPER', '" . date('Y-m-d') . "')");
+        $pdo6->exec("INSERT INTO votes (ballot_id, position_id, candidate_name, cast_date) VALUES ('R6V-HISTUPPER', 'board', 'ALPHA CAND', '" . date('Y-m-d') . "')");
+        $t6Dup = TenantManager::loadTenant('r6-verify-org');
+        assert_true($t6Dup->hasAmbiguousCandidateNames(), 'R6-B1: Legacy duplicate candidate display name flagged on load');
+        $eng6Dup = new VoteEngine($t6Dup);
+        $res6Dup = $eng6Dup->getResults();
+        $alphaRows = array_filter($res6Dup['positions']['board']['tallies'], static fn($r) => $r['name'] === 'Alpha Cand');
+        $upperRows = array_values(array_filter($res6Dup['positions']['board']['tallies'], static fn($r) => $r['name'] === 'ALPHA CAND'));
+        assert_eq(1, count($alphaRows), 'R6-B1: Legacy exact duplicate candidate display name is NOT double-counted in tally');
+        assert_eq(1, count($upperRows), 'R7-B1: Case-variant legacy candidate name ALPHA CAND stays present in tally');
+        assert_eq(1, (int)$upperRows[0]['tally'], 'R7-B1: Case-variant historical votes for ALPHA CAND are preserved');
+
+        // R7-A1: TenantManager RO mutation methods reject mismatched expectedInstanceId under tenant lock
+        $threwInstMut = false;
+        try {
+            TenantManager::updateTenantTimingsAndRules('r6-verify-org', ['governing_rule' => 'Wrong Inst'], 'wrong-instance-id');
+        } catch (InvalidArgumentException $e) { $threwInstMut = true; }
+        assert_true($threwInstMut, 'R7-A1: updateTenantTimingsAndRules rejects mismatched expectedInstanceId inside lock');
+
+        // R6-A2: rebuildDispatchRows rejects mismatched ownerUserId under lock
+        $threwOwnerCsv = false;
+        try {
+            TenantManager::rebuildDispatchRows($t6Live, 'https://elections.ericgitonga.com', 999);
+        } catch (RuntimeException $e) { $threwOwnerCsv = true; }
+        assert_true($threwOwnerCsv, 'R6-A2: rebuildDispatchRows rejects unauthorized owner under lock');
+
+        // R6-A4: Stale TenantConfig loaded before purge MUST NOT recreate purged tenant directory when Database::forTenant() is called
+        $staleRefBeforePurge = TenantManager::loadTenant('r6-verify-org');
+        $purgedDirPath = $staleRefBeforePurge->tenantDir;
+        TenantManager::purgeTenant('r6-verify-org');
+        Database::resetConnections();
+        $threwPurgedDb = false;
+        try {
+            Database::forTenant($staleRefBeforePurge);
+        } catch (RuntimeException $e) { $threwPurgedDb = true; }
+        assert_true($threwPurgedDb, 'R6-A4: Database::forTenant rejects stale reference to purged tenant');
+        assert_true(!is_dir($purgedDirPath), 'R6-A4: Purged tenant directory is NOT recreated by stale DB connection attempt');
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

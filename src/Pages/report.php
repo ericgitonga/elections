@@ -16,10 +16,9 @@ use ElectionEngine\PdfBuilder;
 ee_start_session(true);
 
 $engine = new VoteEngine($tenant);
-$pollsFormallyClosed = $engine->isPollsFormallyClosed();
-$isPublished = $engine->isResultsPublished();
+$sessKey = $tenant->sessionKey();
 $isRoOrAdmin = (
-    (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false)
+    ee_is_ro_session($sessKey)
     || ee_is_super_admin_session()
 );
 
@@ -35,7 +34,7 @@ if ($isAuditPdfDownload) {
         header('Content-Type: text/plain; charset=utf-8');
         exit('Forbidden: System operations & audit log PDF is restricted to authenticated Returning Officers and Platform Administrators.');
     }
-    $auditData = ReportGenerator::buildOperationalAuditData($tenant, $engine);
+    $auditData = $engine->runInReadSnapshot(static fn() => ReportGenerator::buildOperationalAuditData($tenant, $engine));
     $auditPdfBytes = PdfBuilder::renderOperationalAuditPdf($tenant, $auditData);
     $slugSafe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId);
     $fileName = $slugSafe . '_System_Operations_Audit_Log_' . date('Ymd_His') . '.pdf';
@@ -48,8 +47,31 @@ if ($isAuditPdfDownload) {
     exit;
 }
 
+// Read publication gate AND report tallies inside ONE single consistent DB snapshot so reopening polls cannot split-read
+$snapshotResult = $engine->runInReadSnapshot(static function () use ($tenant, $engine, $isRoOrAdmin): array {
+    $pubSnap = $engine->getPublicationSnapshot();
+    $closed = $pubSnap['ok'] && $pubSnap['polls_closed'];
+    $published = $pubSnap['ok'] && $pubSnap['results_published'];
+    $mode = $pubSnap['public_report_mode'];
+    if (!$closed) {
+        return ['gate' => 'sealed', 'pub' => $pubSnap, 'report' => null];
+    }
+    if (!$isRoOrAdmin && !$published) {
+        return ['gate' => 'unpublished', 'pub' => $pubSnap, 'report' => null];
+    }
+    return [
+        'gate'   => 'allowed',
+        'pub'    => $pubSnap,
+        'report' => ReportGenerator::buildReportData($tenant, $engine, $pubSnap),
+    ];
+});
+$pubSnap = $snapshotResult['pub'];
+$pollsFormallyClosed = ($snapshotResult['gate'] !== 'sealed');
+$isPublished = $pubSnap['ok'] && $pubSnap['results_published'];
+$publicReportMode = $pubSnap['public_report_mode'];
+
 // 1. Strict Seal Gate: NEVER disclose tallies or winners before formal poll closure
-if (!$pollsFormallyClosed) {
+if ($snapshotResult['gate'] === 'sealed') {
     ee_send_security_headers(true);
     http_response_code(403);
     if ($isPdfDownload) {
@@ -74,7 +96,7 @@ if (!$pollsFormallyClosed) {
 }
 
 // 2. Member Release Gate: RO/Admin always has access after closure; members have access once RO publishes
-if (!$isRoOrAdmin && !$isPublished) {
+if ($snapshotResult['gate'] === 'unpublished') {
     ee_send_security_headers(true);
     http_response_code(403);
     if ($isPdfDownload) {
@@ -98,8 +120,7 @@ if (!$isRoOrAdmin && !$isPublished) {
     exit;
 }
 
-$report = ReportGenerator::buildReportData($tenant, $engine);
-$publicReportMode = $engine->getPublicReportMode();
+$report = $snapshotResult['report'];
 $isPublicWinnersOnly = (!$isRoOrAdmin && $publicReportMode === 'winners_only');
 
 // 3. Direct Binary PDF Download (?download=pdf)
@@ -230,7 +251,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <?php if (!empty($w['photo'])): ?>
                             <img src="<?= htmlspecialchars((string)$w['photo']) ?>" alt="<?= htmlspecialchars((string)$w['candidate_name']) ?>" class="winner-avatar-img">
                         <?php else: ?>
-                            <div class="winner-avatar-initials"><?= htmlspecialchars(strtoupper(substr((string)$w['candidate_name'], 0, 2))) ?></div>
+                            <div class="winner-avatar-initials"><?= htmlspecialchars(mb_strtoupper(mb_substr((string)$w['candidate_name'], 0, 2, 'UTF-8'), 'UTF-8')) ?></div>
                         <?php endif; ?>
                     </div>
                     <div class="winner-card-body">

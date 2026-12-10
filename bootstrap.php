@@ -91,17 +91,56 @@ define('EE_APP_ENV', $resolvedEnv);
 $platformSecret = ee_cfg('PLATFORM_SECRET');
 if ($platformSecret === null || $platformSecret === '') {
     $secretFile = EE_DATA_DIR . '/.platform_key';
-    if (is_file($secretFile) && is_readable($secretFile)) {
-        $platformSecret = trim((string)file_get_contents($secretFile));
+    if (!is_dir(EE_DATA_DIR) && !@mkdir(EE_DATA_DIR, 0755, true) && !is_dir(EE_DATA_DIR)) {
+        throw new \RuntimeException('Unable to initialize durable platform data directory.');
     }
-    if ($platformSecret === null || $platformSecret === '') {
-        if (!is_dir(EE_DATA_DIR)) {
-            @mkdir(EE_DATA_DIR, 0755, true);
+    // Publish signing key atomically via complete temp file + hardlink (never exposes an empty/partial file)
+    $existingKey = (is_file($secretFile) && is_readable($secretFile)) ? trim((string)@file_get_contents($secretFile)) : '';
+    if (strlen($existingKey) < 32) {
+        $candidate = bin2hex(random_bytes(32));
+        $tmpFile = $secretFile . '.tmp.' . bin2hex(random_bytes(8));
+        $fp = @fopen($tmpFile, 'wb');
+        if ($fp === false) {
+            throw new \RuntimeException('Failed to create temporary platform signing key file.');
         }
-        $platformSecret = bin2hex(random_bytes(32));
-        @file_put_contents($secretFile, $platformSecret, LOCK_EX);
-        @chmod($secretFile, 0600);
+        try {
+            $written = fwrite($fp, $candidate);
+            fflush($fp);
+        } finally {
+            fclose($fp);
+        }
+        @chmod($tmpFile, 0600);
+        if ($written !== strlen($candidate)) {
+            @unlink($tmpFile);
+            throw new \RuntimeException('Failed to persist platform signing key.');
+        }
+        // Atomic non-clobbering link; if another process already published a valid key, remove temp and converge
+        $linked = @link($tmpFile, $secretFile);
+        if (!$linked) {
+            // Fallback: if destination is corrupt/empty or link() unsupported, serialize with a dedicated lockfile
+            $lockHandle = @fopen($secretFile . '.lock', 'cb');
+            if ($lockHandle !== false && @flock($lockHandle, LOCK_EX)) {
+                try {
+                    $cur = (is_file($secretFile) && is_readable($secretFile)) ? trim((string)@file_get_contents($secretFile)) : '';
+                    if (strlen($cur) < 32) {
+                        @rename($tmpFile, $secretFile);
+                    }
+                } finally {
+                    @flock($lockHandle, LOCK_UN);
+                    fclose($lockHandle);
+                }
+            }
+        }
+        if (is_file($tmpFile)) {
+            @unlink($tmpFile);
+        }
     }
+    // Always read back the winning persisted key so concurrent boots converge identically
+    $readBack = (is_file($secretFile) && is_readable($secretFile)) ? trim((string)@file_get_contents($secretFile)) : '';
+    if ($readBack === '' || strlen($readBack) < 32) {
+        throw new \RuntimeException('Durable platform signing key is unavailable or unreadable.');
+    }
+    $platformSecret = $readBack;
 }
 define('EE_PLATFORM_SECRET', $platformSecret);
 
@@ -149,6 +188,121 @@ function ee_is_super_admin_session(int $idleTimeout = 1800, int $absTimeout = 14
     }
     ee_session_set('__platform__', 'setup_last_activity', $now);
     return true;
+}
+
+/**
+ * Check whether the current session belongs to an active, non-expired Returning Officer for a tenant.
+ * Enforces both idle (30 min) and absolute (4 hour) timeouts and cleans up expired sessions.
+ */
+function ee_is_ro_session(string $tenantSessionKey, int $idleTimeout = 1800, int $absTimeout = 14400): bool {
+    if (!(bool)ee_session_get($tenantSessionKey, 'registrar_authenticated', false)) {
+        return false;
+    }
+    $now = time();
+    $authAt = (int)ee_session_get($tenantSessionKey, 'ro_auth_at', 0);
+    $lastAct = (int)ee_session_get($tenantSessionKey, 'ro_last_activity', 0);
+    if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
+        ee_session_unset($tenantSessionKey, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
+        return false;
+    }
+    ee_session_set($tenantSessionKey, 'ro_last_activity', $now);
+    return true;
+}
+
+/**
+ * Check whether the current session belongs to an active, non-expired Nominations Committee member for a tenant.
+ */
+function ee_is_committee_session(string $tenantSessionKey, int $idleTimeout = 1800, int $absTimeout = 14400): bool {
+    if (ee_is_super_admin_session() || ee_is_ro_session($tenantSessionKey, $idleTimeout, $absTimeout)) {
+        return true;
+    }
+    if (!(bool)ee_session_get($tenantSessionKey, 'committee_authenticated', false)) {
+        return false;
+    }
+    $now = time();
+    $authAt = (int)ee_session_get($tenantSessionKey, 'committee_auth_at', 0);
+    $lastAct = (int)ee_session_get($tenantSessionKey, 'committee_last_activity', 0);
+    if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
+        ee_session_unset($tenantSessionKey, 'committee_authenticated', 'committee_auth_at', 'committee_last_activity', 'committee_csrf');
+        return false;
+    }
+    ee_session_set($tenantSessionKey, 'committee_last_activity', $now);
+    return true;
+}
+
+/**
+ * Check whether the current session is an authorized operator for a tenant
+ * (Platform Super-Admin, tenant Returning Officer, or the approved client organizer who owns the tenant).
+ */
+function ee_is_tenant_operator_session(\ElectionEngine\TenantConfig $tenant): bool {
+    if (ee_is_super_admin_session()) {
+        return true;
+    }
+    if (ee_is_ro_session($tenant->sessionKey())) {
+        return true;
+    }
+    if (
+        (bool)ee_session_get('__platform__', 'setup_authenticated', false)
+        && (string)ee_session_get('__platform__', 'setup_role', '') === 'client'
+    ) {
+        $uid = (int)ee_session_get('__platform__', 'setup_user_id', 0);
+        $sessVer = (int)ee_session_get('__platform__', 'setup_session_version', 0);
+        $now = time();
+        $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
+        $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
+        if ($uid > 0 && $authAt > 0 && ($now - $authAt) <= 14400 && ($lastAct <= 0 || ($now - $lastAct) <= 1800)) {
+            $user = \ElectionEngine\PlatformAuth::getUserById($uid);
+            if (
+                $user !== null
+                && (string)($user['status'] ?? '') === 'approved'
+                && (int)($user['session_version'] ?? 1) === $sessVer
+                && $tenant->ownerUserId !== null
+                && $tenant->ownerUserId === $uid
+            ) {
+                ee_session_set('__platform__', 'setup_last_activity', $now);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Resolve trusted canonical HTTPS origin for credential-bearing links (never blindly trusts HTTP_HOST).
+ */
+function ee_canonical_base_url(): string {
+    $configured = trim((string)ee_cfg('APP_CANONICAL_ORIGIN', ''));
+    if ($configured === '') {
+        $configured = trim((string)ee_cfg('CANONICAL_ORIGIN', ''));
+    }
+    if ($configured === '') {
+        $configured = trim((string)ee_cfg('APP_URL', ''));
+    }
+    if ($configured !== '') {
+        $parsed = parse_url($configured);
+        if (is_array($parsed) && !empty($parsed['scheme']) && !empty($parsed['host'])) {
+            $scheme = strtolower((string)$parsed['scheme']);
+            $host = strtolower((string)$parsed['host']);
+            $port = !empty($parsed['port']) ? (':' . (int)$parsed['port']) : '';
+            $isLocal = in_array($host, ['localhost', '127.0.0.1'], true);
+            if ($scheme === 'https' || ($scheme === 'http' && $isLocal)) {
+                return $scheme . '://' . $host . $port;
+            }
+        }
+    }
+
+    if (EE_APP_ENV === 'development' || defined('EE_TESTING') || php_sapi_name() === 'cli-server') {
+        $rawHost = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST'])) ? trim($_SERVER['HTTP_HOST']) : '';
+        if (preg_match('/^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i', $rawHost)) {
+            return 'http://' . strtolower($rawHost);
+        }
+    }
+
+    if (EE_APP_ENV === 'preview') {
+        return 'https://preview.elections.ericgitonga.com';
+    }
+
+    return 'https://elections.ericgitonga.com';
 }
 
 /**

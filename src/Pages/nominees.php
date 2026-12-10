@@ -8,9 +8,15 @@
 use ElectionEngine\VoteEngine;
 
 ee_start_session(true);
+if (empty($tenant->modules['nominees'])) {
+    ee_send_security_headers(true);
+    http_response_code(404);
+    echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Candidates Page Disabled</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:3rem auto;text-align:center;"><div class="card"><h1>Candidates Showcase Disabled</h1><p style="margin:0.85rem 0;color:#475569;">The public candidates showcase is not enabled for this election portal.</p><a href="' . htmlspecialchars($tenant->url()) . '" class="btn btn-primary">Return to Portal &rarr;</a></div></main></body></html>';
+    exit;
+}
 try {
     $engine = new VoteEngine($tenant);
-    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('nominees'), (string)ee_session_get($tenant->tenantId, 'verified_voter_token', ''));
+    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('nominees'), (string)ee_session_get($tenant->sessionKey(), 'verified_voter_token', ''));
 } catch (\Throwable $ignored) {
 }
 
@@ -71,7 +77,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                 <img src="<?= htmlspecialchars($cand['photo']) ?>" alt="<?= htmlspecialchars($cand['name']) ?>" class="nominee-portrait" loading="lazy">
                             <?php else: ?>
                                 <div class="nominee-portrait nominee-portrait-initials">
-                                    <?= htmlspecialchars(strtoupper(substr($cand['name'], 0, 2))) ?>
+                                    <?= htmlspecialchars(mb_strtoupper(mb_substr((string)$cand['name'], 0, 2, 'UTF-8'), 'UTF-8')) ?>
                                 </div>
                             <?php endif; ?>
                         </div>

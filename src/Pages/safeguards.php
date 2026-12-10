@@ -8,9 +8,15 @@
 use ElectionEngine\VoteEngine;
 
 ee_start_session(true);
+if (empty($tenant->modules['safeguards'])) {
+    ee_send_security_headers(true);
+    http_response_code(404);
+    echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Safeguards Guide Disabled</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:3rem auto;text-align:center;"><div class="card"><h1>Safeguards Guide Disabled</h1><p style="margin:0.85rem 0;color:#475569;">The Election Safeguards guide is not enabled for this election portal.</p><a href="' . htmlspecialchars($tenant->url()) . '" class="btn btn-primary">Return to Portal &rarr;</a></div></main></body></html>';
+    exit;
+}
 try {
     $engine = new VoteEngine($tenant);
-    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('safeguards'), (string)ee_session_get($tenant->tenantId, 'verified_voter_token', ''));
+    $engine->recordVisit($_SERVER['REQUEST_URI'] ?? $tenant->url('safeguards'), (string)ee_session_get($tenant->sessionKey(), 'verified_voter_token', ''));
 } catch (\Throwable $ignored) {
 }
 
@@ -49,23 +55,23 @@ require EE_ROOT . '/src/Views/layout_top.php';
 
     <div style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-md); padding: 1.25rem; margin-bottom: 1.5rem;">
         <ol style="padding-left: 1.25rem; line-height: 1.7;">
-            <li><strong>Only accredited members can vote</strong> &mdash; no outsiders, no forwarded-link reuse, and no double voting.</li>
-            <li><strong>Your ballot is truly secret</strong> &mdash; neither the Executive Committee, the Returning Officer, nor the system operator can trace your selections back to your name.</li>
+            <li><strong>Only accredited members can vote</strong> &mdash; each accredited member receives a confidential, single-use personal access code and signed invitation link (keep it private and never forward it to anyone else), preventing unauthorized voting and double voting.</li>
+            <li><strong>Your ballot choices stay separated from your identity</strong> &mdash; the portal records voter participation separately from cast ballot selections, so the Executive Committee, Returning Officer, and reports cannot view who you voted for.</li>
             <li><strong>Every valid vote is counted accurately</strong> &mdash; with zero spoilt ballots and zero manual tally errors.</li>
         </ol>
     </div>
 
     <section style="margin-bottom: 1.25rem;">
-        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">1. Cryptographic Single-Use Keys &amp; Zero Plaintext Storage</h3>
+        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">1. Cryptographic Single-Use Keys &amp; Zero Plaintext Database Storage</h3>
         <p style="color: var(--text-secondary); line-height: 1.65;">
-            Each accredited voter receives a unique personal access code (format <code><?= htmlspecialchars($tenant->shortCode) ?>-XXXX-XXXX</code>). The server never stores raw voting codes; it stores only one-way HMAC-SHA256 hashes. As soon as your ballot is sealed inside an exclusive database transaction, your key is marked consumed so a second submission is impossible.
+            Each accredited voter receives a unique personal access code (format <code><?= htmlspecialchars($tenant->shortCode) ?>-<?= $tenant->isDemo ? 'XXXX-XXXX' : 'XXXXXX-XXXXXX' ?></code>). The election database never stores raw voting codes; it stores only one-way HMAC-SHA256 hashes (ephemeral session state is cleared as soon as your ballot is recorded). As soon as your ballot is sealed inside an exclusive database transaction, your key is marked consumed so a second submission is impossible.
         </p>
     </section>
 
     <section style="margin-bottom: 1.25rem;">
-        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">2. Physical Decoupling Between Voter Roll and Cast Ballots</h3>
+        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">2. Schema-Level Separation Between Voter Roll and Cast Ballots</h3>
         <p style="color: var(--text-secondary); line-height: 1.65;">
-            Your voter record stores only whether you have voted (with an hour-rounded timestamp) and never stores who you selected. Your anonymous ballot selections are stored in a separate table with a random reference code and a calendar date only—eliminating even timing-correlation attacks.
+            Your voter record stores only whether you have voted (with an hour-rounded timestamp) and never stores a foreign key to your ballot or who you selected. Anonymous ballot selections are persisted in separate ballot tables keyed by random 64-bit reference codes with calendar dates only (using SQLite <code>WITHOUT ROWID</code> / composite primary keys to remove sequential row-ID ordering from stored ballot tables; standard hosted-application trust boundaries apply at the server infrastructure layer).
         </p>
     </section>
 
@@ -77,9 +83,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </section>
 
     <section>
-        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">4. Privacy &amp; Data Minimization</h3>
+        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">4. Privacy, Operational Telemetry &amp; Data Protection Rights</h3>
         <p style="color: var(--text-secondary); line-height: 1.65;">
-            This portal loads zero third-party analytics, zero external font trackers, and masks visitor IP addresses before logging operational telemetry, aligned with <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'modern data protection principles') ?></strong>. For questions or accreditation updates, contact <?= htmlspecialchars($tenant->contactLabel) ?>.
+            This portal loads zero third-party analytics and zero external font trackers, aligned with <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'modern data protection principles') ?></strong>. For portal security and availability monitoring, page requests record the requested route, timestamp, masked IP address, browser user agent/device category, and credential category (such as Member Token, Practice Sandbox, or No Token)&mdash;never raw voting codes or ballot choices. Operational telemetry is accessible only to authorized platform administrators and is automatically pruned after 90 days (or 5,000 entries, whichever comes first). To exercise your rights of access, rectification, or erasure, or for accreditation updates, contact <?= htmlspecialchars($tenant->contactLabel) ?>.
         </p>
     </section>
 </article>

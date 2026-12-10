@@ -1168,6 +1168,30 @@ class TenantManager {
         if (isset($updates['polls_open_at']) && trim((string)$updates['polls_open_at']) !== '') {
             $sched['pollsOpenAt'] = $parseLocalDt((string)$updates['polls_open_at']);
         }
+        if (array_key_exists('voting_window_hours', $updates) || array_key_exists('polls_close_at', $updates)) {
+            $winHrs = isset($updates['voting_window_hours']) && $updates['voting_window_hours'] !== ''
+                ? max(0, min(720, (int)$updates['voting_window_hours']))
+                : 0;
+            $rawCloseIn = trim((string)($updates['polls_close_at'] ?? ''));
+            $openTsCur = strtotime((string)($sched['pollsOpenAt'] ?? $tenant->pollsOpenAt));
+            if ($rawCloseIn !== '') {
+                $closeIso = $parseLocalDt($rawCloseIn);
+                $closeTs = strtotime($closeIso);
+                if ($openTsCur !== false && $closeTs !== false && $closeTs <= $openTsCur) {
+                    throw new InvalidArgumentException('Scheduled polls closing time must be later than polls opening time.');
+                }
+                $sched['pollsCloseAt'] = $closeIso;
+                $sched['votingWindowHours'] = ($openTsCur !== false && $closeTs !== false)
+                    ? max(1, (int)round(($closeTs - $openTsCur) / 3600))
+                    : $winHrs;
+            } elseif ($winHrs > 0 && $openTsCur !== false) {
+                $sched['votingWindowHours'] = $winHrs;
+                $sched['pollsCloseAt'] = (new \DateTimeImmutable('@' . ($openTsCur + $winHrs * 3600)))->setTimezone($tzObj)->format('c');
+            } else {
+                $sched['pollsCloseAt'] = '';
+                $sched['votingWindowHours'] = 0;
+            }
+        }
         if (isset($updates['tally_reveal_delay_min']) && $updates['tally_reveal_delay_min'] !== '') {
             $delayMin = max(0, min(1440, (int)$updates['tally_reveal_delay_min']));
             $sched['tallyRevealDelaySeconds'] = $delayMin * 60;
@@ -1200,6 +1224,28 @@ class TenantManager {
         }
         if (array_key_exists('enable_runoffs', $updates)) {
             $raw['governance']['enableRunoffs'] = !empty($updates['enable_runoffs']);
+        }
+        if (array_key_exists('allow_self_nomination', $updates)) {
+            $raw['governance']['allowSelfNomination'] = !empty($updates['allow_self_nomination']);
+        }
+        if (array_key_exists('public_report_mode', $updates)) {
+            $pm = strtolower(trim((string)$updates['public_report_mode']));
+            if (in_array($pm, TenantConfig::PUBLIC_REPORT_MODES, true)) {
+                $raw['governance']['publicReportMode'] = $pm;
+            }
+        }
+        if (array_key_exists('guide_nominations_window', $updates) || array_key_exists('guide_custom_notices', $updates) || array_key_exists('guide_support_contact', $updates)) {
+            $vg = is_array($raw['voterGuide'] ?? null) ? $raw['voterGuide'] : [];
+            if (array_key_exists('guide_nominations_window', $updates)) {
+                $vg['nominationsWindowLabel'] = mb_substr(trim((string)$updates['guide_nominations_window']), 0, 180);
+            }
+            if (array_key_exists('guide_custom_notices', $updates)) {
+                $vg['customNotices'] = mb_substr(trim((string)$updates['guide_custom_notices']), 0, 4000);
+            }
+            if (array_key_exists('guide_support_contact', $updates)) {
+                $vg['supportContactNote'] = mb_substr(trim((string)$updates['guide_support_contact']), 0, 300);
+            }
+            $raw['voterGuide'] = $vg;
         }
 
         $design = is_array($raw['design'] ?? null) ? $raw['design'] : [

@@ -177,6 +177,12 @@ if ($demoFlash !== '') {
                         <span>Voter Register</span>
                     </a>
                 <?php endif; ?>
+                <?php if (!empty($tenant->modules['guide'])): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('guide')) ?>" class="ro-badge-btn">
+                        <span>&#128214;</span>
+                        <span>Voter Guide</span>
+                    </a>
+                <?php endif; ?>
                 <?php if (!empty($tenant->modules['safeguards'])): ?>
                     <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" class="ro-badge-btn">
                         <span>&#128737;</span>

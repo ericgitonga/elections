@@ -13,7 +13,7 @@ class TenantConfig {
         'demo', 'setup', 'admin', 'api', 'assets', 'src', 'data',
         'tenants', 'fixtures', 'tests', 'practice', 'test_poll',
         'index', 'submit', 'receipt', 'results', 'report', 'telemetry',
-        'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'media', 'health',
+        'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'guide', 'info', 'media', 'health',
     ];
 
     public string $tenantId;
@@ -59,12 +59,16 @@ class TenantConfig {
     // Schedule & poll controls
     public string $pollsOpenAt;
     public int $pollsOpenTimestamp;
+    public string $pollsCloseAt;
+    public ?int $pollsCloseTimestamp;
+    public int $votingWindowHours;
     public int $tallyRevealDelaySeconds;
     public int $tallyRevealTimestamp;
     public string $pollsStatusOverride;
 
     // Governance & quorum
     public const ELECTION_MODES = ['agm', 'standalone'];
+    public const PUBLIC_REPORT_MODES = ['winners_only', 'full_tally'];
 
     public string $electionMode;
     public bool $quorumEnabled;
@@ -74,6 +78,8 @@ class TenantConfig {
     public string $quorumRuleLabel;
     public bool $allowEarlyVoting;
     public bool $enableRunoffs;
+    public bool $allowSelfNomination;
+    public string $publicReportMode;
     public ?array $verifiedMeetingQuorum;
 
     // Feature modules
@@ -82,9 +88,10 @@ class TenantConfig {
     // Ballot structure: array of positions, each with id, title, description, seats, minSelections, maxSelections, candidates[]
     public array $positions;
 
-    // Optional supporting content (JD / role profile & public register metadata)
+    // Optional supporting content (JD / role profile, public register metadata & voter education guide)
     public array $roleProfile;
     public array $publicRegisterMeta;
+    public array $voterGuide;
 
     // Per-tenant cryptographic secrets & storage
     public string $appSecret;
@@ -237,6 +244,25 @@ class TenantConfig {
         $cfg->pollsOpenAt = $rawOpen;
         $cfg->pollsOpenTimestamp = $parsedOpen;
 
+        $rawClose = trim((string)($sched['pollsCloseAt'] ?? ''));
+        $rawWinHrs = isset($sched['votingWindowHours']) ? max(0, min(720, (int)$sched['votingWindowHours'])) : 0;
+        $parsedClose = $rawClose !== '' ? strtotime($rawClose) : false;
+        if ($parsedClose !== false && $parsedClose > $cfg->pollsOpenTimestamp) {
+            $cfg->pollsCloseAt = $rawClose;
+            $cfg->pollsCloseTimestamp = $parsedClose;
+            $cfg->votingWindowHours = $rawWinHrs > 0
+                ? $rawWinHrs
+                : max(1, (int)round(($parsedClose - $cfg->pollsOpenTimestamp) / 3600));
+        } elseif ($rawWinHrs > 0) {
+            $cfg->pollsCloseTimestamp = $cfg->pollsOpenTimestamp + ($rawWinHrs * 3600);
+            $cfg->pollsCloseAt = date('c', $cfg->pollsCloseTimestamp);
+            $cfg->votingWindowHours = $rawWinHrs;
+        } else {
+            $cfg->pollsCloseAt = '';
+            $cfg->pollsCloseTimestamp = null;
+            $cfg->votingWindowHours = 0;
+        }
+
         $delaySec = isset($sched['tallyRevealDelaySeconds']) ? max(0, (int)$sched['tallyRevealDelaySeconds']) : ($isDemo ? 0 : 1800);
         $cfg->tallyRevealDelaySeconds = $delaySec;
         $cfg->tallyRevealTimestamp = $cfg->pollsOpenTimestamp + $delaySec;
@@ -285,6 +311,9 @@ class TenantConfig {
         $cfg->quorumRuleLabel = trim((string)($gov['quorumRuleLabel'] ?? $defaultQuorumLabel));
         $cfg->allowEarlyVoting = array_key_exists('allowEarlyVoting', $gov) ? (bool)$gov['allowEarlyVoting'] : ($cfg->electionMode === 'agm');
         $cfg->enableRunoffs = array_key_exists('enableRunoffs', $gov) ? (bool)$gov['enableRunoffs'] : true;
+        $cfg->allowSelfNomination = array_key_exists('allowSelfNomination', $gov) ? (bool)$gov['allowSelfNomination'] : true;
+        $rawPubMode = strtolower(trim((string)($gov['publicReportMode'] ?? 'full_tally')));
+        $cfg->publicReportMode = in_array($rawPubMode, self::PUBLIC_REPORT_MODES, true) ? $rawPubMode : 'full_tally';
         $cfg->verifiedMeetingQuorum = ($cfg->electionMode === 'agm' && is_array($gov['verifiedMeetingQuorum'] ?? null)) ? $gov['verifiedMeetingQuorum'] : null;
 
         // Modules
@@ -295,6 +324,7 @@ class TenantConfig {
             'register'    => array_key_exists('register', $mods) ? (bool)$mods['register'] : true,
             'jd'          => array_key_exists('jd', $mods) ? (bool)$mods['jd'] : false,
             'safeguards'  => array_key_exists('safeguards', $mods) ? (bool)$mods['safeguards'] : true,
+            'guide'       => array_key_exists('guide', $mods) ? (bool)$mods['guide'] : true,
             'practice'    => array_key_exists('practice', $mods) ? (bool)$mods['practice'] : true,
         ];
 
@@ -380,6 +410,12 @@ class TenantConfig {
 
         $cfg->roleProfile = is_array($data['roleProfile'] ?? null) ? $data['roleProfile'] : [];
         $cfg->publicRegisterMeta = is_array($data['publicRegister'] ?? null) ? $data['publicRegister'] : [];
+        $rawGuide = is_array($data['voterGuide'] ?? null) ? $data['voterGuide'] : [];
+        $cfg->voterGuide = [
+            'nominationsWindowLabel' => mb_substr(trim((string)($rawGuide['nominationsWindowLabel'] ?? '')), 0, 180),
+            'customNotices'          => mb_substr(trim((string)($rawGuide['customNotices'] ?? '')), 0, 4000),
+            'supportContactNote'     => mb_substr(trim((string)($rawGuide['supportContactNote'] ?? '')), 0, 300),
+        ];
         $cfg->demoVotersSeed = is_array($data['demoVoters'] ?? null) ? $data['demoVoters'] : [];
 
         // Secrets & DB
@@ -495,11 +531,49 @@ class TenantConfig {
         return '';
     }
 
+    public function pollsOpenLabel(): string {
+        return $this->electionDateLabel();
+    }
+
+    public function hasScheduledClose(): bool {
+        return $this->pollsCloseTimestamp !== null && $this->pollsCloseTimestamp > $this->pollsOpenTimestamp;
+    }
+
+    public function pollsCloseLabel(): string {
+        return $this->pollsCloseTimestamp !== null ? $this->formatTimestamp($this->pollsCloseTimestamp) : '';
+    }
+
+    public function votingWindowSummaryLabel(): string {
+        if (!$this->hasScheduledClose()) {
+            return '';
+        }
+        $hrs = $this->votingWindowHours;
+        if ($hrs >= 24 && $hrs % 24 === 0) {
+            $days = (int)($hrs / 24);
+            return sprintf('%d-hour (%d-day) voting window', $hrs, $days);
+        }
+        return sprintf('%d-hour voting window', $hrs);
+    }
+
+    public function isVotingWindowExpired(?int $nowTs = null): bool {
+        if ($this->isDemo || $this->isSandbox() || $this->isDesignEditable() || EE_APP_ENV === 'preview') {
+            return false;
+        }
+        if (!$this->hasScheduledClose() || $this->pollsStatusOverride === 'open') {
+            return false;
+        }
+        $now = $nowTs ?? time();
+        return $now >= $this->pollsCloseTimestamp;
+    }
+
     public function isPollsOpenBySchedule(bool $isPractice = false): bool {
         if ($isPractice || $this->isDemo || $this->isSandbox() || EE_APP_ENV === 'preview') {
             return true;
         }
         if ($this->pollsStatusOverride === 'coming_soon') {
+            return false;
+        }
+        if ($this->isVotingWindowExpired()) {
             return false;
         }
         if ($this->pollsStatusOverride === 'open' || $this->isDesignEditable()) {

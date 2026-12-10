@@ -2,6 +2,23 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.0] - 2026-12-10
+
+### Added
+- **Configurable Scheduled Voting Window & Diaspora Local-Timezone Display** (#66):
+  - Added `schedule.pollsCloseAt` and `schedule.votingWindowHours` in `TenantConfig` (`hasScheduledClose()`, `pollsCloseLabel()`, `votingWindowSummaryLabel()`, `isVotingWindowExpired()`) with flexible numeric hours (`0–720`, e.g. `24`, `48`, `72`) and exact closing timestamp inputs in `/setup` Step 2 (`src/Pages/setup.php`) and Review Mode Edit Timings (`src/Pages/results.php`, `src/TenantManager.php`).
+  - Added strict-CSP `assets/js/schedule-clock.js` displaying each member's local browser timezone alongside EAT and a live closing countdown on `/<slug>/` and `/<slug>/guide`, plus fail-closed server-side cutoff enforcement in `VoteEngine::castBallot()`.
+- **Public Winners-Only Dashboard Mode vs. Full RO/Admin Tally Report** (#67):
+  - Added configurable `governance.publicReportMode` (`winners_only` | `full_tally`) in `/setup`, Review Mode, and 1-click **Publish Winners Only** / **Publish Results to Members** / **Switch Mode** controls on `/<slug>/results` (`VoteEngine::getPublicReportMode()`, `setResultsPublished()`).
+  - In `winners_only` mode, public members accessing `/<slug>/report` and `?download=pdf` see only elected winners, aggregate turnout/quorum, and a Winners-Only PDF certificate (zero individual candidate vote counts or runner-up tallies), while Returning Officers and Super-Admins retain full tallies and all-candidate rankings.
+- **Comprehensive Start-to-Finish System Operations & Audit Log PDF Export** (#68):
+  - Added `ReportGenerator::buildOperationalAuditData()` and `PdfBuilder::renderOperationalAuditPdf()` (`/<slug>/report?download=audit_pdf`, strictly RO/Super-Admin authenticated with HTTP `403` for public visitors), compiling complete lifecycle configuration, nominations/dispatch/ballot integrity totals, and the chronological `audit_log` ledger with zero voter-to-ballot linkage.
+- **Voter & Civic Education / Election Information Hub (`/<slug>/guide`, `/<slug>/info`)** (#69):
+  - Built `src/Pages/guide.php` (routed in `router.php`, linked in `src/Views/layout_top.php` when `modules.guide` is enabled) presenting election milestones, voting window & local-timezone helper, 3-step participation guide, contested offices summary, Election Rules download, Practice Sandbox entry, and configurable committee notices/helpdesk notes editable in `/setup` and Review Mode.
+- **Configurable Self-Nomination Governance & 1-Click "Nominate Myself" UX** (#70):
+  - Added `governance.allowSelfNomination` (default `true`, configurable in `/setup` and Review Mode), server-side enforcement in `NominationEngine::submitNominationForm()`, and a 1-click **Nominate Myself** button per position on `/<slug>/nominate` (`src/Pages/nominate.php`, `assets/js/nominations.js`).
+- Expanded unit (`Test 21`), HTTP security (`HTTP 16`), and Playwright E2E (`E2E 4h`) test suites.
+
 ## [0.9.4] - 2026-12-10
 
 ### Added

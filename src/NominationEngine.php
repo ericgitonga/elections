@@ -236,6 +236,9 @@ class NominationEngine {
                 if (!isset($goodStanding[$vid])) {
                     throw new InvalidArgumentException("Selected nominee ID {$vid} is not a member in good standing.");
                 }
+                if ($source === 'online' && !$this->tenant->allowSelfNomination && $vid === $nominatorVoterId) {
+                    throw new ElectionRuleException('Self-nomination is not permitted under this organization\'s election rules. Please select another member in good standing.');
+                }
                 if (in_array($vid, $pickedForPos, true)) {
                     continue;
                 }

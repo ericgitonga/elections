@@ -244,6 +244,42 @@ document.addEventListener('DOMContentLoaded', function () {
         syncFromSelect();
     });
 
+    // ---- 1b. One-click "Nominate Myself" button per position ----
+    document.querySelectorAll('.nom-self-btn').forEach(function (selfBtn) {
+        selfBtn.addEventListener('click', function () {
+            var selfId = selfBtn.getAttribute('data-self-id') || '';
+            if (!selfId) return;
+            var card = selfBtn.closest('.nom-position-card');
+            if (!card) return;
+            var selects = Array.prototype.slice.call(card.querySelectorAll('select.nom-native-select'));
+            if (!selects.length) return;
+            for (var i = 0; i < selects.length; i++) {
+                if (selects[i].value === selfId) {
+                    return;
+                }
+            }
+            var target = selects[0];
+            for (var j = 0; j < selects.length; j++) {
+                if (!selects[j].value) {
+                    target = selects[j];
+                    break;
+                }
+            }
+            target.value = selfId;
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+            var picker = target.closest('.nom-member-picker');
+            if (picker) {
+                var opt = target.options[target.selectedIndex];
+                var inp = picker.querySelector('.nom-combobox-input');
+                var clr = picker.querySelector('.nom-combobox-clear');
+                var cmb = picker.querySelector('.nom-combobox');
+                if (inp && opt) inp.value = opt.textContent.trim();
+                if (clr) clr.hidden = false;
+                if (cmb) cmb.classList.add('has-selection');
+            }
+        });
+    });
+
     // ---- 2. Committee Console: Accept / Decline Mutually Exclusive Checkboxes ----
     var toastEl = document.getElementById('nom-committee-toast');
     var toastTimer = null;

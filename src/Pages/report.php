@@ -24,7 +24,29 @@ $isRoOrAdmin = (
 );
 
 $isPdfDownload = (isset($_GET['download']) && $_GET['download'] === 'pdf');
+$isAuditPdfDownload = (isset($_GET['download']) && $_GET['download'] === 'audit_pdf');
 $reportUrl = $tenant->url('report');
+
+// 0. Comprehensive System Operations & Audit Log PDF (?download=audit_pdf — strictly RO / Super-Admin only)
+if ($isAuditPdfDownload) {
+    if (!$isRoOrAdmin) {
+        ee_send_security_headers(true);
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Forbidden: System operations & audit log PDF is restricted to authenticated Returning Officers and Platform Administrators.');
+    }
+    $auditData = ReportGenerator::buildOperationalAuditData($tenant, $engine);
+    $auditPdfBytes = PdfBuilder::renderOperationalAuditPdf($tenant, $auditData);
+    $slugSafe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId);
+    $fileName = $slugSafe . '_System_Operations_Audit_Log_' . date('Ymd_His') . '.pdf';
+    header('Content-Type: application/pdf');
+    header('Content-Disposition: attachment; filename="' . $fileName . '"');
+    header('Content-Length: ' . (string)strlen($auditPdfBytes));
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, private');
+    echo $auditPdfBytes;
+    exit;
+}
 
 // 1. Strict Seal Gate: NEVER disclose tallies or winners before formal poll closure
 if (!$pollsFormallyClosed) {
@@ -77,12 +99,14 @@ if (!$isRoOrAdmin && !$isPublished) {
 }
 
 $report = ReportGenerator::buildReportData($tenant, $engine);
+$publicReportMode = $engine->getPublicReportMode();
+$isPublicWinnersOnly = (!$isRoOrAdmin && $publicReportMode === 'winners_only');
 
 // 3. Direct Binary PDF Download (?download=pdf)
 if ($isPdfDownload) {
-    $pdfBytes = PdfBuilder::renderElectionReportPdf($tenant, $report);
+    $pdfBytes = PdfBuilder::renderElectionReportPdf($tenant, $report, $isPublicWinnersOnly);
     $slugSafe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId);
-    $fileName = $slugSafe . '_Official_Election_Report_' . date('Ymd_His') . '.pdf';
+    $fileName = $slugSafe . ($isPublicWinnersOnly ? '_Official_Winners_Certificate_' : '_Official_Election_Report_') . date('Ymd_His') . '.pdf';
     header('Content-Type: application/pdf');
     header('Content-Disposition: attachment; filename="' . $fileName . '"');
     header('Content-Length: ' . (string)strlen($pdfBytes));
@@ -117,12 +141,17 @@ require EE_ROOT . '/src/Views/layout_top.php';
 <div class="card no-print" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:1.35rem;">
     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;">
         <span class="status-pill" style="font-size:0.78rem;padding:0.25rem 0.68rem;<?= $isPublished ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;' : 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd;' ?>">
-            <?= $isPublished ? '&#10003; Published to Members' : '&#128274; RO Preview (Not Yet Published to Members)' ?>
+            <?= $isPublished
+                ? ('&#10003; Published to Members (' . ($publicReportMode === 'winners_only' ? 'Winners Only' : 'Full Tally') . ')')
+                : '&#128274; RO Preview (Not Yet Published to Members)' ?>
         </span>
         <span style="font-size:0.82rem;color:var(--text-secondary);">Polls Closed: <?= htmlspecialchars((string)$meta['polls_closed_label']) ?></span>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;">
-        <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-primary" style="padding:0.45rem 0.95rem;font-size:0.84rem;">&#11015; Download Report PDF</a>
+        <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-primary" style="padding:0.45rem 0.95rem;font-size:0.84rem;">&#11015; <?= $isPublicWinnersOnly ? 'Download Winners PDF' : 'Download Report PDF' ?></a>
+        <?php if ($isRoOrAdmin): ?>
+            <a href="<?= htmlspecialchars($reportUrl . '?download=audit_pdf') ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.84rem;">&#128220; Operations &amp; Audit PDF</a>
+        <?php endif; ?>
         <button type="button" id="report-print-btn" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.84rem;">&#128438; Print</button>
         <?php if ($isRoOrAdmin): ?>
             <a href="<?= htmlspecialchars($tenant->url('results')) ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.84rem;">&larr; RO Dashboard</a>
@@ -208,8 +237,12 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <div class="winner-card-pos"><?= htmlspecialchars((string)$w['position_title']) ?></div>
                         <div class="winner-card-name"><?= htmlspecialchars((string)$w['candidate_name']) ?></div>
                         <div class="winner-card-votes">
-                            <strong><?= (int)$w['votes'] ?> vote<?= (int)$w['votes'] === 1 ? '' : 's' ?></strong>
-                            <span>(<?= number_format((float)$w['percent'], 1) ?>%)</span>
+                            <?php if (!$isPublicWinnersOnly): ?>
+                                <strong><?= (int)$w['votes'] ?> vote<?= (int)$w['votes'] === 1 ? '' : 's' ?></strong>
+                                <span>(<?= number_format((float)$w['percent'], 1) ?>%)</span>
+                            <?php else: ?>
+                                <strong style="color:#15803d;">&#10003; Duly Elected</strong>
+                            <?php endif; ?>
                             <?php if ($w['basis'] !== 'Primary Round'): ?>
                                 <span class="winner-runoff-tag"><?= htmlspecialchars((string)$w['basis']) ?></span>
                             <?php endif; ?>
@@ -225,8 +258,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <tr style="background:#f0fdf4;">
                         <th style="text-align:left;padding:0.55rem;">Position</th>
                         <th style="text-align:left;padding:0.55rem;">Successful Candidate</th>
-                        <th style="text-align:right;padding:0.55rem;">Votes Received</th>
-                        <th style="text-align:right;padding:0.55rem;">Vote Share</th>
+                        <?php if (!$isPublicWinnersOnly): ?>
+                            <th style="text-align:right;padding:0.55rem;">Votes Received</th>
+                            <th style="text-align:right;padding:0.55rem;">Vote Share</th>
+                        <?php endif; ?>
                         <th style="text-align:left;padding:0.55rem;">Basis</th>
                     </tr>
                 </thead>
@@ -235,8 +270,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <tr style="border-top:1px solid var(--border-color);">
                             <td style="padding:0.55rem;font-weight:600;color:var(--brand-primary-dark);"><?= htmlspecialchars((string)$w['position_title']) ?></td>
                             <td style="padding:0.55rem;font-weight:700;"><?= htmlspecialchars((string)$w['candidate_name']) ?></td>
-                            <td style="padding:0.55rem;text-align:right;font-family:monospace;font-weight:700;color:#15803d;"><?= (int)$w['votes'] ?></td>
-                            <td style="padding:0.55rem;text-align:right;"><?= number_format((float)$w['percent'], 1) ?>%</td>
+                            <?php if (!$isPublicWinnersOnly): ?>
+                                <td style="padding:0.55rem;text-align:right;font-family:monospace;font-weight:700;color:#15803d;"><?= (int)$w['votes'] ?></td>
+                                <td style="padding:0.55rem;text-align:right;"><?= number_format((float)$w['percent'], 1) ?>%</td>
+                            <?php endif; ?>
                             <td style="padding:0.55rem;font-size:0.8rem;color:var(--text-secondary);"><?= htmlspecialchars((string)$w['basis']) ?></td>
                         </tr>
                     <?php endforeach; ?>
@@ -254,10 +291,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
 
 <!-- SECTION 2: Executive Written Report -->
 <section class="card" style="margin-bottom:1.5rem;">
-    <h2 class="ballot-title" style="margin-bottom:0.85rem;">Executive Written Report</h2>
+    <h2 class="ballot-title" style="margin-bottom:0.85rem;"><?= $isPublicWinnersOnly ? 'Official Winners Certification Summary' : 'Executive Written Report' ?></h2>
     <div class="report-narrative-prose">
         <p><?= htmlspecialchars((string)$narrative['overview']) ?></p>
-        <?php foreach ($narrative['positions'] as $pPara): ?>
+        <?php $narPosLines = ($isPublicWinnersOnly && !empty($narrative['winners_only_positions'])) ? $narrative['winners_only_positions'] : $narrative['positions']; ?>
+        <?php foreach ($narPosLines as $pPara): ?>
             <p><?= htmlspecialchars((string)$pPara) ?></p>
         <?php endforeach; ?>
         <p style="font-size:0.86rem;color:var(--text-secondary);border-top:1px solid var(--border-color);padding-top:0.85rem;margin-top:1rem;">
@@ -266,6 +304,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </div>
 </section>
 
+<?php if (!$isPublicWinnersOnly): ?>
 <!-- SECTION 3: Full Results Breakdown for All Candidates -->
 <section class="card" style="margin-bottom:1.5rem;">
     <h2 class="ballot-title" style="margin-bottom:0.35rem;">Full Results Breakdown &mdash; All Candidates</h2>
@@ -339,6 +378,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </div>
     <?php endforeach; ?>
 </section>
+<?php endif; ?>
 
 <!-- SECTION 4: Returning Officer Certification Block -->
 <section class="card" style="margin-bottom:1.5rem;">

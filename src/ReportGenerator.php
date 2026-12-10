@@ -159,6 +159,7 @@ class ReportGenerator {
         );
 
         $positionNarratives = [];
+        $winnersOnlyNarratives = [];
         foreach ($positionsReport as $pr) {
             $seatWord = $pr['seats'] === 1 ? '1 seat' : ($pr['seats'] . ' seats');
             $candCount = count($pr['rows']);
@@ -169,6 +170,11 @@ class ReportGenerator {
                     $seatWord,
                     $candCount,
                     $candCount === 1 ? '' : 's'
+                );
+                $winnersOnlyNarratives[] = sprintf(
+                    'For %s (%s), no ballots were recorded prior to poll closure.',
+                    $pr['title'],
+                    $seatWord
                 );
                 continue;
             }
@@ -185,6 +191,10 @@ class ReportGenerator {
                         $via
                     );
                 }, $pr['winners']);
+                $winnerNamesOnly = array_map(static function (array $w): string {
+                    $via = $w['basis'] !== 'Primary Round' ? (' (' . $w['basis'] . ')') : '';
+                    return $w['candidate_name'] . $via;
+                }, $pr['winners']);
 
                 $joinedWinners = self::joinNaturalList($winnerPhrases);
                 $verb = count($pr['winners']) === 1 ? 'was duly elected' : 'were duly elected';
@@ -197,8 +207,15 @@ class ReportGenerator {
                     $joinedWinners,
                     $verb
                 );
+                $woText = sprintf(
+                    'For %s (%s), %s %s.',
+                    $pr['title'],
+                    $seatWord,
+                    self::joinNaturalList($winnerNamesOnly),
+                    $verb
+                );
 
-                // Mention runners-up concisely
+                // Mention runners-up concisely (RO/Full Tally narrative only)
                 $winnerSet = [];
                 foreach ($pr['winners'] as $w) {
                     $winnerSet[strtolower($w['candidate_name'])] = true;
@@ -224,8 +241,10 @@ class ReportGenerator {
                         $pr['cutoff_tally'],
                         $pr['cutoff_tally'] === 1 ? '' : 's'
                     );
+                    $woText .= ' A tie-break run-off remains pending for the remaining seat(s).';
                 }
                 $positionNarratives[] = $text;
+                $winnersOnlyNarratives[] = $woText;
             } elseif ($pr['has_unresolved_tie']) {
                 $tiedNames = [];
                 foreach ($pr['rows'] as $r) {
@@ -241,6 +260,11 @@ class ReportGenerator {
                     $pr['cutoff_tally'] === 1 ? '' : 's',
                     self::joinNaturalList($tiedNames)
                 );
+                $winnersOnlyNarratives[] = sprintf(
+                    'For %s (%s), a cutoff tie requires a tie-break run-off before a winner can be declared.',
+                    $pr['title'],
+                    $seatWord
+                );
             } else {
                 $positionNarratives[] = sprintf(
                     'For %s (%s), %d candidate%s appeared on the ballot with no decisive winner recorded.',
@@ -248,6 +272,11 @@ class ReportGenerator {
                     $seatWord,
                     $candCount,
                     $candCount === 1 ? '' : 's'
+                );
+                $winnersOnlyNarratives[] = sprintf(
+                    'For %s (%s), no decisive winner was recorded.',
+                    $pr['title'],
+                    $seatWord
                 );
             }
         }
@@ -267,9 +296,12 @@ class ReportGenerator {
                 'election_mode'       => $tenant->electionMode,
                 'election_mode_label' => $modeLabel,
                 'polls_open_label'    => $tenant->electionDateLabel(),
+                'polls_close_label'   => $tenant->hasScheduledClose() ? $tenant->pollsCloseLabel() : '',
+                'voting_window_label' => $tenant->votingWindowSummaryLabel(),
                 'polls_closed_label'  => $pollsClosedLabel,
                 'generated_label'     => $tenant->formatTimestamp(time()),
                 'is_published'        => $engine->isResultsPublished(),
+                'public_report_mode'  => $engine->getPublicReportMode(),
                 'polls_closed'        => $engine->isPollsFormallyClosed(),
                 'quorum_enabled'      => $tenant->quorumEnabled,
                 'quorum_rule_label'   => $tenant->quorumRuleLabel,
@@ -290,11 +322,154 @@ class ReportGenerator {
             'pending_ties' => $pendingTiePositions,
             'positions'    => $positionsReport,
             'narrative'    => [
-                'overview'  => $overviewPara,
-                'positions' => $positionNarratives,
-                'integrity' => $integrityPara,
+                'overview'               => $overviewPara,
+                'positions'              => $positionNarratives,
+                'winners_only_positions' => $winnersOnlyNarratives,
+                'integrity'              => $integrityPara,
             ],
         ];
+    }
+
+    /**
+     * Assemble start-to-finish system operations & anonymized audit log data for the
+     * Comprehensive System Operations & Audit Log PDF (strictly RO / Super-Admin only).
+     *
+     * @return array<string, mixed>
+     */
+    public static function buildOperationalAuditData(TenantConfig $tenant, VoteEngine $engine): array {
+        $results = $engine->getResults();
+        $quorum = $engine->getQuorumStats();
+        $dispatch = $engine->getDispatchSummaryStats();
+        $integrity = $engine->getBallotIntegrityStats();
+        $runoffs = $engine->getAllRunoffRounds();
+        $rawAudit = $engine->getAuditLogEntries(500);
+
+        $nomSummary = [
+            'enabled'         => !empty($tenant->modules['nominations']),
+            'total_entries'   => 0,
+            'accepted'        => 0,
+            'declined'        => 0,
+            'pending'         => 0,
+            'photos_ready'    => 0,
+            'writeups_ready'  => 0,
+            'last_processed'  => '',
+        ];
+        if (!empty($tenant->modules['nominations'])) {
+            try {
+                $nomEngine = new NominationEngine($tenant);
+                $reg = $nomEngine->getCommitteeNominationsByPosition();
+                $s = $reg['summary'] ?? [];
+                $nomSummary['total_entries'] = (int)($s['total_entries'] ?? 0);
+                $nomSummary['accepted'] = (int)($s['accepted_count'] ?? 0);
+                $nomSummary['declined'] = (int)($s['declined_count'] ?? 0);
+                $nomSummary['pending'] = (int)($s['pending_count'] ?? 0);
+                $nomSummary['photos_ready'] = (int)($s['photos_ready_count'] ?? 0);
+                $nomSummary['writeups_ready'] = (int)($s['writeups_ready_count'] ?? 0);
+                $nomSummary['last_processed'] = $nomEngine->getLastProcessedAt();
+            } catch (\Throwable $ignored) {
+            }
+        }
+
+        $events = [];
+        foreach ($rawAudit as $row) {
+            $action = (string)($row['action'] ?? '');
+            $detailsRaw = (string)($row['details'] ?? '');
+            $decoded = json_decode($detailsRaw, true);
+            $summary = self::summarizeAuditDetails($action, is_array($decoded) ? $decoded : []);
+            $events[] = [
+                'id'         => (int)($row['id'] ?? 0),
+                'created_at' => (string)($row['created_at'] ?? ''),
+                'action'     => $action,
+                'summary'    => $summary,
+            ];
+        }
+
+        $pollsClosedAtRaw = $engine->getPollsClosedAt();
+        $pollsClosedLabel = $pollsClosedAtRaw !== ''
+            ? (strtotime($pollsClosedAtRaw) !== false ? $tenant->formatTimestamp((int)strtotime($pollsClosedAtRaw)) : $pollsClosedAtRaw)
+            : 'Open / Not Yet Closed';
+
+        return [
+            'meta' => [
+                'org_name'            => $tenant->orgName,
+                'tenant_id'           => $tenant->tenantId,
+                'election_title'      => $tenant->electionTitle,
+                'governing_rule'      => $tenant->governingRule,
+                'privacy_law'         => $tenant->privacyLawName ?: 'Kenya Data Protection Act, 2019 (Sections 29 & 32)',
+                'election_mode_label' => $tenant->isAgmMode() ? 'AGM Election' : 'Standalone Electronic Election',
+                'created_at'          => $tenant->createdAt,
+                'billing_status'      => $tenant->billingStatus,
+                'design_status'       => $tenant->designStatus,
+                'finalized_at'        => $tenant->designFinalizedAt,
+                'finalized_by'        => $tenant->designFinalizedBy,
+                'edit_deadline_label' => $tenant->editDeadlineLabel(),
+                'polls_open_label'    => $tenant->electionDateLabel(),
+                'polls_close_label'   => $tenant->hasScheduledClose() ? $tenant->pollsCloseLabel() : 'Manual RO Closure',
+                'voting_window_label' => $tenant->votingWindowSummaryLabel() ?: 'Manual RO Closure',
+                'polls_closed_label'  => $pollsClosedLabel,
+                'public_report_mode'  => $engine->getPublicReportMode(),
+                'is_published'        => $engine->isResultsPublished(),
+                'generated_label'     => $tenant->formatTimestamp(time()),
+                'app_version'         => defined('EE_APP_VERSION') ? EE_APP_VERSION : '0.10.0',
+            ],
+            'turnout' => [
+                'total_voters'     => (int)$results['total_voters'],
+                'ballots_cast'     => (int)$results['ballots_cast'],
+                'turnout_pct'      => (float)$results['turnout_pct'],
+                'quorum_enabled'   => $tenant->quorumEnabled,
+                'quorum_count'     => (int)$quorum['quorum_count'],
+                'quorum_required'  => (int)$quorum['required_count'],
+                'quorum_satisfied' => !empty($quorum['quorum_satisfied']),
+            ],
+            'nominations' => $nomSummary,
+            'dispatch'    => $dispatch,
+            'integrity'   => [
+                'distinct_ballots'    => $integrity['distinct_ballots'],
+                'total_vote_rows'     => $integrity['total_vote_rows'],
+                'distinct_cast_dates' => $integrity['distinct_cast_dates'],
+                'runoff_rounds_count' => count($runoffs),
+                'positions_count'     => count($tenant->positions),
+                'candidates_count'    => count($tenant->getAllCandidates()),
+            ],
+            'events' => $events,
+        ];
+    }
+
+    /**
+     * Produce a privacy-safe, concise operational summary for each audit_log JSON payload.
+     *
+     * @param array<string, mixed> $d
+     */
+    private static function summarizeAuditDetails(string $action, array $d): string {
+        if (empty($d)) {
+            return 'Recorded';
+        }
+        $safePairs = [];
+        $allowedKeys = [
+            'ballot_id', 'selections_count', 'is_simulation', 'polls_closed',
+            'results_published', 'public_report_mode', 'actor', 'finalized_by',
+            'reset_test_data', 'populated_positions', 'populated_candidates',
+            'photos_attached', 'writeups_attached', 'cleared_nominations',
+            'cleared_decisions', 'cleared_bios', 'cleared_candidates', 'deleted_photos',
+            'files_inspected', 'matched_photos', 'matched_writeups', 'open',
+            'position_id', 'status', 'round_number', 'source', 'submitted_count',
+        ];
+        foreach ($allowedKeys as $k) {
+            if (!array_key_exists($k, $d)) {
+                continue;
+            }
+            $v = $d[$k];
+            if (is_bool($v)) {
+                $v = $v ? 'yes' : 'no';
+            } elseif (is_array($v)) {
+                $v = (string)count($v);
+            }
+            $safePairs[] = str_replace('_', ' ', $k) . '=' . trim((string)$v);
+        }
+        if (empty($safePairs)) {
+            return ucwords(strtolower(str_replace('_', ' ', $action)));
+        }
+        return implode(', ', $safePairs);
     }
 
     /**

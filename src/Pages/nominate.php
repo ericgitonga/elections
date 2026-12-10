@@ -157,7 +157,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </div>
     <h2 class="ballot-title" style="margin-bottom:0.35rem;">Submit Election Nominations</h2>
     <p style="color:var(--text-secondary);font-size:0.9rem;margin:0;line-height:1.55;">
-        Nominate eligible members in good standing for each vied-for position in <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong>.
+        <?= $tenant->allowSelfNomination
+            ? 'You may <strong>nominate yourself</strong> or any other eligible member in good standing for each vied-for position in '
+            : 'Nominate another eligible member in good standing (self-nomination is disabled under your election rules) for each vied-for position in ' ?><strong><?= htmlspecialchars($tenant->electionTitle) ?></strong>.
         Submitted nominations are sent directly and confidentially to the Electoral Committee for candidate acceptance verification.
     </p>
 </section>
@@ -256,9 +258,20 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <p style="font-size:0.85rem;color:var(--text-secondary);margin:0.25rem 0 0;"><?= htmlspecialchars((string)$pos['description']) ?></p>
                         <?php endif; ?>
                     </div>
-                    <span class="position-counter-badge">
-                        <?= $seats ?> Seat<?= $seats === 1 ? '' : 's' ?> Vied For
-                    </span>
+                    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;">
+                        <?php if ($tenant->allowSelfNomination && $verifiedNominatorId > 0): ?>
+                            <button
+                                type="button"
+                                class="btn btn-secondary nom-self-btn"
+                                data-self-id="<?= (int)$verifiedNominatorId ?>"
+                                data-pos-key="<?= htmlspecialchars(preg_replace('/[^a-z0-9_-]/i', '_', $posId)) ?>"
+                                style="padding:0.28rem 0.65rem;font-size:0.76rem;"
+                            >&#9733; Nominate Myself</button>
+                        <?php endif; ?>
+                        <span class="position-counter-badge">
+                            <?= $seats ?> Seat<?= $seats === 1 ? '' : 's' ?> Vied For
+                        </span>
+                    </div>
                 </div>
 
                 <div class="nom-slots-grid">
@@ -281,9 +294,15 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                 <?php foreach ($goodStanding as $m): ?>
                                     <?php
                                         $mId = (int)$m['id'];
+                                        if (!$tenant->allowSelfNomination && $mId === $verifiedNominatorId) {
+                                            continue;
+                                        }
                                         $mName = (string)$m['member_name'];
                                         $mGrp = (string)($m['member_group'] ?? 'Member');
                                         $mLabel = ($mGrp !== '' && $mGrp !== 'Member') ? ($mName . ' (' . $mGrp . ')') : $mName;
+                                        if ($mId === $verifiedNominatorId) {
+                                            $mLabel .= ' — Yourself';
+                                        }
                                     ?>
                                     <option value="<?= $mId ?>"<?= $selectedId === $mId ? ' selected' : '' ?>><?= htmlspecialchars($mLabel) ?></option>
                                 <?php endforeach; ?>

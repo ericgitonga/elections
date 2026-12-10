@@ -58,6 +58,7 @@ $primaryPollsClosed = (!$isPractice && $engine->isPollsClosed());
 $activeRunoff = (!$isPractice && $primaryPollsClosed) ? $engine->getActiveRunoffRound() : null;
 $isRunoffActive = ($activeRunoff !== null);
 $pollsClosed = ($primaryPollsClosed && !$isRunoffActive);
+$windowExpired = (!$isPractice && !$pollsClosed && !$isRunoffActive && $tenant->isVotingWindowExpired());
 $scheduleOpen = $tenant->isPollsOpenBySchedule($isPractice);
 
 $submittedToken = '';
@@ -208,6 +209,19 @@ require EE_ROOT . '/src/Views/layout_top.php';
 </nav>
 <?php endif; ?>
 
+<?php if ($tenant->hasScheduledClose() && !$isPractice && !$pollsClosed && !$windowExpired): ?>
+<div class="card" style="margin-bottom: 1.25rem; padding: 0.85rem 1.15rem; background: #f8fafc; border-left: 4px solid var(--brand-accent); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.65rem;">
+    <div style="font-size: 0.85rem; color: var(--text-primary); line-height: 1.5;">
+        <strong>&#127760; <?= htmlspecialchars(ucfirst($tenant->votingWindowSummaryLabel())) ?>:</strong>
+        Opens <?= htmlspecialchars($tenant->pollsOpenLabel()) ?> &bull; Closes <?= htmlspecialchars($tenant->pollsCloseLabel()) ?>
+        <div class="ee-local-tz-hint" data-open-iso="<?= htmlspecialchars($tenant->pollsOpenAt) ?>" data-close-iso="<?= htmlspecialchars($tenant->pollsCloseAt) ?>" hidden style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.15rem;"></div>
+    </div>
+    <?php if ($scheduleOpen): ?>
+        <span id="poll-close-countdown" data-close-ts="<?= (int)$tenant->pollsCloseTimestamp ?>" class="status-pill status-pill-gold" style="font-size: 0.78rem; font-family: monospace; font-weight: 700;"></span>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+
 <?php if ($isOperaMini): ?>
 <div class="alert" style="background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; margin-bottom: 1.25rem;">
     <strong>Lightweight Mobile Browser Mode Active:</strong> Your browser is using proxy/data-savings mode. Direct stateless verification is automatically enabled so your ballot submits cleanly without requiring session cookies.
@@ -225,15 +239,33 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <div style="font-size: 2.75rem; color: var(--brand-primary); margin-bottom: 0.5rem;">&#128274;</div>
         <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Polls Have Formally Closed</h2>
         <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 1.5rem;">
-            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded.<?= $engine->isResultsPublished() ? ' Official election results and the certified report have been published by the Returning Officer.' : ' Official results will be announced by the Electoral Committee.' ?>
+            Electronic voting for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> at <?= htmlspecialchars($tenant->orgName) ?> has concluded.<?= $engine->isResultsPublished() ? ' Official election results have been published by the Returning Officer.' : ' Official results will be announced by the Electoral Committee.' ?>
         </p>
         <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
             <?php if ($engine->isResultsPublished()): ?>
-                <a href="<?= htmlspecialchars($tenant->url('report')) ?>" class="btn btn-primary">&#127942; View Official Winners &amp; Report &rarr;</a>
-                <a href="<?= htmlspecialchars($tenant->url('report?download=pdf')) ?>" class="btn btn-secondary">&#11015; Download Report PDF</a>
+                <a href="<?= htmlspecialchars($tenant->url('report')) ?>" class="btn btn-primary">&#127942; <?= $engine->getPublicReportMode() === 'winners_only' ? 'View Official Winners' : 'View Official Winners &amp; Report' ?> &rarr;</a>
+                <a href="<?= htmlspecialchars($tenant->url('report?download=pdf')) ?>" class="btn btn-secondary">&#11015; <?= $engine->getPublicReportMode() === 'winners_only' ? 'Download Winners PDF' : 'Download Report PDF' ?></a>
             <?php endif; ?>
             <?php if (!empty($tenant->modules['nominees'])): ?>
                 <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
+            <?php endif; ?>
+        </div>
+    </div>
+
+<?php elseif ($windowExpired): ?>
+    <div class="card card-gold" style="text-align: center;">
+        <div style="font-size: 2.75rem; color: var(--brand-primary); margin-bottom: 0.5rem;">&#9200;</div>
+        <h2 class="ballot-title" style="margin-bottom: 0.5rem;">Scheduled Voting Window Has Ended</h2>
+        <p style="color: var(--text-secondary); max-width: 560px; margin: 0 auto 1.15rem; line-height: 1.6;">
+            The <?= htmlspecialchars($tenant->votingWindowSummaryLabel() ?: 'scheduled voting window') ?> for <strong><?= htmlspecialchars($tenant->electionTitle) ?></strong> closed on <strong><?= htmlspecialchars($tenant->pollsCloseLabel()) ?></strong>. The Returning Officer is finalizing verification and official certification.
+        </p>
+        <div class="ee-local-tz-hint" data-open-iso="<?= htmlspecialchars($tenant->pollsOpenAt) ?>" data-close-iso="<?= htmlspecialchars($tenant->pollsCloseAt) ?>" hidden style="font-size:0.82rem;color:var(--text-muted);margin-bottom:1.25rem;"></div>
+        <div style="display:flex;justify-content:center;gap:0.65rem;flex-wrap:wrap;">
+            <?php if (!empty($tenant->modules['nominees'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('nominees')) ?>" class="btn btn-secondary">Meet the Candidates</a>
+            <?php endif; ?>
+            <?php if (!empty($tenant->modules['guide'])): ?>
+                <a href="<?= htmlspecialchars($tenant->url('guide')) ?>" class="btn btn-secondary">Voter Guide</a>
             <?php endif; ?>
         </div>
     </div>
@@ -547,6 +579,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
     window.setInterval(tick, 1000);
 })();
 </script>
+<?php endif; ?>
+
+<?php if ($tenant->hasScheduledClose() && !$isPractice): ?>
+<script src="/assets/js/schedule-clock.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 <?php endif; ?>
 
 <?php require EE_ROOT . '/src/Views/layout_bottom.php'; ?>

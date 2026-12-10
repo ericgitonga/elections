@@ -1615,6 +1615,179 @@ try {
         assert_ok(str_contains($nomineesFinal['body'], 'Alice One'), 'Finalized candidates stay intact after rejected reset POST');
     });
 
+    // =========================================================================
+    // HTTP TEST 16: 48h Window (#66), Winners-Only Public Mode (#67), Audit PDF RBAC (#68), Guide Hub (#69), Self-Nom (#70)
+    // =========================================================================
+    http_test('48h Voting Window, Voter Guide Hub, Self-Nomination UX, Winners-Only Public Report & RO-Only Audit PDF', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $commC = [];
+        $pubC = [];
+
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+
+        $setupGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupGet['body'], 'csrf_token');
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 7);
+
+        $inst = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'                    => $setupCsrf,
+            'setup_action'                  => 'instantiate_tenant',
+            'election_mode'                 => 'standalone',
+            'org_name'                      => 'AGAA v010 HTTP Org',
+            'tenant_slug'                   => 'agaa-v010-http',
+            'short_code'                    => 'AG10',
+            'election_title'                => 'AG10 2027',
+            'polls_open_at'                 => $futureOpen,
+            'voting_window_hours'           => '48',
+            'tally_reveal_delay_min'        => '0',
+            'quorum_preset'                 => 'none',
+            'public_report_mode'            => 'winners_only',
+            'allow_self_nomination_present' => '1',
+            'allow_self_nomination'         => '1',
+            'mod_guide_present'             => '1',
+            'mod_guide'                     => '1',
+            'mod_nominees'                  => '1',
+            'mod_nominations'               => '1',
+            'mod_register'                  => '1',
+            'mod_safeguards'                => '1',
+            'mod_practice'                  => '1',
+            'registrar_pin'                 => 'AG10-RO-2027',
+            'initial_billing_status'        => 'active',
+            'voter_csv_text'                => "Alice Winner,alice@ag10.org,Y\nBob Runner,bob@ag10.org,Y",
+            'positions'                     => [
+                ['title' => 'Chairperson', 'seats' => '1', 'min' => '1', 'max' => '1'],
+            ],
+        ], $adminC);
+        assert_ok($inst['status'] === 303, 'Instantiated /agaa-v010-http/ with 48h window, winners_only & guide');
+
+        // 16a. Voter Guide Hub (/guide and /info) renders 48-hour window & local timezone hint
+        $guideRes = http_req('GET', "{$baseUrl}/agaa-v010-http/guide", [], $pubC);
+        assert_ok(
+            $guideRes['status'] === 200
+            && str_contains($guideRes['body'], 'Voter &amp; Civic Education Hub')
+            && str_contains($guideRes['body'], '48-hour')
+            && str_contains($guideRes['body'], 'ee-local-tz-hint'),
+            '/guide renders Voter & Civic Education Hub with 48-hour window and timezone helper'
+        );
+        $infoRes = http_req('GET', "{$baseUrl}/agaa-v010-http/info", [], $pubC);
+        assert_ok($infoRes['status'] === 200 && str_contains($infoRes['body'], 'Voter &amp; Civic Education Hub'), '/info alias resolves cleanly');
+
+        // 16b. Voter portal shows 48-hour voting window banner
+        $portalRes = http_req('GET', "{$baseUrl}/agaa-v010-http/", [], $pubC);
+        assert_ok($portalRes['status'] === 200 && str_contains($portalRes['body'], '48-hour'), 'Voter portal displays 48-hour voting window banner');
+
+        // 16c. Self-nomination button & submission via /nominate
+        $nomC = [];
+        $nomGet = http_req('GET', "{$baseUrl}/agaa-v010-http/nominate", [], $nomC);
+        $nomCsrf = extract_input($nomGet['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominate", [
+            'csrf_token'        => $nomCsrf,
+            'nom_action'        => 'verify_nominator',
+            'member_credential' => 'alice@ag10.org',
+        ], $nomC);
+        $nomForm = http_req('GET', "{$baseUrl}/agaa-v010-http/nominate", [], $nomC);
+        assert_ok(str_contains($nomForm['body'], 'Nominate Myself') && str_contains($nomForm['body'], 'nominate yourself'), '/nominate displays Nominate Myself button & guidance');
+
+        // Sign into Committee / RO Console, populate Alice & Bob, cast 1 ballot for Alice, close polls
+        $cGet = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        $cLoginCsrf = extract_input($cGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+            'login_csrf_token' => $cLoginCsrf,
+            'pin'              => 'AG10-RO-2027',
+        ], $commC);
+        $cDash = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        $roCsrf = extract_input($cDash['body'], 'csrf_token');
+        preg_match('/<option value="(\d+)">Alice Winner<\/option>/', $cDash['body'], $mA);
+        preg_match('/<option value="(\d+)">Bob Runner<\/option>/', $cDash['body'], $mB);
+
+        foreach ([$mA[1], $mB[1]] as $vid) {
+            http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+                'csrf_token'       => $roCsrf,
+                'committee_action' => 'add_committee_nomination',
+                'position_id'      => 'chairperson',
+                'nominee_voter_id' => $vid,
+            ], $commC);
+            http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+                'csrf_token'       => $roCsrf,
+                'committee_action' => 'set_decision',
+                'position_id'      => 'chairperson',
+                'nominee_voter_id' => $vid,
+                'decision_status'  => 'accepted',
+            ], $commC);
+        }
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+            'csrf_token'       => $roCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $commC);
+
+        // Export voter codes CSV to cast 1 official vote for Alice Winner
+        $csvRes = http_req('GET', "{$baseUrl}/agaa-v010-http/results?export=dispatch", [], $commC);
+        assert_ok(preg_match('/AG10-[A-Z0-9]{4}-[A-Z0-9]{4}/', $csvRes['body'], $mTok) === 1, 'Extracted AG10 voter token');
+        $vC = [];
+        http_req('GET', "{$baseUrl}/agaa-v010-http/?token=" . urlencode($mTok[0]), [], $vC);
+        $vBallot = http_req('GET', "{$baseUrl}/agaa-v010-http/", [], $vC);
+        $vCsrf = extract_input($vBallot['body'], 'csrf_token');
+        $vProof = extract_input($vBallot['body'], 'ballot_proof');
+        $subBallot = http_req('POST', "{$baseUrl}/agaa-v010-http/submit", [
+            'csrf_token'   => $vCsrf,
+            'ballot_proof' => $vProof,
+            'selections'   => ['chairperson' => ['Alice Winner']],
+        ], $vC);
+        assert_ok($subBallot['status'] === 303, 'Official vote cast for Alice Winner');
+
+        // Close polls and publish in Winners-Only mode
+        http_req('POST', "{$baseUrl}/agaa-v010-http/results", [
+            'csrf_token' => $roCsrf,
+            'action'     => 'close_polls',
+        ], $commC);
+        http_req('POST', "{$baseUrl}/agaa-v010-http/results", [
+            'csrf_token'         => $roCsrf,
+            'action'             => 'publish_results',
+            'publish_state'      => '1',
+            'public_report_mode' => 'winners_only',
+        ], $commC);
+
+        // 16d. Public member /report shows ONLY Alice Winner with ZERO candidate vote counts & hides Bob Runner
+        $pubReport = http_req('GET', "{$baseUrl}/agaa-v010-http/report", [], $pubC);
+        assert_ok(
+            $pubReport['status'] === 200
+            && str_contains($pubReport['body'], 'Alice Winner')
+            && str_contains($pubReport['body'], 'Duly Elected')
+            && !str_contains($pubReport['body'], 'Full Results Breakdown')
+            && !str_contains($pubReport['body'], 'Bob Runner'),
+            sprintf(
+                'Public winners_only /report check failed (status=%d subLoc=%s alice=%d duly=%d full=%d bob=%d)',
+                $pubReport['status'],
+                (string)$subBallot['location'],
+                str_contains($pubReport['body'], 'Alice Winner') ? 1 : 0,
+                str_contains($pubReport['body'], 'Duly Elected') ? 1 : 0,
+                str_contains($pubReport['body'], 'Full Results Breakdown') ? 1 : 0,
+                str_contains($pubReport['body'], 'Bob Runner') ? 1 : 0
+            )
+        );
+
+        // Public winners-only PDF download succeeds without full breakdown
+        $pubPdf = http_req('GET', "{$baseUrl}/agaa-v010-http/report?download=pdf", [], $pubC);
+        assert_ok($pubPdf['status'] === 200 && str_starts_with($pubPdf['body'], '%PDF-1.4') && !str_contains($pubPdf['body'], 'FULL RESULTS BREAKDOWN'), 'Public winners_only PDF returns valid %PDF-1.4 without full tally');
+
+        // 16e. Operational Audit Log PDF (?download=audit_pdf) strictly blocks public (403) and succeeds for RO (200)
+        $pubAudit = http_req('GET', "{$baseUrl}/agaa-v010-http/report?download=audit_pdf", [], $pubC);
+        assert_ok($pubAudit['status'] === 403, 'Public visitor receives HTTP 403 on ?download=audit_pdf');
+
+        $roAudit = http_req('GET', "{$baseUrl}/agaa-v010-http/report?download=audit_pdf", [], $commC);
+        assert_ok($roAudit['status'] === 200 && str_starts_with($roAudit['body'], '%PDF-1.4') && str_contains($roAudit['body'], 'CHRONOLOGICAL SYSTEM AUDIT LEDGER'), 'Authenticated RO downloads valid Operational Audit Log %PDF-1.4');
+
+        // Authenticated RO still sees Full Results Breakdown on /report
+        $roReport = http_req('GET', "{$baseUrl}/agaa-v010-http/report", [], $commC);
+        assert_ok($roReport['status'] === 200 && str_contains($roReport['body'], 'Full Results Breakdown') && str_contains($roReport['body'], 'Bob Runner'), 'Authenticated RO still sees full candidate breakdown');
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

@@ -1320,6 +1320,122 @@ PHP;
         TenantManager::purgeTenant('nom-reset-test');
     });
 
+    // =========================================================================
+    // TEST 21: 48h Voting Window (#66), Winners-Only Mode (#67), Audit PDF (#68), Self-Nomination (#70)
+    // =========================================================================
+    test_case('48h voting window expiry, self-nomination governance, Winners-Only PDF & Operational Audit PDF', function () {
+        $futureOpen = date('c', time() + 86400 * 7);
+        $futureClose = date('c', time() + 86400 * 9); // 48h voting window
+
+        $created = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => 'agaa-ec-v010',
+                'isDemo'       => false,
+                'organization' => [
+                    'name'          => 'AGAA EC Readiness Test',
+                    'shortCode'     => 'AGEC',
+                    'electionTitle' => 'AGEC 2027 Elections',
+                    'timezone'      => 'Africa/Nairobi',
+                ],
+                'schedule' => [
+                    'pollsOpenAt'             => $futureOpen,
+                    'pollsCloseAt'            => $futureClose,
+                    'votingWindowHours'       => 48,
+                    'tallyRevealDelaySeconds' => 0,
+                ],
+                'governance' => [
+                    'electionMode'        => 'standalone',
+                    'quorumEnabled'       => false,
+                    'allowSelfNomination' => true,
+                    'publicReportMode'    => 'winners_only',
+                ],
+                'modules' => [
+                    'nominations' => true,
+                    'nominees'    => true,
+                    'guide'       => true,
+                ],
+                'positions' => [
+                    ['id' => 'chair', 'title' => 'Chairperson', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []],
+                ],
+            ],
+            'AGEC-PIN-2027',
+            "Alice One,alice@agec.org,Y\nBob Two,bob@agec.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+
+        $t = TenantManager::loadTenant('agaa-ec-v010');
+        assert_true($t->hasScheduledClose(), 'Scheduled close parsed cleanly');
+        assert_true($t->votingWindowHours === 48, '48-hour voting window detected');
+        assert_true(str_contains($t->votingWindowSummaryLabel(), '48-hour'), 'Voting window summary label describes 48-hour window');
+        assert_true($t->publicReportMode === 'winners_only', 'Public report mode parsed as winners_only');
+        assert_true($t->allowSelfNomination === true, 'allowSelfNomination defaults/parses true');
+
+        // Self-nomination succeeds when allowSelfNomination is true
+        $nom = new \ElectionEngine\NominationEngine($t);
+        $members = $nom->getGoodStandingMembers(false);
+        $aliceId = (int)$members[0]['id'];
+        $bobId = (int)$members[1]['id'];
+        $selfSub = $nom->submitNominationForm($aliceId, ['chair' => [$aliceId]], 'online');
+        assert_true($selfSub['submitted_count'] === 1, 'Self-nomination allowed when allowSelfNomination=true');
+
+        // Disable self-nomination -> self-nomination blocked while nominating another member works
+        TenantManager::updateTenantTimingsAndRules('agaa-ec-v010', ['allow_self_nomination' => false]);
+        $tNoSelf = TenantManager::loadTenant('agaa-ec-v010');
+        $nomNoSelf = new \ElectionEngine\NominationEngine($tNoSelf);
+        $caughtSelf = '';
+        try {
+            $nomNoSelf->submitNominationForm($bobId, ['chair' => [$bobId]], 'online');
+        } catch (ElectionRuleException $e) {
+            $caughtSelf = $e->getMessage();
+        }
+        assert_true(str_contains($caughtSelf, 'Self-nomination is not permitted'), 'Self-nomination rejected when allowSelfNomination=false');
+        $otherSub = $nomNoSelf->submitNominationForm($bobId, ['chair' => [$aliceId]], 'online');
+        assert_true($otherSub['submitted_count'] === 1, 'Nominating another member still succeeds when self-nomination disabled');
+
+        // Populate candidates, shift window into the past to simulate expired 48h window, then finalize
+        $nomNoSelf->setNomineeDecision('chair', $aliceId, 'accepted');
+        $nomNoSelf->processAndPopulateNomineesList('Electoral Committee');
+        TenantManager::updateTenantTimingsAndRules('agaa-ec-v010', [
+            'polls_open_at'       => date('Y-m-d\TH:i', time() - 86400 * 4),
+            'voting_window_hours' => '48',
+        ]);
+        TenantManager::finalizeTenantDesign('agaa-ec-v010', 'RO', false);
+        $tFin = TenantManager::loadTenant('agaa-ec-v010');
+        assert_true($tFin->isVotingWindowExpired(), 'Finalized portal with past pollsCloseAt reports isVotingWindowExpired() = true');
+        assert_true(!$tFin->isPollsOpenBySchedule(false), 'Finalized portal with expired voting window reports schedule closed');
+
+        $engFin = new VoteEngine($tFin);
+        $caughtExp = '';
+        try {
+            $engFin->castBallot($created['dispatch_rows'][0]['access_code'], ['chair' => ['Alice One']], false);
+        } catch (ElectionRuleException $e) {
+            $caughtExp = $e->getMessage();
+        }
+        assert_true(str_contains($caughtExp, 'scheduled voting window'), 'castBallot rejects votes after scheduled voting window expires');
+
+        // Close polls, publish in winners_only mode, and verify both Winners-Only PDF (#67) & Operational Audit PDF (#68)
+        $engFin->setPollsClosed(true, false, true);
+        $engFin->setResultsPublished(true, 'winners_only');
+        assert_true($engFin->getPublicReportMode() === 'winners_only', 'Public report mode persisted as winners_only');
+
+        $reportData = \ElectionEngine\ReportGenerator::buildReportData($tFin, $engFin);
+        $woPdf = \ElectionEngine\PdfBuilder::renderElectionReportPdf($tFin, $reportData, true);
+        assert_true(str_starts_with($woPdf, '%PDF-1.4'), 'Winners-Only PDF is valid %PDF-1.4');
+        assert_true(!str_contains($woPdf, 'FULL RESULTS BREAKDOWN'), 'Winners-Only PDF omits full all-candidates breakdown');
+
+        $auditData = \ElectionEngine\ReportGenerator::buildOperationalAuditData($tFin, $engFin);
+        assert_true(!empty($auditData['events']), 'Operational audit data includes recorded lifecycle events');
+        $auditPdf = \ElectionEngine\PdfBuilder::renderOperationalAuditPdf($tFin, $auditData);
+        assert_true(str_starts_with($auditPdf, '%PDF-1.4'), 'Operational Audit Log PDF is valid %PDF-1.4');
+        assert_true(str_contains($auditPdf, 'CHRONOLOGICAL SYSTEM AUDIT LEDGER'), 'Operational Audit Log PDF contains chronological audit ledger');
+
+        TenantManager::purgeTenant('agaa-ec-v010');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

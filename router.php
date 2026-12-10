@@ -233,6 +233,13 @@ switch ($subPath) {
         require __DIR__ . '/src/Pages/safeguards.php';
         break;
 
+    case 'guide':
+    case 'guide.php':
+    case 'info':
+    case 'info.php':
+        require __DIR__ . '/src/Pages/guide.php';
+        break;
+
     default:
         ee_send_security_headers(true);
         http_response_code(404);

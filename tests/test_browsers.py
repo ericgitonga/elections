@@ -529,6 +529,19 @@ def main() -> int:
             assert "Alice test bio before reset." not in nominees_after
             assert "Nominations in Progress" in nominees_after
 
+            # 4h. Voter Guide Hub (/guide) & 1-click "Nominate Myself" UX (#69, #70)
+            print("PASSED\n[E2E 4h] Chromium — Voter Guide Hub (/guide) & 1-click Nominate Myself UX... ", end="", flush=True)
+            val_page.goto(f"{base_url}/agaa-val-check/guide", wait_until="domcontentloaded")
+            assert "Voter &amp; Civic Education Hub" in val_page.content() or "Voter & Civic Education Hub" in val_page.content()
+            val_page.goto(f"{base_url}/agaa-val-check/nominate", wait_until="domcontentloaded")
+            val_page.fill("#member-credential", "alice@agav.org")
+            val_page.click("button:has-text('Continue to Nomination Form')")
+            val_page.wait_for_selector(".nom-self-btn", timeout=6000)
+            val_page.locator(".nom-self-btn").first.click()
+            assert "Alice Test" in val_page.locator(".nom-combobox-input").first.input_value()
+            val_page.click("button:has-text('Submit Nominations')")
+            val_page.wait_for_selector("text=Nomination Submission Confirmed", timeout=6000)
+
             val_ctx.close()
             print("PASSED")
 

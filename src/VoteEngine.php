@@ -13,6 +13,7 @@ class VoteEngine {
     private TenantConfig $tenant;
     private PDO $db;
     private const MAX_PAGE_VISITS = 5000;
+    public const MAX_PAGE_VISIT_AGE_DAYS = 90;
 
     public function __construct(TenantConfig $tenant, ?PDO $db = null) {
         $this->tenant = $tenant;
@@ -348,13 +349,21 @@ class VoteEngine {
             }
         }
 
-        if (!$isAssoc && count($positions) === 1) {
+        $hasNestedArray = false;
+        foreach ($rawSelections as $v) {
+            if (is_array($v)) {
+                $hasNestedArray = true;
+                break;
+            }
+        }
+
+        if (!$isAssoc && !$hasNestedArray && count($positions) === 1) {
             $posId = $positions[0]['id'];
             $normalized[$posId] = $rawSelections;
         } else {
             foreach ($positions as $pos) {
                 $posId = $pos['id'];
-                $val = $rawSelections[$posId] ?? [];
+                $val = $rawSelections[$posId] ?? (ctype_digit((string)$posId) ? ($rawSelections[(int)$posId] ?? []) : []);
                 if (is_string($val)) {
                     $val = trim($val) !== '' ? [$val] : [];
                 }
@@ -371,21 +380,13 @@ class VoteEngine {
     /**
      * Cast a secret ballot (single- or multi-position) with serialized admission gates and cryptographic decoupling.
      */
-    public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null): array {
-        $clean = self::cleanToken($token);
-        if ($clean === '') {
-            throw new ElectionRuleException('Voter access token is required.');
-        }
-
-        $positions = $isPractice ? $this->tenant->getPracticePositions() : $this->tenant->positions;
-        if (!$isPractice && !$this->tenant->hasPopulatedCandidates()) {
-            $pendingPos = implode(', ', $this->tenant->positionsPendingCandidates());
-            throw new ElectionRuleException(
-                'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
-            );
-        }
+    /**
+     * Validate normalized ballot selections against a specific TenantConfig's vetted slate.
+     *
+     * @return array{validated: array<string, array<int, string>>, total_selections: int}
+     */
+    private function validateSelectionsForPositions(array $selectionsInput, array $positions, bool $isPractice): array {
         $byPos = $this->normalizeSelectionsPayload($selectionsInput, $positions);
-
         $validatedByPos = [];
         $totalSelections = 0;
 
@@ -395,11 +396,14 @@ class VoteEngine {
             $minSel = (int)$pos['minSelections'];
             $maxSel = (int)$pos['maxSelections'];
             $rawList = $byPos[$posId] ?? [];
+            if (!is_array($rawList)) {
+                throw new ElectionRuleException("Invalid selection payload for {$posTitle}.");
+            }
 
             $cleanedList = [];
             foreach ($rawList as $rawCand) {
                 if (!is_string($rawCand)) {
-                    throw new ElectionRuleException('Invalid candidate selection format.');
+                    throw new ElectionRuleException("Invalid candidate selection format for {$posTitle}.");
                 }
                 $trimmed = trim($rawCand);
                 if ($trimmed !== '') {
@@ -443,8 +447,26 @@ class VoteEngine {
             $totalSelections += count($unique);
         }
 
+        return ['validated' => $validatedByPos, 'total_selections' => $totalSelections];
+    }
+
+    public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null): array {
+        $clean = self::cleanToken($token);
+        if ($clean === '') {
+            throw new ElectionRuleException('Voter access token is required.');
+        }
+
         // Handle dry-run / practice sandbox without recording in official votes table
         if ($isPractice || $this->isDryRunToken($token)) {
+            $positions = $isPractice ? $this->tenant->getPracticePositions() : $this->tenant->positions;
+            if (!$isPractice && !$this->tenant->hasPopulatedCandidates()) {
+                $pendingPos = implode(', ', $this->tenant->positionsPendingCandidates());
+                throw new ElectionRuleException(
+                    'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
+                );
+            }
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $positions, $isPractice);
+            $totalSelections = $valRes['total_selections'];
             $ballotId = $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6)));
 
             if (EE_APP_ENV === 'preview' || $this->tenant->isDemo || $this->tenant->isSandbox()) {
@@ -472,91 +494,277 @@ class VoteEngine {
             throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
         }
 
-        if ($generalPollsOpen === null && $this->tenant->isVotingWindowExpired()) {
-            throw new ElectionRuleException('The scheduled voting window for this election closed on ' . $this->tenant->pollsCloseLabel() . '.');
-        }
-
         $tokenHash = $this->hashToken($clean);
-        $consumedBucket = date('Y-m-d H:00:00');
-        $castDate = date('Y-m-d');
-        $ballotId = $this->tenant->shortCode . '-' . strtoupper(bin2hex(random_bytes(8)));
-        $pollsOpen = $generalPollsOpen ?? $this->tenant->isPollsOpenBySchedule(false);
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen);
+    }
 
-        $sqliteManual = $this->beginExclusiveLock();
-        try {
-            // 1. Re-verify closure state under lock
-            $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
-            if ($closedVal !== '0') {
-                $this->rollbackExclusiveLock($sqliteManual);
-                throw new ElectionRuleException('Voting for this election has formally closed.');
-            }
-
-            // 2. Re-verify voter existence, eligibility, consumption, and early-vote status under lock
-            $voterStmt = $this->db->prepare('SELECT id, voting_eligible, consumed, early_vote_allowed FROM voters WHERE token_hash = :hash');
-            $voterStmt->execute([':hash' => $tokenHash]);
-            $voterRow = $voterStmt->fetch(PDO::FETCH_ASSOC);
-
-            if (!$voterRow || empty($voterRow['voting_eligible'])) {
-                $this->rollbackExclusiveLock($sqliteManual);
-                throw new ElectionRuleException('Invalid or unrecognised voter access token.');
-            }
-            if (!empty($voterRow['consumed'])) {
-                $this->rollbackExclusiveLock($sqliteManual);
-                throw new ElectionRuleException('Your ballot has already been recorded for this election.');
-            }
-            if (!$pollsOpen && empty($voterRow['early_vote_allowed'])) {
-                $this->rollbackExclusiveLock($sqliteManual);
-                throw new ElectionRuleException('Elections are not currently open. Voting opens on ' . $this->tenant->electionDateLabel());
-            }
-
-            // 3. Atomic single-use consumption
-            $updateSql = $pollsOpen
-                ? 'UPDATE voters SET consumed = 1, consumed_at = :bucket WHERE token_hash = :hash AND consumed = 0 AND voting_eligible = 1'
-                : 'UPDATE voters SET consumed = 1, consumed_at = :bucket WHERE token_hash = :hash AND consumed = 0 AND voting_eligible = 1 AND early_vote_allowed = 1';
-            $updateStmt = $this->db->prepare($updateSql);
-            $updateStmt->execute([':bucket' => $consumedBucket, ':hash' => $tokenHash]);
-
-            if ($updateStmt->rowCount() !== 1) {
-                $this->rollbackExclusiveLock($sqliteManual);
-                throw new ElectionRuleException('Your ballot could not be accepted. Please verify your eligibility and try again.');
-            }
-
-            // 4. Record secret ballot selections decoupled from voter identity (date-only)
-            $voteStmt = $this->db->prepare('
-                INSERT INTO votes (ballot_id, position_id, candidate_name, cast_date)
-                VALUES (:ballot_id, :position_id, :candidate_name, :cast_date)
-            ');
-            foreach ($validatedByPos as $posId => $cands) {
-                foreach ($cands as $candidateName) {
-                    $voteStmt->execute([
-                        ':ballot_id'      => $ballotId,
-                        ':position_id'    => $posId,
-                        ':candidate_name' => $candidateName,
-                        ':cast_date'      => $castDate,
-                    ]);
-                }
-            }
-
-            // 5. Record anonymized aggregate audit entry (no ballot_id, no selection count, date-only)
-            $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :created_at)');
-            $auditStmt->execute([
-                ':action'     => 'BALLOT_CAST',
-                ':details'    => json_encode(['status' => 'recorded']),
-                ':created_at' => $castDate . ' 00:00:00',
-            ]);
-
-            $this->commitExclusiveLock($sqliteManual);
-
-            return [
-                'success'          => true,
-                'ballot_id'        => $ballotId,
-                'timestamp'        => date('Y-m-d H:i:s'),
-                'selections_count' => $totalSelections,
-            ];
-        } catch (\Throwable $e) {
-            $this->rollbackExclusiveLock($sqliteManual);
-            throw $e;
+    /**
+     * Cast an official primary ballot using a server-verified voter token hash (e.g. from signed invite exchange).
+     */
+    public function castBallotForHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null): array {
+        if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
+            throw new ElectionRuleException('Invalid voter session state. Please re-verify your access code.');
         }
+        if ($this->tenant->isSandbox()) {
+            throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
+        }
+
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen);
+    }
+
+    /**
+     * Atomically verify slate, schedule/cutoff under shared tenant lock + exclusive DB write lock,
+     * consume eligibility, and persist secret ballot.
+     */
+    private function commitBallotByHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null): array {
+        $commitFn = function () use ($tokenHash, $selectionsInput, $generalPollsOpen): array {
+            // Re-verify fresh tenant lifecycle AND vetted candidate slate under shared tenant lock
+            $effectiveTenant = $this->tenant;
+            if (!$this->tenant->isDemo && is_file($this->tenant->tenantDir . '/config.json')) {
+                $reloaded = TenantManager::loadTenant($this->tenant->tenantId, $this->tenant->baseUrlPath);
+                if ($reloaded === null) {
+                    throw new ElectionRuleException('This election portal is no longer active.');
+                }
+                if ($reloaded->isSandbox()) {
+                    throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
+                }
+                $effectiveTenant = $reloaded;
+            }
+
+            if ($effectiveTenant->hasAmbiguousCandidateNames()) {
+                throw new ElectionRuleException(
+                    'Official voting cannot proceed because one or more positions contain duplicate candidate display names. The Returning Officer must reconcile candidate names first.'
+                );
+            }
+            if (!$effectiveTenant->hasPopulatedCandidates()) {
+                $pendingPos = implode(', ', $effectiveTenant->positionsPendingCandidates());
+                throw new ElectionRuleException(
+                    'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
+                );
+            }
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $effectiveTenant->positions, false);
+            $validatedByPos = $valRes['validated'];
+            $totalSelections = $valRes['total_selections'];
+            $ballotId = $effectiveTenant->shortCode . '-' . strtoupper(bin2hex(random_bytes(8)));
+
+            $sqliteManual = $this->beginExclusiveLock();
+            try {
+                // Capture a single authoritative instant AFTER acquiring the write lock
+                $nowTs = time();
+                $consumedBucket = date('Y-m-d H:00:00', $nowTs);
+                $castDate = date('Y-m-d', $nowTs);
+
+                // 1. Re-verify closure state under lock
+                $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+                if ($closedVal !== '0') {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Voting for this election has formally closed.');
+                }
+
+                // 1b. Block official voting while an active live tenant is still in editable Review Mode
+                if (!$effectiveTenant->isDemo && !$effectiveTenant->isSandbox() && $effectiveTenant->isDesignEditable($nowTs)) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('This portal is still in editable Review Mode. Finalize the portal design before official voting opens, or rehearse using the Practice Ballot.');
+                }
+
+                // 1c. Re-verify voting window expiration & schedule under lock using the single captured instant
+                if ($generalPollsOpen === null && $effectiveTenant->isVotingWindowExpired($nowTs)) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('The scheduled voting window for this election closed on ' . $effectiveTenant->pollsCloseLabel() . '.');
+                }
+                $pollsOpen = $generalPollsOpen ?? $effectiveTenant->isPollsOpenBySchedule(false, $nowTs);
+
+                // 1d. Block unfinalized early voting before scheduled polls open even after editDeadlineAt passes
+                if (
+                    !$pollsOpen
+                    && !$effectiveTenant->isDemo
+                    && !$effectiveTenant->isSandbox()
+                    && !$effectiveTenant->isDesignFinalized()
+                    && $effectiveTenant->pollsStatusOverride !== 'open'
+                ) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Early voting is not available while the portal design remains unfinalized in Review Mode.');
+                }
+
+                // 2. Re-verify voter existence, eligibility, consumption, and early-vote status under lock
+                $voterStmt = $this->db->prepare('SELECT id, voting_eligible, consumed, early_vote_allowed FROM voters WHERE token_hash = :hash');
+                $voterStmt->execute([':hash' => $tokenHash]);
+                $voterRow = $voterStmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$voterRow || empty($voterRow['voting_eligible'])) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Invalid or unrecognised voter access token.');
+                }
+                if (!empty($voterRow['consumed'])) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Your ballot has already been recorded for this election.');
+                }
+                if (!$pollsOpen && (!$effectiveTenant->allowEarlyVoting || empty($voterRow['early_vote_allowed']))) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Elections are not currently open. Voting opens on ' . $effectiveTenant->electionDateLabel());
+                }
+
+                // 3. Atomic single-use consumption
+                $updateSql = $pollsOpen
+                    ? 'UPDATE voters SET consumed = 1, consumed_at = :bucket WHERE token_hash = :hash AND consumed = 0 AND voting_eligible = 1'
+                    : 'UPDATE voters SET consumed = 1, consumed_at = :bucket WHERE token_hash = :hash AND consumed = 0 AND voting_eligible = 1 AND early_vote_allowed = 1';
+                $updateStmt = $this->db->prepare($updateSql);
+                $updateStmt->execute([':bucket' => $consumedBucket, ':hash' => $tokenHash]);
+
+                if ($updateStmt->rowCount() !== 1) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Your ballot could not be accepted. Please verify your eligibility and try again.');
+                }
+
+                // 4. Persist anonymous ballot header (accounts for all-abstention ballots too) + secret selections
+                $headerStmt = $this->db->prepare('INSERT INTO ballots (ballot_id, cast_date) VALUES (:ballot_id, :cast_date)');
+                $headerStmt->execute([
+                    ':ballot_id' => $ballotId,
+                    ':cast_date' => $castDate,
+                ]);
+
+                $voteStmt = $this->db->prepare('
+                    INSERT INTO votes (ballot_id, position_id, candidate_name, cast_date)
+                    VALUES (:ballot_id, :position_id, :candidate_name, :cast_date)
+                ');
+                foreach ($validatedByPos as $posId => $cands) {
+                    foreach ($cands as $candidateName) {
+                        $voteStmt->execute([
+                            ':ballot_id'      => $ballotId,
+                            ':position_id'    => $posId,
+                            ':candidate_name' => $candidateName,
+                            ':cast_date'      => $castDate,
+                        ]);
+                    }
+                }
+
+                // 5. Record anonymized aggregate audit entry (no ballot_id, no selection count, date-only)
+                $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :created_at)');
+                $auditStmt->execute([
+                    ':action'     => 'BALLOT_CAST',
+                    ':details'    => json_encode(['status' => 'recorded']),
+                    ':created_at' => $castDate . ' 00:00:00',
+                ]);
+
+                $this->commitExclusiveLock($sqliteManual);
+
+                return [
+                    'success'          => true,
+                    'ballot_id'        => $ballotId,
+                    'timestamp'        => date('Y-m-d H:i:s', $nowTs),
+                    'selections_count' => $totalSelections,
+                ];
+            } catch (\Throwable $e) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                throw $e;
+            }
+        };
+
+        if (!$this->tenant->isDemo) {
+            return TenantManager::withTenantSharedLock($this->tenant->tenantId, $commitFn);
+        }
+        return $commitFn();
+    }
+
+    /**
+     * Returns true iff any official primary or run-off ballot has been cast in this tenant database.
+     */
+    public function hasOfficialBallots(): bool {
+        try {
+            if ((int)$this->db->query('SELECT COUNT(*) FROM voters WHERE consumed = 1')->fetchColumn() > 0) {
+                return true;
+            }
+            if ((int)$this->db->query('SELECT COUNT(*) FROM ballots')->fetchColumn() > 0) {
+                return true;
+            }
+            if ((int)$this->db->query('SELECT COUNT(*) FROM votes')->fetchColumn() > 0) {
+                return true;
+            }
+            if ((int)$this->db->query('SELECT COUNT(*) FROM runoff_ballot_consumption')->fetchColumn() > 0) {
+                return true;
+            }
+            if ((int)$this->db->query('SELECT COUNT(*) FROM runoff_votes')->fetchColumn() > 0) {
+                return true;
+            }
+        } catch (\Throwable $e) {
+            return true; // Fail safe (assume ballots may exist if DB read fails)
+        }
+        return false;
+    }
+
+    /**
+     * Mint a signed invitation token (carries voter_id + token_hash inside HMAC envelope, never raw voting code).
+     */
+    public function mintSignedInviteToken(int $voterId, string $tokenHash): string {
+        $now = time();
+        $ttl = 86400 * 30;
+        if ($this->tenant->pollsCloseTimestamp !== null && $this->tenant->pollsCloseTimestamp > $now) {
+            $ttl = min(86400 * 45, max(3600, ($this->tenant->pollsCloseTimestamp - $now) + 86400));
+        }
+        return ee_sign_stateless_proof(
+            $this->tenant->appSecret,
+            $this->tenant->sessionKey(),
+            'voter_invite',
+            ['vid' => $voterId, 'th' => $tokenHash],
+            $ttl
+        );
+    }
+
+    /**
+     * Verify a signed invitation token and return the accredited voter row.
+     */
+    public function verifySignedInviteToken(string $invite): ?array {
+        $payload = ee_verify_stateless_proof(
+            $this->tenant->appSecret,
+            $this->tenant->sessionKey(),
+            $invite,
+            'voter_invite'
+        );
+        if (!is_array($payload)) {
+            return null;
+        }
+        $vid = isset($payload['vid']) && is_numeric($payload['vid']) ? (int)$payload['vid'] : 0;
+        $th = isset($payload['th']) && is_string($payload['th']) ? trim($payload['th']) : '';
+        if ($vid <= 0 || !preg_match('/^[0-9a-f]{64}$/', $th)) {
+            return null;
+        }
+        return $this->verifyVoterByIdAndHash($vid, $th);
+    }
+
+    /**
+     * Look up an eligible voter directly by server-verified (voter_id, token_hash) pair.
+     */
+    public function verifyVoterByIdAndHash(int $voterId, string $tokenHash): ?array {
+        if ($voterId <= 0 || !preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
+            return null;
+        }
+        $stmt = $this->db->prepare('
+            SELECT id, token_hash, member_name, member_group, voting_eligible, consumed, consumed_at, attendance_status, early_vote_allowed
+            FROM voters
+            WHERE id = :id AND token_hash = :hash AND voting_eligible = 1
+            LIMIT 1
+        ');
+        $stmt->execute([':id' => $voterId, ':hash' => $tokenHash]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    /**
+     * Look up an eligible voter directly by server-verified token_hash (from authenticated session).
+     */
+    public function verifyVoterByHash(string $tokenHash): ?array {
+        if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
+            return null;
+        }
+        $stmt = $this->db->prepare('
+            SELECT id, token_hash, member_name, member_group, voting_eligible, consumed, consumed_at, attendance_status, early_vote_allowed
+            FROM voters
+            WHERE token_hash = :hash AND voting_eligible = 1
+            LIMIT 1
+        ');
+        $stmt->execute([':hash' => $tokenHash]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
     }
 
     /**
@@ -644,8 +852,15 @@ class VoteEngine {
         foreach ($this->tenant->positions as $pos) {
             $posId = $pos['id'];
             $tallies = [];
+            $seenNames = [];
             foreach ($pos['candidates'] as $cand) {
                 $name = $cand['name'];
+                // Deduplicate strictly by exact candidate_name (matching SQLite GROUP BY) so identical duplicates
+                // never double-count while case-variant legacy names (e.g. "Alex" vs "ALEX") retain all stored votes.
+                if (isset($seenNames[$name])) {
+                    continue;
+                }
+                $seenNames[$name] = true;
                 $count = $tallyMap[$posId][$name] ?? 0;
                 $tallies[] = [
                     'name'    => $name,
@@ -658,21 +873,23 @@ class VoteEngine {
             $classified = self::classifyCutoffSeats($tallies, (int)$pos['seats']);
 
             $positionResults[$posId] = [
-                'id'            => $posId,
-                'title'         => $pos['title'],
-                'seats'         => (int)$pos['seats'],
-                'minSelections' => (int)$pos['minSelections'],
-                'maxSelections' => (int)$pos['maxSelections'],
-                'tallies'       => $tallies,
-                'classified'    => $classified,
+                'id'                  => $posId,
+                'title'               => $pos['title'],
+                'seats'               => (int)$pos['seats'],
+                'minSelections'       => (int)$pos['minSelections'],
+                'maxSelections'       => (int)$pos['maxSelections'],
+                'has_ambiguous_names' => !empty($this->tenant->ambiguousPositions[$posId]),
+                'tallies'             => $tallies,
+                'classified'          => $classified,
             ];
         }
 
         $ballotsStmt = $this->db->query('
-            SELECT ballot_id, cast_date, COUNT(*) AS selections_count
-            FROM votes
-            GROUP BY ballot_id, cast_date
-            ORDER BY ballot_id DESC
+            SELECT b.ballot_id, b.cast_date, COUNT(v.ballot_id) AS selections_count
+            FROM ballots b
+            LEFT JOIN votes v ON v.ballot_id = b.ballot_id
+            GROUP BY b.ballot_id, b.cast_date
+            ORDER BY b.ballot_id DESC
             LIMIT 50
         ');
         $recentBallots = $ballotsStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -729,6 +946,11 @@ class VoteEngine {
                 ':device_type'  => $deviceType,
                 ':user_agent'   => mb_substr($ua, 0, 255),
             ]);
+
+            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry
+            $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
+            $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
+            $delOld->execute([':cutoff' => $ageCutoff]);
 
             $count = (int)$this->db->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
             if ($count > self::MAX_PAGE_VISITS) {
@@ -803,7 +1025,13 @@ class VoteEngine {
         if (!in_array($status, $allowed, true)) {
             throw new \InvalidArgumentException("Invalid attendance status: {$status}");
         }
+        $sqliteManual = $this->beginExclusiveLock();
         try {
+            $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+            if ($closedVal === '1') {
+                $this->rollbackExclusiveLock($sqliteManual);
+                throw new ElectionRuleException('Meeting attendance cannot be modified after polls have formally closed.');
+            }
             $now = date('Y-m-d H:i:s');
             $proxyHolder = ($status === 'Proxy') ? trim((string)$proxyHolder) : null;
             $checkedIn = ($status === 'Present') ? 1 : 0;
@@ -815,7 +1043,7 @@ class VoteEngine {
                     checked_in_at = CASE WHEN :checked_in2 = 1 AND checked_in_at IS NULL THEN :now ELSE checked_in_at END
                 WHERE id = :id
             ");
-            return $stmt->execute([
+            $ok = $stmt->execute([
                 ':status'      => $status,
                 ':proxy'       => $proxyHolder,
                 ':checked_in'  => $checkedIn,
@@ -823,7 +1051,14 @@ class VoteEngine {
                 ':now'         => $now,
                 ':id'          => $voterId,
             ]);
+            $updated = $ok && $stmt->rowCount() > 0;
+            $this->commitExclusiveLock($sqliteManual);
+            return $updated;
         } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            if ($e instanceof ElectionRuleException || $e instanceof \InvalidArgumentException) {
+                throw $e;
+            }
             return false;
         }
     }
@@ -844,9 +1079,20 @@ class VoteEngine {
         $turnoutPct = $totalVoters > 0 ? round(($ballotsCast / $totalVoters) * 100, 1) : 0.0;
 
         $isAgm = $this->tenant->isAgmMode();
-        $quorumCount = $isAgm ? $deliberativeCount : $ballotsCast;
-        $isQuorumMet = !$this->tenant->quorumEnabled || ($totalVoters > 0 && (
-            $isAgm ? ($deliberativeCount >= $requiredCount || $ballotsCast >= $requiredCount) : ($ballotsCast >= $requiredCount)
+        $verifiedQuorum = $isAgm ? $this->getVerifiedMeetingQuorum($requiredCount) : null;
+        $quorumCount = $isAgm ? max($deliberativeCount, $ballotsCast) : $ballotsCast;
+        $quorumBasis = $isAgm ? 'Deliberative attendance / ballots cast' : 'Ballots cast';
+        if ($verifiedQuorum !== null) {
+            $verCount = (int)($verifiedQuorum['total_count'] ?? 0);
+            if ($verCount > $quorumCount) {
+                $quorumCount = $verCount;
+            }
+            $quorumBasis = 'Verified meeting quorum';
+        }
+        $isQuorumMet = !$this->tenant->quorumEnabled || ($totalVoters > 0 && $requiredCount > 0 && (
+            $isAgm
+                ? ($deliberativeCount >= $requiredCount || $ballotsCast >= $requiredCount || $verifiedQuorum !== null)
+                : ($ballotsCast >= $requiredCount)
         ));
 
         $roster = $this->db->query('
@@ -864,11 +1110,14 @@ class VoteEngine {
             'threshold_pct'      => $this->tenant->quorumThresholdPercent,
             'required_count'     => $requiredCount,
             'quorum_count'       => $quorumCount,
+            'quorum_basis'       => $quorumBasis,
+            'verified_quorum'    => $verifiedQuorum,
             'present_live_count' => $presentCount,
             'proxy_count'        => $proxyCount,
             'deliberative_count' => $deliberativeCount,
             'deliberative_pct'   => $deliberativePct,
             'is_quorum_met'      => $isQuorumMet,
+            'quorum_satisfied'   => $isQuorumMet,
             'apology_count'      => $apologyCount,
             'pending_count'      => $pendingCount,
             'ballots_cast'       => $ballotsCast,
@@ -981,13 +1230,42 @@ class VoteEngine {
             }
 
             $placeholders = implode(',', array_fill(0, count($validHashes), '?'));
-            if ($allowForceDeleteInReview && $this->tenant->isDesignEditable()) {
-                $delStmt = $this->db->prepare("DELETE FROM voters WHERE token_hash NOT IN ({$placeholders})");
-            } else {
-                $delStmt = $this->db->prepare("DELETE FROM voters WHERE consumed = 0 AND token_hash NOT IN ({$placeholders})");
-            }
+            // Capture voter IDs about to be removed so nominations/decisions can be reconciled atomically
+            $delIdsStmt = $this->db->prepare("SELECT id FROM voters WHERE consumed = 0 AND token_hash NOT IN ({$placeholders})");
+            $delIdsStmt->execute($validHashes);
+            $removedIds = array_map('intval', $delIdsStmt->fetchAll(PDO::FETCH_COLUMN) ?: []);
+
+            // NEVER delete voters who have already consumed an official ballot
+            $delStmt = $this->db->prepare("DELETE FROM voters WHERE consumed = 0 AND token_hash NOT IN ({$placeholders})");
             $delStmt->execute($validHashes);
             $removed = $delStmt->rowCount();
+
+            if (!empty($removedIds)) {
+                $idPlaceholders = implode(',', array_fill(0, count($removedIds), '?'));
+                $hasNomTable = false;
+                if ($this->tenant->dbType === 'sqlite') {
+                    $hasNomTable = (bool)$this->db->query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nominations'")->fetchColumn();
+                } else {
+                    $tblRes = $this->db->query("SHOW TABLES LIKE 'nominations'");
+                    $hasNomTable = ($tblRes !== false && $tblRes->fetchColumn() !== false);
+                }
+                if ($hasNomTable) {
+                    // Purge nominations cast by or for removed voters, plus their decisions (propagate any DB error so sync rolls back cleanly)
+                    $this->db->prepare("DELETE FROM nominations WHERE nominator_voter_id IN ({$idPlaceholders}) OR nominee_voter_id IN ({$idPlaceholders})")
+                        ->execute(array_merge($removedIds, $removedIds));
+                    $this->db->prepare("DELETE FROM nomination_decisions WHERE nominee_voter_id IN ({$idPlaceholders})")
+                        ->execute($removedIds);
+                    // Invalidate any accepted decision whose last valid supporting nomination was removed
+                    $this->db->exec("
+                        DELETE FROM nomination_decisions
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM nominations n
+                            WHERE n.position_id = nomination_decisions.position_id
+                              AND n.nominee_voter_id = nomination_decisions.nominee_voter_id
+                        )
+                    ");
+                }
+            }
 
             $totalAfter = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
 
@@ -1007,47 +1285,61 @@ class VoteEngine {
     }
 
     public function setEarlyVoteAllowed(int $voterId, bool $allowed): bool {
-        if ($voterId <= 0 || !$this->tenant->allowEarlyVoting) {
+        if ($voterId <= 0) {
             return false;
         }
-        $sqliteManual = $this->beginExclusiveLock();
-        try {
-            $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
-            if ($closedVal !== '0') {
-                $this->rollbackExclusiveLock($sqliteManual);
+        $doToggle = function () use ($voterId, $allowed): bool {
+            // Reload fresh TenantConfig inside lock so a concurrent disable of allowEarlyVoting blocks stale grants
+            $effectiveTenant = (!$this->tenant->isDemo && is_file($this->tenant->tenantDir . '/config.json'))
+                ? (TenantManager::loadTenant($this->tenant->tenantId, $this->tenant->baseUrlPath) ?? $this->tenant)
+                : $this->tenant;
+            if ($allowed && !$effectiveTenant->allowEarlyVoting) {
                 return false;
             }
-            if ($allowed) {
-                if ($this->tenant->isAgmMode()) {
-                    $stmt = $this->db->prepare("
-                        UPDATE voters
-                        SET early_vote_allowed = 1,
-                            attendance_status = CASE WHEN attendance_status IS NULL OR attendance_status = '' OR attendance_status = 'Pending' THEN 'Apology' ELSE attendance_status END
-                        WHERE id = :id AND consumed = 0
-                    ");
-                } else {
-                    $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 1 WHERE id = :id AND consumed = 0');
+            $sqliteManual = $this->beginExclusiveLock();
+            try {
+                $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+                if ($closedVal !== '0') {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    return false;
                 }
-            } else {
-                $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 0 WHERE id = :id AND consumed = 0');
-            }
-            $stmt->execute([':id' => $voterId]);
-            if ($stmt->rowCount() < 1) {
+                if ($allowed) {
+                    if ($effectiveTenant->isAgmMode()) {
+                        $stmt = $this->db->prepare("
+                            UPDATE voters
+                            SET early_vote_allowed = 1,
+                                attendance_status = CASE WHEN attendance_status IS NULL OR attendance_status = '' OR attendance_status = 'Pending' THEN 'Apology' ELSE attendance_status END
+                            WHERE id = :id AND consumed = 0
+                        ");
+                    } else {
+                        $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 1 WHERE id = :id AND consumed = 0');
+                    }
+                } else {
+                    $stmt = $this->db->prepare('UPDATE voters SET early_vote_allowed = 0 WHERE id = :id AND consumed = 0');
+                }
+                $stmt->execute([':id' => $voterId]);
+                if ($stmt->rowCount() < 1) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    return false;
+                }
+                $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                $auditStmt->execute([
+                    ':action'  => $allowed ? 'EARLY_VOTE_GRANTED' : 'EARLY_VOTE_REVOKED',
+                    ':details' => json_encode(['voter_id' => $voterId, 'early_vote_allowed' => $allowed ? 1 : 0]),
+                    ':at'      => date('Y-m-d H:i:s'),
+                ]);
+                $this->commitExclusiveLock($sqliteManual);
+                return true;
+            } catch (\Throwable $e) {
                 $this->rollbackExclusiveLock($sqliteManual);
                 return false;
             }
-            $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
-            $auditStmt->execute([
-                ':action'  => $allowed ? 'EARLY_VOTE_GRANTED' : 'EARLY_VOTE_REVOKED',
-                ':details' => json_encode(['voter_id' => $voterId, 'early_vote_allowed' => $allowed ? 1 : 0]),
-                ':at'      => date('Y-m-d H:i:s'),
-            ]);
-            $this->commitExclusiveLock($sqliteManual);
-            return true;
-        } catch (\Throwable $e) {
-            $this->rollbackExclusiveLock($sqliteManual);
-            return false;
+        };
+
+        if (!$this->tenant->isDemo) {
+            return (bool)TenantManager::withTenantSharedLock($this->tenant->tenantId, $doToggle);
         }
+        return $doToggle();
     }
 
     public function isPollsClosed(): bool {
@@ -1101,49 +1393,96 @@ class VoteEngine {
         return $this->tenant->publicReportMode;
     }
 
-    public function setResultsPublished(bool $published, ?string $publicMode = null): bool {
-        if ($published && !$this->isPollsFormallyClosed()) {
-            throw new ElectionRuleException('Results cannot be published to members until polls are formally closed.');
-        }
-        $now = date('Y-m-d H:i:s');
-        $val = $published ? '1' : '0';
-        $exists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'results_published'")->fetchColumn();
-        if ($exists) {
-            $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'results_published'");
-        } else {
-            $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('results_published', :val, :at)");
-        }
-        $stmt->execute([':val' => $val, ':at' => $now]);
-
-        $effectiveMode = $this->getPublicReportMode();
-        if ($publicMode !== null && in_array($publicMode, TenantConfig::PUBLIC_REPORT_MODES, true)) {
-            $effectiveMode = $publicMode;
-            $mExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'public_report_mode'")->fetchColumn();
-            if ($mExists) {
-                $mStmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'public_report_mode'");
-            } else {
-                $mStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('public_report_mode', :val, :at)");
+    /**
+     * Atomically read formal poll closure, publication status, and public visibility mode in one snapshot.
+     * Fails closed (unpublished, winners_only) if the policy cannot be read.
+     *
+     * @return array{polls_closed: bool, results_published: bool, public_report_mode: string, ok: bool}
+     */
+    public function getPublicationSnapshot(): array {
+        try {
+            $rows = $this->db->query("
+                SELECT setting_key, setting_value
+                FROM election_settings
+                WHERE setting_key IN ('polls_closed', 'results_published', 'public_report_mode')
+            ")->fetchAll(PDO::FETCH_KEY_PAIR);
+            if (!is_array($rows)) {
+                return ['polls_closed' => false, 'results_published' => false, 'public_report_mode' => 'winners_only', 'ok' => false];
             }
-            $mStmt->execute([':val' => $effectiveMode, ':at' => $now]);
+            $closed = (($rows['polls_closed'] ?? '') === '1');
+            $published = $closed && (($rows['results_published'] ?? '') === '1');
+            $rawMode = isset($rows['public_report_mode']) && is_string($rows['public_report_mode']) ? $rows['public_report_mode'] : '';
+            $mode = in_array($rawMode, TenantConfig::PUBLIC_REPORT_MODES, true) ? $rawMode : $this->tenant->publicReportMode;
+            return [
+                'polls_closed'       => $closed,
+                'results_published'  => $published,
+                'public_report_mode' => $mode,
+                'ok'                 => true,
+            ];
+        } catch (\Throwable $e) {
+            return ['polls_closed' => false, 'results_published' => false, 'public_report_mode' => 'winners_only', 'ok' => false];
         }
+    }
 
-        $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
-        $auditStmt->execute([
-            ':action'  => $published ? 'RESULTS_PUBLISHED' : 'RESULTS_UNPUBLISHED',
-            ':details' => json_encode(['results_published' => $published, 'public_report_mode' => $effectiveMode]),
-            ':at'      => $now,
-        ]);
-        return true;
+    public function setResultsPublished(bool $published, ?string $publicMode = null): bool {
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+            if ($published && $closedVal !== '1') {
+                $this->rollbackExclusiveLock($sqliteManual);
+                throw new ElectionRuleException('Results cannot be published to members until polls are formally closed.');
+            }
+            $now = date('Y-m-d H:i:s');
+            $val = $published ? '1' : '0';
+
+            // Always update public_report_mode BEFORE flipping results_published=1 inside the same transaction
+            $effectiveMode = $this->getPublicReportMode();
+            if ($publicMode !== null && in_array($publicMode, TenantConfig::PUBLIC_REPORT_MODES, true)) {
+                $effectiveMode = $publicMode;
+                $mExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'public_report_mode'")->fetchColumn();
+                if ($mExists) {
+                    $mStmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'public_report_mode'");
+                } else {
+                    $mStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('public_report_mode', :val, :at)");
+                }
+                $mStmt->execute([':val' => $effectiveMode, ':at' => $now]);
+            }
+
+            $exists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'results_published'")->fetchColumn();
+            if ($exists) {
+                $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'results_published'");
+            } else {
+                $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('results_published', :val, :at)");
+            }
+            $stmt->execute([':val' => $val, ':at' => $now]);
+
+            $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+            $auditStmt->execute([
+                ':action'  => $published ? 'RESULTS_PUBLISHED' : 'RESULTS_UNPUBLISHED',
+                ':details' => json_encode(['results_published' => $published, 'public_report_mode' => $effectiveMode]),
+                ':at'      => $now,
+            ]);
+
+            $this->commitExclusiveLock($sqliteManual);
+            return true;
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
     }
 
     /**
      * Return chronological operational audit log entries (strictly anonymized; zero voter-to-ballot linkage).
+     * Pass $limit = null (or <= 0) for the complete unbounded ledger.
      *
      * @return array<int, array{id: int, action: string, details: string, created_at: string}>
      */
-    public function getAuditLogEntries(int $limit = 400): array {
-        $limit = max(1, min(1000, $limit));
+    public function getAuditLogEntries(?int $limit = null): array {
         try {
+            if ($limit === null || $limit <= 0) {
+                return $this->db->query('SELECT id, action, details, created_at FROM audit_log ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
+            $limit = max(1, min(10000, $limit));
             $stmt = $this->db->prepare('SELECT id, action, details, created_at FROM audit_log ORDER BY id ASC LIMIT :lim');
             $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
             $stmt->execute();
@@ -1153,22 +1492,71 @@ class VoteEngine {
         }
     }
 
+    public function getAuditLogTotalCount(): int {
+        try {
+            return (int)$this->db->query('SELECT COUNT(*) FROM audit_log')->fetchColumn();
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Execute a read-only callback inside a single consistent SQLite read snapshot transaction
+     * so publication gates and report tallies always observe the exact same database state.
+     */
+    public function runInReadSnapshot(callable $callback): mixed {
+        $driver = $this->db->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $started = false;
+        if ($driver === 'sqlite') {
+            $this->db->exec('BEGIN DEFERRED');
+            $started = true;
+        } elseif (!$this->db->inTransaction()) {
+            $this->db->beginTransaction();
+            $started = true;
+        }
+        try {
+            $result = $callback();
+            if ($started) {
+                if ($driver === 'sqlite') {
+                    $this->db->exec('COMMIT');
+                } elseif ($this->db->inTransaction()) {
+                    $this->db->commit();
+                }
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            if ($started) {
+                try {
+                    if ($driver === 'sqlite') {
+                        $this->db->exec('ROLLBACK');
+                    } elseif ($this->db->inTransaction()) {
+                        $this->db->rollBack();
+                    }
+                } catch (\Throwable $ignored) {
+                }
+            }
+            throw $e;
+        }
+    }
+
     /**
      * Return aggregate email dispatch statistics (zero PII / zero recipient addresses or access codes).
      *
-     * @return array{total: int, sent: int, simulated: int, failed: int, first_at: string, last_at: string}
+     * @return array{total: int, sent: int, simulated: int, in_flight: int, failed: int, first_at: string, last_at: string}
      */
     public function getDispatchSummaryStats(): array {
-        $empty = ['total' => 0, 'sent' => 0, 'simulated' => 0, 'failed' => 0, 'first_at' => '', 'last_at' => ''];
+        $empty = ['total' => 0, 'sent' => 0, 'simulated' => 0, 'in_flight' => 0, 'failed' => 0, 'first_at' => '', 'last_at' => ''];
         try {
+            $this->ensureDispatchLogTable();
             $row = $this->db->query("
                 SELECT
                     COUNT(*) AS total,
                     SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt,
                     SUM(CASE WHEN status = 'simulated' THEN 1 ELSE 0 END) AS sim_cnt,
-                    SUM(CASE WHEN status NOT IN ('sent', 'simulated') THEN 1 ELSE 0 END) AS fail_cnt,
-                    MIN(created_at) AS first_at,
-                    MAX(created_at) AS last_at
+                    SUM(CASE WHEN status = 'sending' THEN 1 ELSE 0 END) AS in_flight_cnt,
+                    SUM(CASE WHEN status NOT IN ('sent', 'simulated', 'sending') THEN 1 ELSE 0 END) AS fail_cnt,
+                    MIN(dispatched_at) AS first_at,
+                    MAX(dispatched_at) AS last_at
                 FROM dispatch_log
             ")->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
@@ -1178,6 +1566,7 @@ class VoteEngine {
                 'total'     => (int)($row['total'] ?? 0),
                 'sent'      => (int)($row['sent_cnt'] ?? 0),
                 'simulated' => (int)($row['sim_cnt'] ?? 0),
+                'in_flight' => (int)($row['in_flight_cnt'] ?? 0),
                 'failed'    => (int)($row['fail_cnt'] ?? 0),
                 'first_at'  => (string)($row['first_at'] ?? ''),
                 'last_at'   => (string)($row['last_at'] ?? ''),
@@ -1189,15 +1578,18 @@ class VoteEngine {
 
     /**
      * Return aggregate ballot receipt integrity statistics (date-only buckets, zero voter identity linkage).
+     * Includes all-abstention ballots persisted in the ballots header table.
      *
      * @return array{distinct_ballots: int, total_vote_rows: int, distinct_cast_dates: array<int, string>}
      */
     public function getBallotIntegrityStats(): array {
         try {
+            $ballotCount = (int)$this->db->query('SELECT COUNT(*) FROM ballots')->fetchColumn();
             $row = $this->db->query('SELECT COUNT(DISTINCT ballot_id) AS b_cnt, COUNT(*) AS r_cnt FROM votes')->fetch(PDO::FETCH_ASSOC);
-            $dates = $this->db->query('SELECT DISTINCT cast_date FROM votes ORDER BY cast_date ASC')->fetchAll(PDO::FETCH_COLUMN) ?: [];
+            $distinctBallots = max($ballotCount, (int)($row['b_cnt'] ?? 0));
+            $dates = $this->db->query('SELECT DISTINCT cast_date FROM ballots UNION SELECT DISTINCT cast_date FROM votes ORDER BY 1 ASC')->fetchAll(PDO::FETCH_COLUMN) ?: [];
             return [
-                'distinct_ballots'    => (int)($row['b_cnt'] ?? 0),
+                'distinct_ballots'    => $distinctBallots,
                 'total_vote_rows'     => (int)($row['r_cnt'] ?? 0),
                 'distinct_cast_dates' => array_values(array_map('strval', $dates)),
             ];
@@ -1220,85 +1612,180 @@ class VoteEngine {
         return null;
     }
 
+    /**
+     * Return the immutable quorum record captured inside the poll-closure transaction, if present.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function getCertifiedQuorumSnapshot(): ?array {
+        try {
+            $raw = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'")->fetchColumn();
+            if (!is_string($raw) || trim($raw) === '') {
+                return null;
+            }
+            $decoded = json_decode($raw, true);
+            return is_array($decoded) ? $decoded : null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
     public function setPollsClosed(bool $closed, bool $enforceGuards = true, bool $bypassGuards = false): bool {
         $isProdStrict = (!$this->tenant->isDemo && EE_APP_ENV === 'production' && !defined('EE_TESTING'));
         if (!$closed && $isProdStrict) {
             throw new ElectionRuleException('Production poll closure is final and cannot be reopened.');
         }
 
-        $sqliteManual = $this->beginExclusiveLock();
-        try {
-            $verifiedQuorum = null;
-            if ($closed && $enforceGuards && !$bypassGuards && !$this->tenant->isDemo) {
-                if ($this->tenant->tallyRevealDelaySeconds > 0 && time() < $this->tenant->tallyRevealTimestamp) {
-                    throw new ElectionRuleException(
-                        'Polls cannot be closed before ' . $this->tenant->tallyRevealLabel() . '.'
-                    );
-                }
-                if ($this->tenant->quorumEnabled) {
-                    $totalVoters = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
-                    $requiredCount = $this->tenant->quorumRequired($totalVoters);
-                    $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
-                    if ($this->tenant->isStandaloneMode()) {
-                        $quorumSatisfied = ($requiredCount > 0) && ($ballotsCast >= $requiredCount);
-                        if (!$quorumSatisfied) {
-                            throw new ElectionRuleException(sprintf(
-                                'Polls cannot be closed until turnout quorum is met (%d of %d ballots cast).',
-                                $ballotsCast,
-                                $requiredCount
-                            ));
-                        }
-                    } else {
-                        $deliberativeCount = (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND attendance_status IN ('Present', 'Proxy')")->fetchColumn();
-                        $verifiedQuorum = $this->getVerifiedMeetingQuorum($requiredCount);
-                        $quorumSatisfied = ($requiredCount > 0) && (
-                            $ballotsCast >= $requiredCount ||
-                            $deliberativeCount >= $requiredCount ||
-                            $verifiedQuorum !== null
+        $doUpdate = function () use ($closed, $enforceGuards, $bypassGuards): bool {
+            // Reload fresh TenantConfig inside the tenant lock so guards never evaluate superseded quorum/tally rules
+            $effectiveTenant = (!$this->tenant->isDemo)
+                ? (TenantManager::loadTenant($this->tenant->tenantId) ?? $this->tenant)
+                : $this->tenant;
+
+            $sqliteManual = $this->beginExclusiveLock();
+            try {
+                $verifiedQuorum = null;
+                if ($closed && $enforceGuards && !$bypassGuards && !$effectiveTenant->isDemo) {
+                    if ($effectiveTenant->tallyRevealDelaySeconds > 0 && time() < $effectiveTenant->tallyRevealTimestamp) {
+                        throw new ElectionRuleException(
+                            'Polls cannot be closed before ' . $effectiveTenant->tallyRevealLabel() . '.'
                         );
-                        if (!$quorumSatisfied) {
-                            throw new ElectionRuleException(sprintf(
-                                'Polls cannot be closed until quorum is met (%d of %d ballots cast; %d of %d deliberative attendance).',
-                                $ballotsCast,
-                                $requiredCount,
-                                $deliberativeCount,
-                                $requiredCount
-                            ));
+                    }
+                    if ($effectiveTenant->quorumEnabled) {
+                        $totalVoters = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
+                        $requiredCount = $effectiveTenant->quorumRequired($totalVoters);
+                        $ballotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
+                        if ($effectiveTenant->isStandaloneMode()) {
+                            $quorumSatisfied = ($requiredCount > 0) && ($ballotsCast >= $requiredCount);
+                            if (!$quorumSatisfied) {
+                                throw new ElectionRuleException(sprintf(
+                                    'Polls cannot be closed until turnout quorum is met (%d of %d ballots cast).',
+                                    $ballotsCast,
+                                    $requiredCount
+                                ));
+                            }
+                        } else {
+                            $deliberativeCount = (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND attendance_status IN ('Present', 'Proxy')")->fetchColumn();
+                            $q = $effectiveTenant->verifiedMeetingQuorum;
+                            if (is_array($q) && !empty($q['quorum_met'])) {
+                                $effReq = max($requiredCount, (int)($q['quorum_required'] ?? 0));
+                                if ($effReq > 0 && (int)($q['total_count'] ?? 0) >= $effReq) {
+                                    $verifiedQuorum = $q;
+                                }
+                            }
+                            $quorumSatisfied = ($requiredCount > 0) && (
+                                $ballotsCast >= $requiredCount ||
+                                $deliberativeCount >= $requiredCount ||
+                                $verifiedQuorum !== null
+                            );
+                            if (!$quorumSatisfied) {
+                                throw new ElectionRuleException(sprintf(
+                                    'Polls cannot be closed until quorum is met (%d of %d ballots cast; %d of %d deliberative attendance).',
+                                    $ballotsCast,
+                                    $requiredCount,
+                                    $deliberativeCount,
+                                    $requiredCount
+                                ));
+                            }
                         }
                     }
                 }
-            }
 
-            $val = $closed ? '1' : '0';
-            $now = date('Y-m-d H:i:s');
-            $exists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
-            if ($exists) {
-                $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'polls_closed'");
-            } else {
-                $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', :val, :at)");
-            }
-            $stmt->execute([':val' => $val, ':at' => $now]);
-            if (!$closed) {
-                $unpub = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
-                $unpub->execute([':at' => $now]);
-            }
+                $val = $closed ? '1' : '0';
+                $now = date('Y-m-d H:i:s');
 
-            $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
-            $auditStmt->execute([
-                ':action'  => $closed ? 'POLLS_CLOSED' : 'POLLS_REOPENED',
-                ':details' => json_encode(['polls_closed' => $closed, 'verified_quorum' => $verifiedQuorum]),
-                ':at'      => $now,
-            ]);
-            $this->commitExclusiveLock($sqliteManual);
-            return true;
-        } catch (\Throwable $e) {
-            $this->rollbackExclusiveLock($sqliteManual);
-            if ($e instanceof ElectionRuleException) {
-                throw $e;
+                // Persist an immutable certified quorum snapshot inside the closure transaction so post-closure
+                // HTML/PDF reports never drift even if roster metadata is later inspected or touched.
+                $certifiedQuorumJson = null;
+                if ($closed) {
+                    $cTotalVoters = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
+                    $cReqCount = $effectiveTenant->quorumRequired($cTotalVoters);
+                    $cBallotsCast = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
+                    $cDelibCount = $effectiveTenant->isAgmMode()
+                        ? (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND attendance_status IN ('Present', 'Proxy')")->fetchColumn()
+                        : 0;
+                    $cVerified = null;
+                    if ($effectiveTenant->isAgmMode()) {
+                        $cq = $effectiveTenant->verifiedMeetingQuorum;
+                        if (is_array($cq) && !empty($cq['quorum_met'])) {
+                            $cEffReq = max($cReqCount, (int)($cq['quorum_required'] ?? 0));
+                            if ($cEffReq > 0 && (int)($cq['total_count'] ?? 0) >= $cEffReq) {
+                                $cVerified = $cq;
+                            }
+                        }
+                    }
+                    $cQuorumCount = $effectiveTenant->isAgmMode() ? max($cDelibCount, $cBallotsCast) : $cBallotsCast;
+                    $cQuorumBasis = $effectiveTenant->isAgmMode() ? 'Deliberative attendance / ballots cast' : 'Ballots cast';
+                    if ($cVerified !== null) {
+                        $cQuorumCount = max($cQuorumCount, (int)($cVerified['total_count'] ?? 0));
+                        $cQuorumBasis = 'Verified meeting quorum';
+                    }
+                    $cQuorumMet = !$effectiveTenant->quorumEnabled || ($cTotalVoters > 0 && $cReqCount > 0 && (
+                        $effectiveTenant->isAgmMode()
+                            ? ($cDelibCount >= $cReqCount || $cBallotsCast >= $cReqCount || $cVerified !== null)
+                            : ($cBallotsCast >= $cReqCount)
+                    ));
+                    $certifiedQuorumJson = json_encode([
+                        'total_voters'       => $cTotalVoters,
+                        'quorum_enabled'     => $effectiveTenant->quorumEnabled,
+                        'threshold_pct'      => $effectiveTenant->quorumThresholdPercent,
+                        'required_count'     => $cReqCount,
+                        'quorum_count'       => $cQuorumCount,
+                        'quorum_basis'       => $cQuorumBasis,
+                        'deliberative_count' => $cDelibCount,
+                        'ballots_cast'       => $cBallotsCast,
+                        'is_quorum_met'      => $cQuorumMet,
+                        'verified_quorum'    => $cVerified,
+                        'closed_at'          => $now,
+                    ]);
+                }
+
+                $exists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+                if ($exists) {
+                    $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'polls_closed'");
+                } else {
+                    $stmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', :val, :at)");
+                }
+                $stmt->execute([':val' => $val, ':at' => $now]);
+
+                if ($closed && is_string($certifiedQuorumJson)) {
+                    $qExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'")->fetchColumn();
+                    if ($qExists) {
+                        $qStmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'certified_quorum_snapshot'");
+                    } else {
+                        $qStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('certified_quorum_snapshot', :val, :at)");
+                    }
+                    $qStmt->execute([':val' => $certifiedQuorumJson, ':at' => $now]);
+                }
+                if (!$closed) {
+                    $unpub = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
+                    $unpub->execute([':at' => $now]);
+                    $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'");
+                }
+
+                $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                $auditStmt->execute([
+                    ':action'  => $closed ? 'POLLS_CLOSED' : 'POLLS_REOPENED',
+                    ':details' => json_encode(['polls_closed' => $closed, 'verified_quorum' => $verifiedQuorum]),
+                    ':at'      => $now,
+                ]);
+                $this->commitExclusiveLock($sqliteManual);
+                return true;
+            } catch (\Throwable $e) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                if ($e instanceof ElectionRuleException) {
+                    throw $e;
+                }
+                error_log('setPollsClosed error: ' . $e->getMessage());
+                return false;
             }
-            error_log('setPollsClosed error: ' . $e->getMessage());
-            return false;
+        };
+
+        // Serialize formal poll closure against locked nomination window / profile mutations
+        if (!$this->tenant->isDemo) {
+            return (bool)TenantManager::withTenantLock($this->tenant->tenantId, $doUpdate);
         }
+        return $doUpdate();
     }
 
     // ---- Per-Position Cutoff Tie-Break Run-Off Engine ----
@@ -1372,7 +1859,8 @@ class VoteEngine {
 
         foreach ($this->tenant->positions as $pos) {
             $posId = $pos['id'];
-            $stmt = $this->db->prepare('SELECT * FROM runoff_rounds WHERE position_id = :pid ORDER BY round_number DESC LIMIT 1');
+            // Skip void (zero-ballot) run-offs so an empty closed run-off preserves the prior tied slate for relaunch
+            $stmt = $this->db->prepare("SELECT * FROM runoff_rounds WHERE position_id = :pid AND status != 'void' ORDER BY round_number DESC LIMIT 1");
             $stmt->execute([':pid' => $posId]);
             $latestPosRunoff = $this->hydrateRunoffRow($stmt->fetch(PDO::FETCH_ASSOC) ?: null);
 
@@ -1486,7 +1974,7 @@ class VoteEngine {
         }
     }
 
-    public function castRunoffBallot(string $token, array $selectedCandidates): array {
+    public function castRunoffBallot(string $token, array $selectedCandidates, ?int $expectedRoundId = null): array {
         $clean = self::cleanToken($token);
         if ($clean === '') {
             throw new ElectionRuleException('Voter access token is required.');
@@ -1516,6 +2004,9 @@ class VoteEngine {
             if ($active === null) {
                 throw new ElectionRuleException('No tie-break run-off poll is currently open.');
             }
+            if ($expectedRoundId !== null && (int)$active['id'] !== $expectedRoundId) {
+                throw new ElectionRuleException('This run-off ballot form is for a different or closed round. Please refresh the portal and try again.');
+            }
             if ($count > $active['seats_to_fill']) {
                 throw new ElectionRuleException(sprintf('You may select at most %d candidate(s) in this run-off.', $active['seats_to_fill']));
             }
@@ -1536,77 +2027,137 @@ class VoteEngine {
         }
 
         $tokenHash = $this->hashToken($clean);
-        $consumedBucket = date('Y-m-d H:00:00');
-        $castDate = date('Y-m-d');
+        return $this->commitRunoffBallotByHash($tokenHash, $unique, $expectedRoundId);
+    }
 
-        $sqliteManual = $this->beginExclusiveLock();
-        try {
-            $roundRow = $this->db->query("SELECT * FROM runoff_rounds WHERE status = 'open' ORDER BY round_number DESC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-            $activeRound = $this->hydrateRunoffRow($roundRow ?: null);
-            if ($activeRound === null) {
-                throw new ElectionRuleException('No tie-break run-off poll is currently open.');
-            }
-            if ($count > $activeRound['seats_to_fill']) {
-                throw new ElectionRuleException(sprintf(
-                    'You must select between 1 and %d candidate%s in Run-Off Round %d. You selected %d.',
-                    $activeRound['seats_to_fill'],
-                    $activeRound['seats_to_fill'] === 1 ? '' : 's',
-                    $activeRound['round_number'],
-                    $count
-                ));
-            }
-            foreach ($unique as $name) {
-                if (!in_array($name, $activeRound['candidates'], true)) {
-                    throw new ElectionRuleException("Candidate '{$name}' is not on the Run-Off Round {$activeRound['round_number']} ballot.");
-                }
-            }
-
-            $vStmt = $this->db->prepare('SELECT id FROM voters WHERE token_hash = :hash AND voting_eligible = 1');
-            $vStmt->execute([':hash' => $tokenHash]);
-            $voterId = $vStmt->fetchColumn();
-            if ($voterId === false) {
-                throw new ElectionRuleException('Invalid or unrecognized voter access code.');
-            }
-            $voterId = (int)$voterId;
-
-            $dupStmt = $this->db->prepare('SELECT 1 FROM runoff_ballot_consumption WHERE round_id = :rid AND voter_id = :vid LIMIT 1');
-            $dupStmt->execute([':rid' => $activeRound['id'], ':vid' => $voterId]);
-            if ($dupStmt->fetchColumn() !== false) {
-                throw new ElectionRuleException("Your ballot for Tie-Break Run-Off Round {$activeRound['round_number']} has already been recorded.");
-            }
-
-            $insCons = $this->db->prepare('INSERT INTO runoff_ballot_consumption (round_id, voter_id, consumed_at) VALUES (:rid, :vid, :bucket)');
-            $insCons->execute([':rid' => $activeRound['id'], ':vid' => $voterId, ':bucket' => $consumedBucket]);
-
-            $ballotId = $this->tenant->shortCode . '-R' . $activeRound['round_number'] . '-' . strtoupper(bin2hex(random_bytes(6)));
-            $voteStmt = $this->db->prepare('INSERT INTO runoff_votes (round_id, ballot_id, candidate_name, cast_date) VALUES (:rid, :bid, :cand, :cdate)');
-            foreach ($unique as $candName) {
-                $voteStmt->execute([':rid' => $activeRound['id'], ':bid' => $ballotId, ':cand' => $candName, ':cdate' => $castDate]);
-            }
-
-            $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
-            $auditStmt->execute([
-                ':action'  => 'RUNOFF_BALLOT_CAST',
-                ':details' => json_encode(['round_number' => $activeRound['round_number'], 'status' => 'recorded']),
-                ':at'      => $castDate . ' 00:00:00',
-            ]);
-
-            $this->commitExclusiveLock($sqliteManual);
-            return [
-                'success'          => true,
-                'ballot_id'        => $ballotId,
-                'timestamp'        => date('Y-m-d H:i:s'),
-                'selections_count' => $count,
-                'is_runoff'        => true,
-                'runoff_round'     => $activeRound['round_number'],
-            ];
-        } catch (\Throwable $e) {
-            $this->rollbackExclusiveLock($sqliteManual);
-            if ($e instanceof ElectionRuleException) {
-                throw $e;
-            }
-            throw new ElectionRuleException('Unable to record your run-off ballot right now.');
+    public function castRunoffBallotForHash(string $tokenHash, array $selectedCandidates, ?int $expectedRoundId = null): array {
+        if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
+            throw new ElectionRuleException('Invalid voter session state. Please re-verify your access code.');
         }
+        $cleaned = [];
+        foreach ($selectedCandidates as $item) {
+            if (!is_string($item)) {
+                throw new ElectionRuleException('Invalid candidate selection format.');
+            }
+            $t = trim($item);
+            if ($t !== '') {
+                $cleaned[] = $t;
+            }
+        }
+        $count = count($cleaned);
+        if ($count < 1) {
+            throw new ElectionRuleException('Please select at least one candidate in the tie-break run-off.');
+        }
+        $unique = array_values(array_unique($cleaned));
+        if (count($unique) !== $count) {
+            throw new ElectionRuleException('Duplicate candidate selections are not allowed.');
+        }
+        return $this->commitRunoffBallotByHash($tokenHash, $unique, $expectedRoundId);
+    }
+
+    private function commitRunoffBallotByHash(string $tokenHash, array $unique, ?int $expectedRoundId = null): array {
+        if ($this->tenant->isSandbox()) {
+            throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
+        }
+        $count = count($unique);
+        $commitFn = function () use ($tokenHash, $unique, $expectedRoundId, $count): array {
+            $effectiveTenant = $this->tenant;
+            if (!$this->tenant->isDemo && is_file($this->tenant->tenantDir . '/config.json')) {
+                $reloaded = TenantManager::loadTenant($this->tenant->tenantId, $this->tenant->baseUrlPath);
+                if ($reloaded === null) {
+                    throw new ElectionRuleException('This election portal is no longer active.');
+                }
+                if ($reloaded->isSandbox()) {
+                    throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
+                }
+                $effectiveTenant = $reloaded;
+            }
+
+            $sqliteManual = $this->beginExclusiveLock();
+            try {
+                $nowTs = time();
+                $consumedBucket = date('Y-m-d H:00:00', $nowTs);
+                $castDate = date('Y-m-d', $nowTs);
+
+                if (!$effectiveTenant->isDemo && !$effectiveTenant->isSandbox() && $effectiveTenant->isDesignEditable($nowTs)) {
+                    throw new ElectionRuleException('Official run-off voting is locked while this portal is in editable Review Mode.');
+                }
+
+                $roundRow = $this->db->query("SELECT * FROM runoff_rounds WHERE status = 'open' ORDER BY round_number DESC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+                $activeRound = $this->hydrateRunoffRow($roundRow ?: null);
+                if ($activeRound === null) {
+                    throw new ElectionRuleException('No tie-break run-off poll is currently open.');
+                }
+                if ($expectedRoundId !== null && (int)$activeRound['id'] !== $expectedRoundId) {
+                    throw new ElectionRuleException('This run-off ballot form is for a different or closed round. Please refresh the portal and try again.');
+                }
+                if ($count > $activeRound['seats_to_fill']) {
+                    throw new ElectionRuleException(sprintf(
+                        'You must select between 1 and %d candidate%s in Run-Off Round %d. You selected %d.',
+                        $activeRound['seats_to_fill'],
+                        $activeRound['seats_to_fill'] === 1 ? '' : 's',
+                        $activeRound['round_number'],
+                        $count
+                    ));
+                }
+                foreach ($unique as $name) {
+                    if (!in_array($name, $activeRound['candidates'], true)) {
+                        throw new ElectionRuleException("Candidate '{$name}' is not on the Run-Off Round {$activeRound['round_number']} ballot.");
+                    }
+                }
+
+                $vStmt = $this->db->prepare('SELECT id FROM voters WHERE token_hash = :hash AND voting_eligible = 1');
+                $vStmt->execute([':hash' => $tokenHash]);
+                $voterId = $vStmt->fetchColumn();
+                if ($voterId === false) {
+                    throw new ElectionRuleException('Invalid or unrecognized voter access code.');
+                }
+                $voterId = (int)$voterId;
+
+                $dupStmt = $this->db->prepare('SELECT 1 FROM runoff_ballot_consumption WHERE round_id = :rid AND voter_id = :vid LIMIT 1');
+                $dupStmt->execute([':rid' => $activeRound['id'], ':vid' => $voterId]);
+                if ($dupStmt->fetchColumn() !== false) {
+                    throw new ElectionRuleException("Your ballot for Tie-Break Run-Off Round {$activeRound['round_number']} has already been recorded.");
+                }
+
+                $insCons = $this->db->prepare('INSERT INTO runoff_ballot_consumption (round_id, voter_id, consumed_at) VALUES (:rid, :vid, :bucket)');
+                $insCons->execute([':rid' => $activeRound['id'], ':vid' => $voterId, ':bucket' => $consumedBucket]);
+
+                $ballotId = $effectiveTenant->shortCode . '-R' . $activeRound['round_number'] . '-' . strtoupper(bin2hex(random_bytes(8)));
+                $voteStmt = $this->db->prepare('INSERT INTO runoff_votes (round_id, ballot_id, candidate_name, cast_date) VALUES (:rid, :bid, :cand, :cdate)');
+                foreach ($unique as $candName) {
+                    $voteStmt->execute([':rid' => $activeRound['id'], ':bid' => $ballotId, ':cand' => $candName, ':cdate' => $castDate]);
+                }
+
+                $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                $auditStmt->execute([
+                    ':action'  => 'RUNOFF_BALLOT_CAST',
+                    ':details' => json_encode(['round_number' => $activeRound['round_number'], 'status' => 'recorded']),
+                    ':at'      => $castDate . ' 00:00:00',
+                ]);
+
+                $this->commitExclusiveLock($sqliteManual);
+                return [
+                    'success'          => true,
+                    'ballot_id'        => $ballotId,
+                    'timestamp'        => date('Y-m-d H:i:s', $nowTs),
+                    'selections_count' => $count,
+                    'is_runoff'        => true,
+                    'runoff_round'     => $activeRound['round_number'],
+                ];
+            } catch (\Throwable $e) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                if ($e instanceof ElectionRuleException) {
+                    throw $e;
+                }
+                throw new ElectionRuleException('Unable to record your run-off ballot right now.');
+            }
+        };
+
+        if (!$this->tenant->isDemo) {
+            return TenantManager::withTenantSharedLock($this->tenant->tenantId, $commitFn);
+        }
+        return $commitFn();
     }
 
     public function getRunoffResults(int $roundId): array {
@@ -1652,16 +2203,21 @@ class VoteEngine {
         $sqliteManual = $this->beginExclusiveLock();
         try {
             $now = date('Y-m-d H:i:s');
-            $stmt = $this->db->prepare("UPDATE runoff_rounds SET status = 'closed', closed_at = :at WHERE id = :id AND status = 'open'");
-            $stmt->execute([':at' => $now, ':id' => $roundId]);
+            $chkBallots = $this->db->prepare('SELECT COUNT(*) FROM runoff_ballot_consumption WHERE round_id = :id');
+            $chkBallots->execute([':id' => $roundId]);
+            $ballotsCast = (int)$chkBallots->fetchColumn();
+            // A run-off closed with zero ballots cast is recorded as 'void' so the prior tie stays unresolved and re-launchable
+            $targetStatus = $ballotsCast > 0 ? 'closed' : 'void';
+            $stmt = $this->db->prepare("UPDATE runoff_rounds SET status = :st, closed_at = :at WHERE id = :id AND status = 'open'");
+            $stmt->execute([':st' => $targetStatus, ':at' => $now, ':id' => $roundId]);
             if ($stmt->rowCount() !== 1) {
                 $this->rollbackExclusiveLock($sqliteManual);
                 throw new ElectionRuleException('Run-off round is not open or does not exist.');
             }
             $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
             $auditStmt->execute([
-                ':action'  => 'RUNOFF_CLOSED',
-                ':details' => json_encode(['round_id' => $roundId]),
+                ':action'  => $targetStatus === 'void' ? 'RUNOFF_VOIDED_EMPTY' : 'RUNOFF_CLOSED',
+                ':details' => json_encode(['round_id' => $roundId, 'status' => $targetStatus, 'ballots_cast' => $ballotsCast]),
                 ':at'      => $now,
             ]);
             $this->commitExclusiveLock($sqliteManual);
@@ -1679,7 +2235,7 @@ class VoteEngine {
      * Reset votes, consumption, run-offs, and attendance — strictly allowed ONLY for demo, preview, or tests.
      */
     public function resetElectionState(bool $allowForDemo = false, bool $forFinalization = false): bool {
-        $allowed = (($this->tenant->isDemo || $this->tenant->isSandbox() || $this->tenant->isDesignEditable()) && $allowForDemo)
+        $allowed = (($this->tenant->isDemo || $this->tenant->isSandbox()) && $allowForDemo)
             || ($forFinalization && $this->tenant->isInReviewMode())
             || EE_APP_ENV === 'preview'
             || EE_APP_ENV === 'development'
@@ -1690,6 +2246,12 @@ class VoteEngine {
 
         $sqliteManual = $this->beginExclusiveLock();
         try {
+            // Strictly refuse wiping official ballots on a live active tenant (rehearsal must stay in sandbox/practice)
+            if (!$this->tenant->isDemo && !$this->tenant->isSandbox() && $this->hasOfficialBallots()) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                throw new ElectionRuleException('Cannot reset election state because official ballots have already been recorded.');
+            }
+            $this->db->exec('DELETE FROM ballots');
             $this->db->exec('DELETE FROM votes');
             $this->db->exec('DELETE FROM runoff_votes');
             $this->db->exec('DELETE FROM runoff_ballot_consumption');
@@ -1705,6 +2267,7 @@ class VoteEngine {
             $stmt->execute([':at' => $now]);
             $unpubStmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
             $unpubStmt->execute([':at' => $now]);
+            $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'");
             $this->commitExclusiveLock($sqliteManual);
             return true;
         } catch (\Throwable $e) {
@@ -1746,6 +2309,96 @@ class VoteEngine {
             ':at'    => date('Y-m-d H:i:s'),
             ':note'  => mb_substr(trim($note), 0, 240),
         ]);
+    }
+
+    /**
+     * Atomically claim an email dispatch slot for a voter under exclusive DB lock so concurrent
+     * RO sessions cannot send duplicate invitations. Returns claimed dispatch_log.id, or null if skipped.
+     */
+    public function claimDispatchSlot(int $voterId, string $recipientEmail, string $transport, bool $onlyIfUnsent = true, ?string &$skipReason = null): ?int {
+        $skipReason = null;
+        $this->ensureDispatchLogTable();
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            $latestStmt = $this->db->prepare('SELECT status, dispatched_at FROM dispatch_log WHERE voter_id = :vid ORDER BY id DESC LIMIT 1');
+            $latestStmt->execute([':vid' => $voterId]);
+            $latest = $latestStmt->fetch(PDO::FETCH_ASSOC);
+            if (is_array($latest)) {
+                $st = (string)($latest['status'] ?? '');
+                if ($st === 'sending') {
+                    // Never auto-reclaim an unfinalized in-flight send during bulk retry (prevents post-relay crash duplicates);
+                    // single-voter explicit manual resend ($onlyIfUnsent === false) still permits deliberate retry after 600s.
+                    $sentTs = strtotime((string)($latest['dispatched_at'] ?? ''));
+                    if ($onlyIfUnsent || ($sentTs !== false && (time() - $sentTs) < 600)) {
+                        $skipReason = 'sending';
+                        $this->commitExclusiveLock($sqliteManual);
+                        return null;
+                    }
+                }
+                if ($onlyIfUnsent && in_array($st, ['sent', 'simulated'], true)) {
+                    $skipReason = 'already_sent';
+                    $this->commitExclusiveLock($sqliteManual);
+                    return null;
+                }
+            }
+            $ins = $this->db->prepare('
+                INSERT INTO dispatch_log (voter_id, recipient_email, channel, status, transport, dispatched_at, note)
+                VALUES (:vid, :email, :ch, :st, :tr, :at, :note)
+            ');
+            $ins->execute([
+                ':vid'   => $voterId,
+                ':email' => mb_substr(trim($recipientEmail), 0, 160),
+                ':ch'    => 'email',
+                ':st'    => 'sending',
+                ':tr'    => mb_substr(trim($transport), 0, 40),
+                ':at'    => date('Y-m-d H:i:s'),
+                ':note'  => 'In-flight dispatch claimed',
+            ]);
+            $slotId = (int)$this->db->lastInsertId();
+            $this->commitExclusiveLock($sqliteManual);
+            return $slotId;
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
+    }
+
+    /**
+     * Finalize a previously claimed dispatch_log slot after mail transport returns.
+     */
+    public function finalizeDispatchSlot(int $slotId, string $status, string $transport, string $note = ''): void {
+        $this->ensureDispatchLogTable();
+        $stmt = $this->db->prepare('
+            UPDATE dispatch_log
+            SET status = :st, transport = :tr, dispatched_at = :at, note = :note
+            WHERE id = :id
+        ');
+        $stmt->execute([
+            ':st'   => mb_substr(trim($status), 0, 32),
+            ':tr'   => mb_substr(trim($transport), 0, 40),
+            ':at'   => date('Y-m-d H:i:s'),
+            ':note' => mb_substr(trim($note), 0, 240),
+            ':id'   => $slotId,
+        ]);
+    }
+
+    /**
+     * Return anonymized dispatch events for inclusion in the chronological Operational Audit PDF ledger.
+     * Excludes all voter IDs, recipient email addresses, and personal access codes.
+     *
+     * @return array<int, array{id: int, channel: string, status: string, transport: string, dispatched_at: string}>
+     */
+    public function getAnonymizedDispatchEvents(): array {
+        try {
+            $this->ensureDispatchLogTable();
+            return $this->db->query('
+                SELECT id, channel, status, transport, dispatched_at
+                FROM dispatch_log
+                ORDER BY id ASC
+            ')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (\Throwable $e) {
+            return [];
+        }
     }
 
     /**

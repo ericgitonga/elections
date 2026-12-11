@@ -44,6 +44,7 @@ PROTECTED_FROM_DELETE = (
     "data/.htaccess",
     "public/uploads/.htaccess",
     "uploads/.htaccess",
+    ".release_sha",
 )
 
 DEFAULT_INTERMEDIATES_PEM = pathlib.Path(__file__).with_name("letsencrypt_geny_intermediates.pem")
@@ -163,6 +164,104 @@ def maintenance_gate_remote_path(app_root: str, mode: str) -> str:
         clean_root = (app_root or "/ericgitonga.com/elections/html").rstrip("/")
         return f"{clean_root}/preprod_app/.maintenance_deploy.json"
     raise ValueError(f"Unsupported deploy mode: {mode!r}")
+
+
+def release_sha_remote_path(app_root: str, mode: str) -> str:
+    if mode == "prod":
+        clean_root = (app_root or "/ericgitonga.com/elections/html").rstrip("/")
+        return f"{clean_root}/.release_sha"
+    if mode == "preview":
+        clean_root = (app_root or "/ericgitonga.com/elections-preview/html").rstrip("/")
+        return f"{clean_root}/.release_sha"
+    if mode == "preprod":
+        clean_root = (app_root or "/ericgitonga.com/elections/html").rstrip("/")
+        return f"{clean_root}/preprod_app/.release_sha"
+    raise ValueError(f"Unsupported deploy mode: {mode!r}")
+
+
+_PERMISSION_DENIED_MARKERS = (
+    "permission",
+    "denied",
+    "forbidden",
+    "prohibited",
+    "not allowed",
+    "access",
+    "read-only",
+    "read only",
+)
+
+_ABSENT_FILE_MARKERS = (
+    "no such file",
+    "not found",
+    "does not exist",
+    "doesn't exist",
+    "cannot find",
+    "nonexistent",
+    "file unavailable",
+)
+
+
+def _is_confirmed_absent_550(
+    ftp: ftplib.FTP,
+    remote_path: str,
+    primary_exc: ftplib.error_perm,
+    size_exc: ftplib.error_perm,
+) -> bool:
+    """Confirm a remote 550 error reflects genuine file absence rather than 550 Permission Denied.
+
+    Requires zero permission-denial phrasing AND directory-listing (`NLST`) verification that the
+    parent directory is readable and does not contain the target entry.
+    """
+    combined = f"{primary_exc} {size_exc}".lower()
+    if any(marker in combined for marker in _PERMISSION_DENIED_MARKERS):
+        return False
+
+    parent_dir = posixpath.dirname(remote_path) or "/"
+    target_name = posixpath.basename(remote_path)
+
+    try:
+        # Verify parent directory listing does not contain target_name
+        try:
+            parent_entries = ftp.nlst(parent_dir)
+        except ftplib.error_perm as nlst_exc:
+            nlst_msg = str(nlst_exc).lower()
+            if any(marker in nlst_msg for marker in _PERMISSION_DENIED_MARKERS):
+                return False
+            if "no files found" in nlst_msg or "no such file" in nlst_msg or "empty" in nlst_msg:
+                parent_entries = []
+            else:
+                return False
+        except Exception:
+            return False
+
+        parent_names = {posixpath.basename(e.rstrip("/")) for e in parent_entries if e}
+        if target_name in parent_names:
+            return False
+
+        # For dotfiles (e.g. .deploy_manifest.json), NLST on parent_dir may hide dotfiles on some FTPDs;
+        # probe NLST directly on the target path and require absence phrasing or empty target NLST.
+        if target_name.startswith("."):
+            try:
+                direct_entries = ftp.nlst(remote_path)
+                direct_names = {posixpath.basename(e.rstrip("/")) for e in direct_entries if e}
+                if target_name in direct_names:
+                    return False
+            except ftplib.error_perm as d_exc:
+                d_msg = str(d_exc).lower()
+                if any(marker in d_msg for marker in _PERMISSION_DENIED_MARKERS):
+                    return False
+                if not any(marker in d_msg for marker in _ABSENT_FILE_MARKERS) and "no files found" not in d_msg:
+                    return False
+            except Exception:
+                return False
+
+        return any(marker in combined for marker in _ABSENT_FILE_MARKERS) or not target_name.startswith(".")
+    finally:
+        # ftplib.nlst() uses retrlines() which switches the FTP session to ASCII mode; restore binary mode for SIZE/STOR
+        try:
+            ftp.voidcmd("TYPE I")
+        except Exception:
+            pass
 
 
 def extract_retired_paths_from_name_status(diff_text: str) -> list[str]:
@@ -294,6 +393,7 @@ def deploy_items(
     items: Iterable[tuple[pathlib.Path, str]],
     *,
     deleted_rel_paths: Iterable[str] = (),
+    tracked_rel_paths: Iterable[str] | None = None,
     host: str,
     user: str,
     password: str,
@@ -306,10 +406,21 @@ def deploy_items(
     write_manifest: bool = True,
     allow_unverified_size: bool = False,
 ) -> int:
-    materialized = [(lp, map_remote_path(rel, app_root, mode), rel) for lp, rel in items]
-    deleted_targets = [(map_remote_delete_path(rel, app_root, mode), rel) for rel in deleted_rel_paths]
+    materialized = [
+        (lp, map_remote_path(rel, app_root, mode), rel)
+        for lp, rel in items
+        if validate_relative_deploy_path(rel) != ".release_sha"
+    ]
+    explicit_deleted = list(deleted_rel_paths)
+    tracked_norm_set: set[str] | None = None
+    if tracked_rel_paths is not None:
+        tracked_norm_set = set()
+        for rel in tracked_rel_paths:
+            norm = validate_relative_deploy_path(rel)
+            tracked_norm_set.add(norm)
+    deleted_targets = [(map_remote_delete_path(rel, app_root, mode), rel) for rel in explicit_deleted]
 
-    if not materialized and not deleted_targets:
+    if not materialized and not deleted_targets and tracked_norm_set is None:
         print("No pertinent files changed or retired; skipping FTPS session.")
         return 0
 
@@ -349,6 +460,50 @@ def deploy_items(
             pass
 
         effective_sha = (release_sha or os.environ.get("GITHUB_SHA") or "unknown").strip()
+
+        # When tracked_rel_paths is supplied (e.g. full sync or unknown baseline), diff against the
+        # remote .deploy_manifest.json's prior tracked_files list so deleted/renamed code files are retired.
+        # Only proceed without a prior manifest if the remote server confirms it does not exist (550 + SIZE absent).
+        if tracked_norm_set is not None:
+            m_path = manifest_remote_path(app_root, mode)
+            prior_buf = io.BytesIO()
+            prior_manifest_raw: bytes | None = None
+            try:
+                ftp.retrbinary(f"RETR {m_path}", prior_buf.write)
+                prior_manifest_raw = prior_buf.getvalue()
+            except ftplib.error_perm as perm_exc:
+                if str(perm_exc).startswith("550"):
+                    # Confirm genuine absence via SIZE + NLST before treating as first-ever manifest
+                    try:
+                        ftp.size(m_path)
+                        raise RuntimeError(
+                            f"Remote manifest {m_path} exists but could not be read ({perm_exc}); refusing to overwrite."
+                        ) from perm_exc
+                    except ftplib.error_perm as sz_exc:
+                        if not str(sz_exc).startswith("550") or not _is_confirmed_absent_550(ftp, m_path, perm_exc, sz_exc):
+                            raise RuntimeError(
+                                f"Could not verify absence of remote manifest {m_path} (RETR: {perm_exc}; SIZE: {sz_exc}); refusing to overwrite."
+                            ) from perm_exc
+                        prior_manifest_raw = None
+                else:
+                    raise
+
+            if prior_manifest_raw is not None:
+                prior_manifest = json.loads(prior_manifest_raw.decode("utf-8"))
+                prior_tracked = prior_manifest.get("tracked_files") if isinstance(prior_manifest, dict) else None
+                if isinstance(prior_tracked, list):
+                    existing_del_rels = {rel for _, rel in deleted_targets}
+                    for old_rel in prior_tracked:
+                        if not isinstance(old_rel, str):
+                            continue
+                        try:
+                            norm_old = validate_relative_deploy_path(old_rel)
+                        except ValueError:
+                            continue
+                        if norm_old in PROTECTED_FROM_DELETE or norm_old in tracked_norm_set or norm_old in existing_del_rels:
+                            continue
+                        deleted_targets.append((map_remote_delete_path(norm_old, app_root, mode), norm_old))
+                        existing_del_rels.add(norm_old)
 
         # Phase 1 (#219 M-11): Stage & SIZE-verify the ENTIRE release BEFORE touching any live file!
         staged_plan: list[tuple[str, str, str, str, int]] = []
@@ -393,11 +548,18 @@ def deploy_items(
         )
 
         promoted_backups: list[tuple[str, str | None, str]] = []
+        retired_backups: list[tuple[str, str, str]] = []
         consumed_staging: set[tuple[str, str]] = set()
         rollback_failed = False
         try:
             try:
-                for idx_promo, (r_dir, stg_name, dst_name, rel_label, byte_len) in enumerate(staged_plan):
+                # Promote live entry-point gate files strictly LAST so the maintenance gate stays active throughout app-file swaps
+                _gate_entry_paths = {"index.php", "router.php", ".htaccess"}
+                ordered_plan = sorted(
+                    staged_plan,
+                    key=lambda item: (1 if item[3] in _gate_entry_paths else 0),
+                )
+                for idx_promo, (r_dir, stg_name, dst_name, rel_label, byte_len) in enumerate(ordered_plan):
                     if idx_promo > 0 and idx_promo % 25 == 0:
                         refreshed_gate = json.dumps(
                             {
@@ -434,8 +596,93 @@ def deploy_items(
                         promoted_backups.append((r_dir, None, dst_name))
                     print(f"Promoted staged file: {rel_label} -> {r_dir}/{dst_name} ({byte_len}B)")
                     uploaded += 1
+
+                # Stage retirements via rename-to-backup so rollback can restore retired files if manifest or .release_sha fails
+                for remote_del, rel_del in deleted_targets:
+                    del_dir = posixpath.dirname(remote_del)
+                    del_base = posixpath.basename(remote_del)
+                    del_bkp = f".bbiz_del_{os.getpid()}_{secrets.token_hex(4)}_{del_base}"
+                    try:
+                        ensure_remote_dir(del_dir)
+                        ftp.rename(del_base, del_bkp)
+                        retired_backups.append((del_dir, del_bkp, del_base))
+                        print(f"Retired deleted/renamed file: {rel_del} -> {remote_del}")
+                        deleted += 1
+                    except ftplib.error_perm as exc:
+                        if str(exc).startswith("550"):
+                            # Verify the file is genuinely absent via SIZE + NLST rather than a 550 Permission Denied failure
+                            try:
+                                if ftp.size(remote_del) is not None:
+                                    raise RuntimeError(
+                                        f"Failed to retire remote file {remote_del} ({exc}); file still exists on server."
+                                    ) from exc
+                            except ftplib.error_perm as sz_exc:
+                                if not str(sz_exc).startswith("550") or not _is_confirmed_absent_550(ftp, remote_del, exc, sz_exc):
+                                    raise RuntimeError(
+                                        f"Failed to retire remote file {remote_del} (RNFR: {exc}; SIZE: {sz_exc}); absence could not be verified."
+                                    ) from exc
+                            print(f"Retired file already absent (idempotent): {rel_del} -> {remote_del}")
+                        else:
+                            raise
+
+                if write_manifest:
+                    manifest_obj: dict[str, object] = {
+                        "mode": mode,
+                        "release_sha": effective_sha,
+                        "deployed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "uploaded_count": uploaded,
+                        "deleted_count": deleted,
+                    }
+                    if tracked_norm_set is not None:
+                        manifest_obj["tracked_files"] = sorted(tracked_norm_set)
+                    manifest_payload = json.dumps(manifest_obj, indent=2).encode("utf-8")
+                    m_path = manifest_remote_path(app_root, mode)
+                    # Stage, back up, and journal .deploy_manifest.json in promoted_backups so a failed
+                    # .release_sha stamp rolls back the manifest alongside the application files.
+                    m_dir, m_stg_name, m_dst_name = _stage_and_verify_bytes(
+                        ftp,
+                        ensure_remote_dir,
+                        m_path,
+                        manifest_payload,
+                        ".deploy_manifest.json",
+                        allow_unverified_size=allow_unverified_size,
+                    )
+                    staged_plan.append((m_dir, m_stg_name, m_dst_name, ".deploy_manifest.json", len(manifest_payload)))
+                    ensure_remote_dir(m_dir)
+                    m_backup_name = f".bbiz_prev_{os.getpid()}_{secrets.token_hex(4)}_{m_dst_name}"
+                    has_m_backup = False
+                    try:
+                        ftp.rename(m_dst_name, m_backup_name)
+                        has_m_backup = True
+                    except (ftplib.error_perm, KeyError):
+                        has_m_backup = False
+                    if has_m_backup:
+                        promoted_backups.append((m_dir, m_backup_name, m_dst_name))
+                    ftp.rename(m_stg_name, m_dst_name)
+                    consumed_staging.add((m_dir, m_stg_name))
+                    if not has_m_backup:
+                        promoted_backups.append((m_dir, None, m_dst_name))
+
+                # Stamp .release_sha strictly LAST (after promotions, obsolete retirements, and manifest write succeed)
+                if len(effective_sha) == 40 and all(c in "0123456789abcdef" for c in effective_sha.lower()):
+                    sha_path = release_sha_remote_path(app_root, mode)
+                    _atomic_upload_bytes(
+                        ftp,
+                        ensure_remote_dir,
+                        sha_path,
+                        (effective_sha + "\n").encode("utf-8"),
+                        ".release_sha",
+                        allow_unverified_size=allow_unverified_size,
+                    )
             except Exception:
-                # Roll back every mutated live path from `.bbiz_prev_*` backups & remove all unconsumed `.bbiz_stage_*`
+                # Roll back every retired & promoted live path from backups & remove all unconsumed `.bbiz_stage_*`
+                for del_dir, del_bkp, del_base in reversed(retired_backups):
+                    try:
+                        ensure_remote_dir(del_dir)
+                        ftp.rename(del_bkp, del_base)
+                    except Exception as rb_del_exc:
+                        rollback_failed = True
+                        print(f"CRITICAL: Rollback restoration failed for retired {del_dir}/{del_base}: {rb_del_exc}", file=sys.stderr)
                 for r_dir, bkp_name, dst_name in reversed(promoted_backups):
                     try:
                         ensure_remote_dir(r_dir)
@@ -481,7 +728,7 @@ def deploy_items(
                         pass
                 raise
 
-            # Clean up `.bbiz_prev_*` backups now that all files in the release promoted cleanly
+            # Clean up `.bbiz_prev_*` and `.bbiz_del_*` backups ONLY AFTER promotions, retirements, manifest & .release_sha succeed
             for r_dir, bkp_name, _ in promoted_backups:
                 if bkp_name is not None:
                     try:
@@ -489,38 +736,12 @@ def deploy_items(
                         ftp.delete(bkp_name)
                     except Exception:
                         pass
-
-            for remote_del, rel_del in deleted_targets:
+            for del_dir, del_bkp, _ in retired_backups:
                 try:
-                    ftp.delete(remote_del)
-                    print(f"Retired deleted/renamed file: {rel_del} -> {remote_del}")
-                    deleted += 1
-                except ftplib.error_perm as exc:
-                    if str(exc).startswith("550"):
-                        print(f"Retired file already absent (idempotent): {rel_del} -> {remote_del}")
-                    else:
-                        raise
-
-            if write_manifest:
-                manifest_payload = json.dumps(
-                    {
-                        "mode": mode,
-                        "release_sha": effective_sha,
-                        "deployed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "uploaded_count": uploaded,
-                        "deleted_count": deleted,
-                    },
-                    indent=2,
-                ).encode("utf-8")
-                m_path = manifest_remote_path(app_root, mode)
-                _atomic_upload_bytes(
-                    ftp,
-                    ensure_remote_dir,
-                    m_path,
-                    manifest_payload,
-                    ".deploy_manifest.json",
-                    allow_unverified_size=allow_unverified_size,
-                )
+                    ensure_remote_dir(del_dir)
+                    ftp.delete(del_bkp)
+                except Exception:
+                    pass
         finally:
             if not rollback_failed:
                 try:
@@ -606,6 +827,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional newline-delimited file of retired repo-relative paths to delete remotely",
     )
     parser.add_argument(
+        "--tracked-files-list",
+        help="Optional newline-delimited file of all currently tracked deployable repo-relative paths (recorded in .deploy_manifest.json and used to retire removed files on full sync)",
+    )
+    parser.add_argument(
         "--release-sha",
         default=os.environ.get("GITHUB_SHA", "").strip() or None,
         help="Git commit SHA recorded in .deploy_manifest.json",
@@ -630,7 +855,12 @@ def main(argv: list[str] | None = None) -> int:
 
     items = collect_items_from_args(args)
     deleted_rels = collect_deleted_from_args(args)
-    if not items and not deleted_rels:
+    tracked_rels: list[str] | None = None
+    if getattr(args, "tracked_files_list", None):
+        tp = pathlib.Path(args.tracked_files_list)
+        if tp.is_file():
+            tracked_rels = [ln.strip() for ln in tp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not items and not deleted_rels and tracked_rels is None:
         print("No pertinent files changed or retired; skipping FTPS upload.")
         return 0
 
@@ -644,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         deploy_items(
             items,
             deleted_rel_paths=deleted_rels,
+            tracked_rel_paths=tracked_rels,
             host=host,
             user=user,
             password=password,
@@ -654,7 +885,7 @@ def main(argv: list[str] | None = None) -> int:
             release_sha=args.release_sha,
             allow_unverified_size=args.allow_unverified_size,
         )
-    except (ssl.SSLError, socket.error, *ftplib.all_errors, ValueError) as exc:
+    except (ssl.SSLError, socket.error, *ftplib.all_errors, ValueError, RuntimeError) as exc:
         print(f"CRITICAL FTPS DEPLOY ERROR: {exc}", file=sys.stderr)
         return 1
     return 0

@@ -10,13 +10,18 @@ use DateTimeZone;
  */
 class TenantConfig {
     public const RESERVED_SLUGS = [
-        'demo', 'setup', 'admin', 'api', 'assets', 'src', 'data',
+        'demo', 'demo-reset', 'setup', 'admin', 'api', 'assets', 'src', 'data',
         'tenants', 'fixtures', 'tests', 'practice', 'test_poll',
         'index', 'submit', 'receipt', 'results', 'report', 'telemetry',
         'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'guide', 'info', 'media', 'health',
     ];
 
+    public const MAX_POSITIONS = 30;
+    public const MAX_SEATS_PER_POSITION = 50;
+    public const MAX_TOTAL_SELECTIONS = 150;
+
     public string $tenantId;
+    public string $instanceId;
     public bool $isDemo;
     public string $baseUrlPath;
     public string $createdAt;
@@ -85,8 +90,10 @@ class TenantConfig {
     // Feature modules
     public array $modules;
 
-    // Ballot structure: array of positions, each with id, title, description, seats, minSelections, maxSelections, candidates[]
+    // Ballot structure: array of positions, each with id, title, description, seats, configuredSeats, minSelections, maxSelections, configuredMaxSelections, candidates[]
     public array $positions;
+    /** @var array<string, array<int, string>> Positions with duplicate legacy candidate display names */
+    public array $ambiguousPositions = [];
 
     // Optional supporting content (JD / role profile, public register metadata & voter education guide)
     public array $roleProfile;
@@ -151,7 +158,176 @@ class TenantConfig {
         return sprintf('#%02x%02x%02x', max(0, min(255, $r)), max(0, min(255, $g)), max(0, min(255, $b)));
     }
 
-    public static function fromArray(array $data, array $secrets = [], string $tenantDir = '', string $baseUrlPath = ''): self {
+    /**
+     * Sanitize fallback crest icon to safe plain text / Unicode glyph (never raw HTML markup).
+     */
+    public static function sanitizeCrestIcon(?string $raw, string $fallback = "\u{2696}"): string {
+        $text = trim((string)$raw);
+        if ($text === '') {
+            return $fallback;
+        }
+        $decoded = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $clean = strip_tags($decoded);
+        $clean = preg_replace('/[\x00-\x1F\x7F<>]+/u', '', $clean) ?? '';
+        $clean = trim($clean);
+        if ($clean === '') {
+            return $fallback;
+        }
+        return mb_substr($clean, 0, 8, 'UTF-8');
+    }
+
+    /**
+     * Strictly parse an ISO-8601 schedule timestamp (YYYY-MM-DD[T ]HH:MM[:SS][offset]).
+     * Rejects relative expressions, impossible calendar dates (e.g. Feb 30), and nonexistent
+     * DST local times; interprets offset-free timestamps strictly in the tenant's DateTimeZone.
+     */
+    public static function parseScheduleTimestamp(string $raw, DateTimeZone $tz): ?int {
+        $raw = trim($raw);
+        if ($raw === '') {
+            return null;
+        }
+        $pattern = '/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$/';
+        if (!preg_match($pattern, $raw, $m)) {
+            return null;
+        }
+        $year = (int)$m[1];
+        $month = (int)$m[2];
+        $day = (int)$m[3];
+        $hour = (int)$m[4];
+        $minute = (int)$m[5];
+        $second = ($m[6] ?? '') !== '' ? (int)$m[6] : 0;
+
+        if (!checkdate($month, $day, $year)) {
+            return null;
+        }
+        if ($hour < 0 || $hour > 23 || $minute < 0 || $minute > 59 || $second < 0 || $second > 59) {
+            return null;
+        }
+        $hasOffset = (($m[7] ?? '') !== '' || ($m[8] ?? '') !== '');
+        if (($m[8] ?? '') !== '') {
+            $offH = (int)($m[9] ?? 0);
+            $offM = (int)($m[10] ?? 0);
+            if ($offH > 14 || $offM > 59 || ($offH === 14 && $offM > 0)) {
+                return null;
+            }
+        }
+
+        try {
+            $dt = $hasOffset
+                ? new DateTimeImmutable($raw)
+                : new DateTimeImmutable(sprintf('%04d-%02d-%02d %02d:%02d:%02d', $year, $month, $day, $hour, $minute, $second), $tz);
+            $errs = DateTimeImmutable::getLastErrors();
+            if (is_array($errs) && (($errs['warning_count'] ?? 0) > 0 || ($errs['error_count'] ?? 0) > 0)) {
+                return null;
+            }
+            // Reject nonexistent local times (e.g. DST spring-forward gap) where PHP shifted the wall clock
+            if (!$hasOffset) {
+                $expectedWall = sprintf('%04d-%02d-%02d %02d:%02d:%02d', $year, $month, $day, $hour, $minute, $second);
+                if ($dt->format('Y-m-d H:i:s') !== $expectedWall) {
+                    return null;
+                }
+            }
+            return $dt->getTimestamp();
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Generate a guaranteed-unique normalized position ID within an election slate.
+     *
+     * @param array<string, bool> $seen
+     */
+    public static function canonicalizePositionId(string $rawId, int $index, array &$seen, bool $preserveLegacyNumeric = false): string {
+        $base = strtolower((string)preg_replace('/[^a-z0-9_]+/i', '_', trim($rawId)));
+        $base = trim($base, '_') ?: ('pos_' . ($index + 1));
+        // Prevent purely numeric position IDs on new/mutated slates so PHP array keys never coerce them to integers,
+        // while preserving persisted legacy numeric IDs on disk loads so historical votes stay attached.
+        if (!$preserveLegacyNumeric && ctype_digit($base)) {
+            $base = 'pos_' . $base;
+        }
+        $candidate = $base;
+        $suffix = $index + 1;
+        while (isset($seen[$candidate])) {
+            $candidate = $base . '_' . $suffix;
+            $suffix++;
+        }
+        $seen[$candidate] = true;
+        return $candidate;
+    }
+
+    /**
+     * Write-time helper: deterministically disambiguate duplicate display names within a position's
+     * nominated candidates so ballot selections and tallies never merge two distinct nominees.
+     *
+     * @param array<int, array<string, mixed>> $candidates
+     * @return array<int, array<string, mixed>>
+     */
+    public static function disambiguateCandidateNames(array $candidates): array {
+        $seen = [];
+        $out = [];
+        foreach ($candidates as $cand) {
+            if (!is_array($cand)) {
+                continue;
+            }
+            $name = trim((string)($cand['name'] ?? ''));
+            if ($name === '') {
+                continue;
+            }
+            $subtitle = trim((string)($cand['subtitle'] ?? ''));
+            $norm = mb_strtolower($name, 'UTF-8');
+            if (isset($seen[$norm])) {
+                if ($subtitle !== '' && !isset($seen[mb_strtolower($name . ' (' . $subtitle . ')', 'UTF-8')])) {
+                    $name = $name . ' (' . $subtitle . ')';
+                } else {
+                    $n = 2;
+                    while (isset($seen[mb_strtolower($name . ' (#' . $n . ')', 'UTF-8')])) {
+                        $n++;
+                    }
+                    $name = $name . ' (#' . $n . ')';
+                }
+                $norm = mb_strtolower($name, 'UTF-8');
+            }
+            $seen[$norm] = true;
+            $cand['name'] = $name;
+            $out[] = $cand;
+        }
+        return $out;
+    }
+
+    /**
+     * Write-time guard: reject duplicate candidate display names within the same position
+     * so tallies (grouped by candidate_name) can never silently merge two distinct candidates.
+     *
+     * @param array<int, array<string, mixed>> $candidates
+     */
+    public static function assertUniqueCandidateNames(array $candidates, string $positionTitle): void {
+        $seen = [];
+        foreach ($candidates as $cand) {
+            if (!is_array($cand)) {
+                continue;
+            }
+            $name = trim((string)($cand['name'] ?? ''));
+            if ($name === '') {
+                continue;
+            }
+            $norm = mb_strtolower($name, 'UTF-8');
+            if (isset($seen[$norm])) {
+                throw new InvalidArgumentException("Duplicate candidate name '{$name}' in position '{$positionTitle}'. Give each candidate a distinct display name.");
+            }
+            $seen[$norm] = true;
+        }
+    }
+
+    public function hasAmbiguousCandidateNames(): bool {
+        return !empty($this->ambiguousPositions);
+    }
+
+    public function sessionKey(): string {
+        return $this->tenantId . ':' . $this->instanceId;
+    }
+
+    public static function fromArray(array $data, array $secrets = [], string $tenantDir = '', string $baseUrlPath = '', bool $allowLegacyCompat = false): self {
         $cfg = new self();
         $slug = strtolower(trim((string)($data['tenantId'] ?? 'demo')));
         $isDemo = !empty($data['isDemo']) || $slug === 'demo';
@@ -161,6 +337,16 @@ class TenantConfig {
 
         $cfg->tenantId = $slug;
         $cfg->isDemo = $isDemo;
+        $rawInstanceId = trim((string)($data['instanceId'] ?? ''));
+        if ($rawInstanceId !== '' && preg_match('/^[a-zA-Z0-9_-]{4,64}$/', $rawInstanceId)) {
+            $cfg->instanceId = $rawInstanceId;
+        } elseif ($isDemo) {
+            $cfg->instanceId = 'demo';
+        } elseif (!empty($secrets['APP_SECRET']) && is_string($secrets['APP_SECRET'])) {
+            $cfg->instanceId = substr(hash('sha256', 'inst:' . $slug . ':' . $secrets['APP_SECRET']), 0, 24);
+        } else {
+            $cfg->instanceId = 'legacy_' . substr(hash('sha256', $slug . '|' . (string)($data['createdAt'] ?? '')), 0, 16);
+        }
         $cfg->baseUrlPath = rtrim($baseUrlPath, '/');
         $cfg->tenantDir = $tenantDir !== '' ? rtrim($tenantDir, '/') : (EE_TENANTS_DIR . '/' . $slug);
 
@@ -198,7 +384,7 @@ class TenantConfig {
         $cfg->tagline = trim((string)($org['tagline'] ?? $defaultTagline)) ?: $defaultTagline;
         $cfg->electionTitle = trim((string)($org['electionTitle'] ?? 'Executive & Committee Elections')) ?: 'Executive & Committee Elections';
         $cfg->logoUrl = trim((string)($org['logoUrl'] ?? ''));
-        $cfg->crestIcon = trim((string)($org['crestIcon'] ?? '&#9878;')) ?: '&#9878;';
+        $cfg->crestIcon = self::sanitizeCrestIcon($org['crestIcon'] ?? null);
         $cfg->primaryColor = self::sanitizeHexColor($org['primaryColor'] ?? null, '#1a2b4c');
         $cfg->accentColor = self::sanitizeHexColor($org['accentColor'] ?? null, '#c59b27');
 
@@ -230,32 +416,39 @@ class TenantConfig {
         $cfg->privacyLawName = trim((string)($org['privacyLawName'] ?? 'Kenya Data Protection Act, 2019 (Sections 29 & 32)'));
         $cfg->footerLinks = is_array($org['footerLinks'] ?? null) ? $org['footerLinks'] : [];
 
-        // Schedule (fail closed on malformed timestamps)
+        // Schedule (fail closed on malformed timestamps; parse offset-free timestamps in tenant timezone)
         $sched = is_array($data['schedule'] ?? null) ? $data['schedule'] : [];
-        $defaultOpen = $isDemo ? date('c', time() - 3600) : date('c', time() + 86400);
+        $defaultOpen = $isDemo
+            ? (new DateTimeImmutable('@' . (time() - 3600)))->setTimezone($tzObj)->format('c')
+            : (new DateTimeImmutable('@' . (time() + 86400)))->setTimezone($tzObj)->format('c');
         $rawOpen = trim((string)($sched['pollsOpenAt'] ?? $defaultOpen));
-        $parsedOpen = strtotime($rawOpen);
+        $parsedOpen = self::parseScheduleTimestamp($rawOpen, $tzObj);
         $minValidTs = strtotime('2024-01-01T00:00:00Z');
-        if ($parsedOpen === false || $parsedOpen < $minValidTs) {
+        if ($parsedOpen === null || $parsedOpen < $minValidTs) {
             // Fail closed to far future on malformed schedule for non-demo tenants
             $parsedOpen = $isDemo ? (time() - 3600) : (time() + 86400 * 30);
-            $rawOpen = date('c', $parsedOpen);
+            $rawOpen = (new DateTimeImmutable('@' . $parsedOpen))->setTimezone($tzObj)->format('c');
+        } else {
+            $rawOpen = (new DateTimeImmutable('@' . $parsedOpen))->setTimezone($tzObj)->format('c');
         }
         $cfg->pollsOpenAt = $rawOpen;
         $cfg->pollsOpenTimestamp = $parsedOpen;
 
         $rawClose = trim((string)($sched['pollsCloseAt'] ?? ''));
         $rawWinHrs = isset($sched['votingWindowHours']) ? max(0, min(720, (int)$sched['votingWindowHours'])) : 0;
-        $parsedClose = $rawClose !== '' ? strtotime($rawClose) : false;
-        if ($parsedClose !== false && $parsedClose > $cfg->pollsOpenTimestamp) {
-            $cfg->pollsCloseAt = $rawClose;
+        if ($rawClose !== '') {
+            $parsedClose = self::parseScheduleTimestamp($rawClose, $tzObj);
+            if ($parsedClose === null || $parsedClose <= $cfg->pollsOpenTimestamp) {
+                throw new InvalidArgumentException('Configured polls closing time is invalid or not after the opening time.');
+            }
+            $cfg->pollsCloseAt = (new DateTimeImmutable('@' . $parsedClose))->setTimezone($tzObj)->format('c');
             $cfg->pollsCloseTimestamp = $parsedClose;
             $cfg->votingWindowHours = $rawWinHrs > 0
                 ? $rawWinHrs
                 : max(1, (int)round(($parsedClose - $cfg->pollsOpenTimestamp) / 3600));
         } elseif ($rawWinHrs > 0) {
             $cfg->pollsCloseTimestamp = $cfg->pollsOpenTimestamp + ($rawWinHrs * 3600);
-            $cfg->pollsCloseAt = date('c', $cfg->pollsCloseTimestamp);
+            $cfg->pollsCloseAt = (new DateTimeImmutable('@' . $cfg->pollsCloseTimestamp))->setTimezone($tzObj)->format('c');
             $cfg->votingWindowHours = $rawWinHrs;
         } else {
             $cfg->pollsCloseAt = '';
@@ -283,9 +476,9 @@ class TenantConfig {
             $cfg->designFinalizedAt = trim((string)($design['finalizedAt'] ?? ''));
             $cfg->designFinalizedBy = mb_substr(trim((string)($design['finalizedBy'] ?? '')), 0, 120);
             $rawDeadline = trim((string)($design['editDeadlineAt'] ?? ''));
-            $parsedDeadline = $rawDeadline !== '' ? strtotime($rawDeadline) : false;
-            if ($parsedDeadline !== false && $parsedDeadline >= $minValidTs) {
-                $cfg->editDeadlineAt = $rawDeadline;
+            $parsedDeadline = $rawDeadline !== '' ? self::parseScheduleTimestamp($rawDeadline, $tzObj) : null;
+            if ($parsedDeadline !== null && $parsedDeadline >= $minValidTs) {
+                $cfg->editDeadlineAt = (new DateTimeImmutable('@' . $parsedDeadline))->setTimezone($tzObj)->format('c');
                 $cfg->editDeadlineTimestamp = $parsedDeadline;
             } else {
                 $cfg->editDeadlineAt = '';
@@ -339,30 +532,59 @@ class TenantConfig {
             if (!is_array($pos)) {
                 continue;
             }
+            if (count($normalizedPositions) >= self::MAX_POSITIONS) {
+                break;
+            }
             $posTitle = trim((string)($pos['title'] ?? ''));
             if ($posTitle === '') {
                 continue;
             }
-            $posId = strtolower(preg_replace('/[^a-z0-9_]+/i', '_', trim((string)($pos['id'] ?? $posTitle))));
-            $posId = trim($posId, '_') ?: ('pos_' . ($idx + 1));
-            if (isset($seenPosIds[$posId])) {
-                $posId .= '_' . ($idx + 1);
-            }
-            $seenPosIds[$posId] = true;
+            $posId = self::canonicalizePositionId((string)($pos['id'] ?? $posTitle), (int)$idx, $seenPosIds, $allowLegacyCompat);
 
             $rawCands = is_array($pos['candidates'] ?? null) ? $pos['candidates'] : [];
             $cands = [];
-            $seenCandNames = [];
+            $seenCandIds = [];
+            $seenCandKeys = [];
+            $seenNameCounts = [];
             foreach ($rawCands as $cIdx => $cand) {
                 if (!is_array($cand)) {
                     continue;
                 }
                 $cName = trim((string)($cand['name'] ?? ''));
-                if ($cName === '' || isset($seenCandNames[strtolower($cName)])) {
+                if ($cName === '') {
                     continue;
                 }
-                $seenCandNames[strtolower($cName)] = true;
-                $cId = trim((string)($cand['id'] ?? '')) ?: ($posId . '_cand_' . ($cIdx + 1));
+                $explicitId = trim((string)($cand['id'] ?? ''));
+                $voterId = isset($cand['voter_id']) && is_numeric($cand['voter_id']) ? (int)$cand['voter_id'] : 0;
+                $voterHash = trim((string)($cand['voter_token_hash'] ?? ''));
+                // Preserve exact stored display names on load so historical votes in `votes` are never orphaned;
+                // never collapse two differently named candidates whose explicit IDs collide (case-insensitively).
+                if ($voterId > 0) {
+                    $dedupKey = 'v:' . $voterId;
+                } elseif ($voterHash !== '') {
+                    $dedupKey = 'vh:' . strtolower($voterHash);
+                } elseif ($explicitId !== '') {
+                    $dedupKey = 'idname:' . strtolower($explicitId) . '|' . mb_strtolower($cName, 'UTF-8');
+                } else {
+                    $dedupKey = 'name:' . $cName;
+                }
+                if (isset($seenCandKeys[$dedupKey])) {
+                    continue;
+                }
+                $seenCandKeys[$dedupKey] = true;
+                $cId = $explicitId !== '' ? $explicitId : ($voterId > 0 ? ($posId . '_voter_' . $voterId) : ($posId . '_cand_' . ($cIdx + 1)));
+                $cIdSuffix = 2;
+                $baseCId = $cId;
+                while (isset($seenCandIds[strtolower($cId)])) {
+                    $cId = $baseCId . '_' . $cIdSuffix;
+                    $cIdSuffix++;
+                }
+                $seenCandIds[strtolower($cId)] = true;
+                $normNameKey = mb_strtolower($cName, 'UTF-8');
+                $seenNameCounts[$normNameKey] = ($seenNameCounts[$normNameKey] ?? 0) + 1;
+                if ($seenNameCounts[$normNameKey] > 1) {
+                    $cfg->ambiguousPositions[$posId][$normNameKey] = $cName;
+                }
                 $manifestoRaw = $cand['manifesto'] ?? ($cand['statements'] ?? []);
                 if (is_string($manifestoRaw)) {
                     $paragraphs = array_values(array_filter(array_map('trim', preg_split('/\R{2,}/', $manifestoRaw) ?: [])));
@@ -371,17 +593,24 @@ class TenantConfig {
                 } else {
                     $paragraphs = [];
                 }
-                $cands[] = [
+                $entry = [
                     'id'         => $cId,
                     'name'       => $cName,
                     'photo'      => trim((string)($cand['photoUrl'] ?? ($cand['photo'] ?? ''))),
                     'subtitle'   => trim((string)($cand['subtitle'] ?? '')),
                     'statements' => $paragraphs,
                 ];
+                if ($voterId > 0) {
+                    $entry['voter_id'] = $voterId;
+                }
+                if ($voterHash !== '') {
+                    $entry['voter_token_hash'] = strtolower($voterHash);
+                }
+                $cands[] = $entry;
             }
 
-            $rawSeats = max(1, (int)($pos['seats'] ?? 1));
-            $rawMax = max(1, (int)($pos['maxSelections'] ?? $rawSeats));
+            $rawSeats = max(1, min(self::MAX_SEATS_PER_POSITION, (int)($pos['seats'] ?? 1)));
+            $rawMax = max(1, min(self::MAX_SEATS_PER_POSITION, (int)($pos['maxSelections'] ?? $rawSeats)));
             if (empty($cands)) {
                 $seats = $rawSeats;
                 $maxSel = $rawMax;
@@ -389,22 +618,35 @@ class TenantConfig {
             } else {
                 $maxSel = max(1, min(count($cands), $rawMax));
                 $minSel = isset($pos['minSelections']) ? max(0, min($maxSel, (int)$pos['minSelections'])) : (!empty($pos['allowAbstain']) ? 0 : 1);
-                $seats = max(1, min(count($cands), (int)($pos['seats'] ?? $maxSel)));
+                $seats = max(1, min(count($cands), $rawSeats));
             }
 
             $normalizedPositions[] = [
-                'id'            => $posId,
-                'title'         => $posTitle,
-                'description'   => trim((string)($pos['description'] ?? '')),
-                'seats'         => $seats,
-                'minSelections' => $minSel,
-                'maxSelections' => $maxSel,
-                'candidates'    => $cands,
+                'id'                      => $posId,
+                'title'                   => $posTitle,
+                'description'             => trim((string)($pos['description'] ?? '')),
+                'seats'                   => $seats,
+                'configuredSeats'         => $rawSeats,
+                'minSelections'           => $minSel,
+                'maxSelections'           => $maxSel,
+                'configuredMaxSelections' => $rawMax,
+                'candidates'              => $cands,
             ];
         }
 
         if (empty($normalizedPositions)) {
             throw new InvalidArgumentException('Election configuration must contain at least one valid position.');
+        }
+        $totalMaxSelections = 0;
+        $totalSeats = 0;
+        foreach ($normalizedPositions as $np) {
+            $totalMaxSelections += (int)$np['maxSelections'];
+            $totalSeats += (int)$np['seats'];
+        }
+        if (!$allowLegacyCompat && ($totalMaxSelections > self::MAX_TOTAL_SELECTIONS || $totalSeats > self::MAX_TOTAL_SELECTIONS)) {
+            throw new InvalidArgumentException(
+                'Total ballot selections and nomination seats across all positions cannot exceed ' . self::MAX_TOTAL_SELECTIONS . '.'
+            );
         }
         $cfg->positions = $normalizedPositions;
 
@@ -481,11 +723,11 @@ class TenantConfig {
         if ($this->isDemo) {
             return null;
         }
+        if ($this->pollsStatusOverride === 'open') {
+            return 0;
+        }
         if ($this->editDeadlineTimestamp !== null) {
             return $this->editDeadlineTimestamp;
-        }
-        if ($this->pollsStatusOverride === 'open') {
-            return null;
         }
         return $this->pollsOpenTimestamp;
     }
@@ -511,6 +753,9 @@ class TenantConfig {
         if ($ts === null) {
             return 'Until design is confirmed';
         }
+        if ($ts <= 0) {
+            return 'Locked (polls open)';
+        }
         return $this->formatTimestamp($ts);
     }
 
@@ -523,6 +768,9 @@ class TenantConfig {
                 $when = $ts !== false ? (' on ' . $this->formatTimestamp($ts)) : (' on ' . $this->designFinalizedAt);
             }
             return "Portal design was formally confirmed and baked in stone{$when}{$who}.";
+        }
+        if ($this->pollsStatusOverride === 'open') {
+            return 'Polls are open for official voting — portal configuration is locked.';
         }
         if ($this->isEditDeadlinePassed($nowTs)) {
             $note = $this->editDeadlineNote !== '' ? (' (' . $this->editDeadlineNote . ')') : '';
@@ -556,7 +804,7 @@ class TenantConfig {
     }
 
     public function isVotingWindowExpired(?int $nowTs = null): bool {
-        if ($this->isDemo || $this->isSandbox() || $this->isDesignEditable() || EE_APP_ENV === 'preview') {
+        if ($this->isDemo || $this->isSandbox() || EE_APP_ENV === 'preview') {
             return false;
         }
         if (!$this->hasScheduledClose() || $this->pollsStatusOverride === 'open') {
@@ -566,20 +814,25 @@ class TenantConfig {
         return $now >= $this->pollsCloseTimestamp;
     }
 
-    public function isPollsOpenBySchedule(bool $isPractice = false): bool {
+    public function isPollsOpenBySchedule(bool $isPractice = false, ?int $nowTs = null): bool {
         if ($isPractice || $this->isDemo || $this->isSandbox() || EE_APP_ENV === 'preview') {
             return true;
         }
+        $now = $nowTs ?? time();
         if ($this->pollsStatusOverride === 'coming_soon') {
             return false;
         }
-        if ($this->isVotingWindowExpired()) {
+        // Official ballots MUST NOT open while an active live election is still in editable Review Mode
+        if ($this->isDesignEditable($now)) {
             return false;
         }
-        if ($this->pollsStatusOverride === 'open' || $this->isDesignEditable()) {
+        if ($this->isVotingWindowExpired($now)) {
+            return false;
+        }
+        if ($this->pollsStatusOverride === 'open') {
             return true;
         }
-        return time() >= $this->pollsOpenTimestamp;
+        return $now >= $this->pollsOpenTimestamp;
     }
 
     public function verifyRegistrarPin(string $submittedPin): bool {

@@ -15,6 +15,7 @@ use ElectionEngine\ReportGenerator;
 ee_start_session(true);
 
 $engine = new VoteEngine($tenant);
+$sessKey = $tenant->sessionKey();
 $clientIp = VoteEngine::getTrustedClientIp();
 $resultsUrl = $tenant->url('results');
 
@@ -24,25 +25,20 @@ $maxPerIpAttempts = 5;
 $roIdleTimeout = 1800;
 $roAbsoluteTimeout = 14400;
 
-$roLoginCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_login_csrf');
+$roLoginCsrfToken = ee_csrf_token($sessKey, 'ro_login_csrf');
 $rateLimit = $engine->checkRateLimit('ro_login', $clientIp, $lockoutWindow, $maxPerIpAttempts);
 $isLockedOut = !$rateLimit['allowed'];
 $remainingLockout = (int)$rateLimit['retry_after'];
-$authError = (string)ee_session_get($tenant->tenantId, 'ro_auth_error', '');
+$authError = (string)ee_session_get($sessKey, 'ro_auth_error', '');
 if ($authError !== '') {
-    ee_session_unset($tenant->tenantId, 'ro_auth_error');
+    ee_session_unset($sessKey, 'ro_auth_error');
 }
 
-// Enforce RO session idle & absolute expiry
-if (ee_session_get($tenant->tenantId, 'registrar_authenticated', false)) {
-    $authAt = (int)ee_session_get($tenant->tenantId, 'ro_auth_at', 0);
-    $lastActivity = (int)ee_session_get($tenant->tenantId, 'ro_last_activity', 0);
-    if ($authAt <= 0 || ($now - $authAt) > $roAbsoluteTimeout || ($lastActivity > 0 && ($now - $lastActivity) > $roIdleTimeout)) {
-        ee_session_unset($tenant->tenantId, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
-        $authError = 'Your Returning Officer session expired due to inactivity. Please sign in again.';
-    } else {
-        ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
-    }
+// Enforce RO session idle & absolute expiry (scoped to tenant instance)
+$wasRoAuthed = (bool)ee_session_get($sessKey, 'registrar_authenticated', false);
+$isAuthenticated = ee_is_ro_session($sessKey, $roIdleTimeout, $roAbsoluteTimeout);
+if ($wasRoAuthed && !$isAuthenticated) {
+    $authError = 'Your Returning Officer session expired due to inactivity. Please sign in again.';
 }
 
 // POST-only PIN Authentication
@@ -67,12 +63,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
-            ee_session_set($tenant->tenantId, 'registrar_authenticated', true);
-            ee_session_set($tenant->tenantId, 'ro_auth_at', $now);
-            ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
-            ee_session_set($tenant->tenantId, 'ro_csrf_token', bin2hex(random_bytes(24)));
-            ee_session_set($tenant->tenantId, 'ro_login_csrf', bin2hex(random_bytes(24)));
-            $roLoginCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_login_csrf');
+            ee_session_set($sessKey, 'registrar_authenticated', true);
+            ee_session_set($sessKey, 'ro_auth_at', $now);
+            ee_session_set($sessKey, 'ro_last_activity', $now);
+            ee_session_set($sessKey, 'ro_csrf_token', bin2hex(random_bytes(24)));
+            ee_session_set($sessKey, 'ro_login_csrf', bin2hex(random_bytes(24)));
+            $roLoginCsrfToken = ee_csrf_token($sessKey, 'ro_login_csrf');
         } else {
             $remaining = (int)$reservation['remaining'];
             if ($remaining <= 0) {
@@ -86,12 +82,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
     }
 }
 
-$isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false);
+$isAuthenticated = ee_is_ro_session($sessKey, $roIdleTimeout, $roAbsoluteTimeout);
 $isSuperAdmin = ee_is_super_admin_session();
 $isAgmMode = $tenant->isAgmMode();
-$roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
-$isDesignEditable = (!$tenant->isDemo && !$engine->isPollsFormallyClosed() && $tenant->isDesignEditable());
-$canResetElection = ($tenant->isDemo || $tenant->isSandbox() || $isDesignEditable || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
+$roCsrfToken = ee_csrf_token($sessKey, 'ro_csrf_token');
+$isDesignEditable = (!$tenant->isDemo && !$engine->isPollsFormallyClosed() && (!$tenant->isLiveProduction() || !$engine->hasOfficialBallots()) && $tenant->isDesignEditable());
+$canResetElection = ($tenant->isDemo || $tenant->isSandbox() || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development');
 $nomEngine = !empty($tenant->modules['nominations']) ? new NominationEngine($tenant) : null;
 $canResetNominations = ($nomEngine !== null && $nomEngine->canResetNominations());
 
@@ -115,16 +111,12 @@ if (!$isAuthenticated && $isAjaxRequest && ($_SERVER['REQUEST_METHOD'] ?? '') ==
     ]);
 }
 
-$flashMsg = (string)ee_session_get($tenant->tenantId, 'ro_flash_msg', '');
-$flashErr = (string)ee_session_get($tenant->tenantId, 'ro_flash_err', '');
-$lastEmailPreview = ee_session_get($tenant->tenantId, 'ro_last_email_preview', null);
-ee_session_unset($tenant->tenantId, 'ro_flash_msg', 'ro_flash_err', 'ro_last_email_preview');
+$flashMsg = (string)ee_session_get($sessKey, 'ro_flash_msg', '');
+$flashErr = (string)ee_session_get($sessKey, 'ro_flash_err', '');
+$lastEmailPreview = ee_session_get($sessKey, 'ro_last_email_preview', null);
+ee_session_unset($sessKey, 'ro_flash_msg', 'ro_flash_err', 'ro_last_email_preview');
 
-$scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
-$host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
-    ? $_SERVER['HTTP_HOST']
-    : 'elections.ericgitonga.com';
-$portalOrigin = $scheme . '://' . $host;
+$portalOrigin = ee_canonical_base_url();
 
 // Handle Authenticated POST Actions
 if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['action'])) {
@@ -134,7 +126,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
         if ($isAjaxRequest) {
             $sendJson(403, ['ok' => false, 'error' => 'Security token expired. Please refresh and try again.']);
         }
-        ee_session_set($tenant->tenantId, 'ro_flash_err', 'Security token expired. Please try that action again.');
+        ee_session_set($sessKey, 'ro_flash_err', 'Security token expired. Please try that action again.');
         header('Location: ' . $resultsUrl, true, 303);
         exit;
     }
@@ -147,16 +139,18 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
     try {
         switch ($action) {
             case 'logout':
-                ee_session_unset($tenant->tenantId, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
+                ee_session_unset($sessKey, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
                 if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                     session_regenerate_id(true);
                 }
-                ee_session_set($tenant->tenantId, 'ro_login_csrf', bin2hex(random_bytes(24)));
+                ee_session_set($sessKey, 'ro_login_csrf', bin2hex(random_bytes(24)));
                 break;
 
             case 'close_polls':
-                $engine->setPollsClosed(true, true, $tenant->isDemo || EE_APP_ENV === 'preview');
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls formally closed. Winners\' Dashboard, full written report, PDF download, and certified CSV exports are now unlocked.');
+                if (!$engine->setPollsClosed(true, true, $tenant->isDemo || EE_APP_ENV === 'preview')) {
+                    throw new \RuntimeException('Unable to persist poll closure right now. Please try again.');
+                }
+                ee_session_set($sessKey, 'ro_flash_msg', 'Polls formally closed. Winners\' Dashboard, full written report, PDF download, and certified CSV exports are now unlocked.');
                 break;
 
             case 'publish_results':
@@ -166,7 +160,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     : null;
                 $engine->setResultsPublished($pub, $reqMode);
                 $effMode = $engine->getPublicReportMode();
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', $pub
+                ee_session_set($sessKey, 'ro_flash_msg', $pub
                     ? ($effMode === 'winners_only'
                         ? 'Official Winners-Only Dashboard is now published to members (candidate vote counts stay hidden from public) at ' . $tenant->url('report') . '.'
                         : 'Official Winners\' Dashboard and full written election report are now published and shareable with members at ' . $tenant->url('report') . '.')
@@ -174,14 +168,29 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 break;
 
             case 'reopen_polls':
-                $engine->setPollsClosed(false, false, true);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Polls reopened (available in Demo/Preview mode only).');
+                if (!$engine->setPollsClosed(false, false, true)) {
+                    throw new \RuntimeException('Unable to reopen polls right now. Please try again.');
+                }
+                ee_session_set($sessKey, 'ro_flash_msg', 'Polls reopened (available in Demo/Preview mode only).');
                 break;
 
             case 'reset_election':
-                $engine->resetElectionState($tenant->isDemo || $tenant->isSandbox() || $isDesignEditable);
+                if ($tenant->isDemo) {
+                    $engine->resetElectionState(true);
+                } else {
+                    $expectedInst = $tenant->instanceId;
+                    TenantManager::withTenantLock($tenant->tenantId, static function () use ($tenant, $expectedInst): void {
+                        $fresh = TenantManager::loadTenant($tenant->tenantId, $tenant->baseUrlPath);
+                        if ($fresh === null || !hash_equals($expectedInst, $fresh->instanceId)) {
+                            throw new ElectionRuleException('This organization instance has changed or been activated; please refresh the dashboard.');
+                        }
+                        $freshEng = new VoteEngine($fresh);
+                        $allowFreshReset = $fresh->isSandbox() || EE_APP_ENV === 'preview' || EE_APP_ENV === 'development' || $fresh->isDesignEditable();
+                        $freshEng->resetElectionState($allowFreshReset);
+                    });
+                }
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'ro_flash_msg',
                     $isAgmMode
                         ? 'All test votes, turnout, run-offs, and attendance records have been reset cleanly.'
@@ -204,7 +213,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $nomParts[] = sprintf('%d populated ballot candidate%s', $nomReset['cleared_candidates'], $nomReset['cleared_candidates'] === 1 ? '' : 's');
                 }
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'ro_flash_msg',
                     'All nominations reset cleanly (removed ' . implode(', ', $nomParts) . '). Nominations period is now open for fresh testing.'
                 );
@@ -224,13 +233,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $singleElig = trim((string)($_POST['voter_eligible'] ?? 'Y')) ?: 'Y';
                     if ($singleName !== '') {
                         $buf = fopen('php://temp', 'r+');
-                        fputcsv($buf, [$singleName, $singleEmail, $singlePhone, $singleGroup, $singleElig]);
+                        fputcsv($buf, [$singleName, $singleEmail, $singlePhone, $singleGroup, $singleElig], ',', '"', '');
                         rewind($buf);
                         $csvInput = trim((string)stream_get_contents($buf));
                         fclose($buf);
                     }
                 }
-                $addedRes = TenantManager::addVotersToTenant($tenant->tenantId, $csvInput, $portalOrigin);
+                $addedRes = TenantManager::addVotersToTenant($tenant->tenantId, $csvInput, $portalOrigin, $tenant->instanceId);
                 $addedMsg = sprintf(
                     'Added %d accredited voter%s (total roll: %d). Existing voter access codes were unchanged.',
                     $addedRes['added'],
@@ -240,15 +249,15 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if ($addedRes['skipped'] > 0) {
                     $addedMsg .= sprintf(' (%d duplicate%s skipped.)', $addedRes['skipped'], $addedRes['skipped'] === 1 ? '' : 's');
                 }
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', $addedMsg);
+                ee_session_set($sessKey, 'ro_flash_msg', $addedMsg);
                 break;
 
             case 'remove_voter':
                 $redirectAnchor = '#portal-review';
                 $targetId = (int)($_POST['voter_id'] ?? 0);
-                $remRes = TenantManager::removeVoterFromTenant($tenant->tenantId, $targetId);
+                $remRes = TenantManager::removeVoterFromTenant($tenant->tenantId, $targetId, $tenant->instanceId);
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'ro_flash_msg',
                     sprintf('Removed "%s" from the accredited voter roll (remaining voters: %d).', $remRes['removed_name'], $remRes['voters_total'])
                 );
@@ -276,25 +285,25 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     'guide_nominations_window' => (string)($_POST['guide_nominations_window'] ?? ''),
                     'guide_custom_notices'     => (string)($_POST['guide_custom_notices'] ?? ''),
                     'guide_support_contact'    => (string)($_POST['guide_support_contact'] ?? ''),
-                ]);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Election timings, schedule, and constitutional modification deadline updated.');
+                ], $tenant->instanceId);
+                ee_session_set($sessKey, 'ro_flash_msg', 'Election timings, schedule, and constitutional modification deadline updated.');
                 break;
 
             case 'update_candidates':
                 $redirectAnchor = '#portal-review';
                 $rawPositions = isset($_POST['positions']) && is_array($_POST['positions']) ? $_POST['positions'] : [];
                 $posFiles = isset($_FILES['positions']) && is_array($_FILES['positions']) ? $_FILES['positions'] : [];
-                TenantManager::updateTenantPositionsAndCandidates($tenant->tenantId, $rawPositions, $posFiles);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Ballot positions and candidates updated successfully.');
+                TenantManager::updateTenantPositionsAndCandidates($tenant->tenantId, $rawPositions, $posFiles, $tenant->instanceId);
+                ee_session_set($sessKey, 'ro_flash_msg', 'Ballot positions and candidates updated successfully.');
                 break;
 
             case 'finalize_design':
                 $redirectAnchor = '#portal-review';
                 $resetTest = !isset($_POST['reset_test_data']) || $_POST['reset_test_data'] !== '0';
                 $actor = $isSuperAdmin ? 'Platform Administrator' : 'Returning Officer';
-                TenantManager::finalizeTenantDesign($tenant->tenantId, $actor, $resetTest);
+                TenantManager::finalizeTenantDesign($tenant->tenantId, $actor, $resetTest, $tenant->instanceId);
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'ro_flash_msg',
                     $resetTest
                         ? 'Portal design formally confirmed and baked in stone! Rehearsal ballots and counts were reset cleanly, and all pre-election edits are now permanently locked.'
@@ -308,10 +317,16 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $redirectAnchor = $voterId > 0 ? ('#voter-row-' . $voterId) : '';
                 $status = is_string($_POST['status'] ?? null) ? $_POST['status'] : '';
                 $proxyHolder = is_string($_POST['proxy_holder'] ?? null) ? $_POST['proxy_holder'] : null;
-                $engine->setAttendanceStatus($voterId, $status, $proxyHolder);
+                if (!$engine->setAttendanceStatus($voterId, $status, $proxyHolder)) {
+                    $ajaxErrorMsg = 'Unable to update member attendance right now (invalid status or database write failed).';
+                    if (!$isAjaxRequest) {
+                        ee_session_set($sessKey, 'ro_flash_err', $ajaxErrorMsg);
+                    }
+                    break;
+                }
                 $ajaxSuccessMsg = 'Member attendance updated.';
                 if (!$isAjaxRequest) {
-                    ee_session_set($tenant->tenantId, 'ro_flash_msg', $ajaxSuccessMsg);
+                    ee_session_set($sessKey, 'ro_flash_msg', $ajaxSuccessMsg);
                 }
                 break;
 
@@ -325,12 +340,12 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                         ? ($isAgmMode ? 'Early / absentee voting unlocked for member.' : 'Early voting unlocked for member.')
                         : 'Early voting access revoked.';
                     if (!$isAjaxRequest) {
-                        ee_session_set($tenant->tenantId, 'ro_flash_msg', $ajaxSuccessMsg);
+                        ee_session_set($sessKey, 'ro_flash_msg', $ajaxSuccessMsg);
                     }
                 } else {
                     $ajaxErrorMsg = 'Unable to update early voting permission (member may have already voted or polls are closed).';
                     if (!$isAjaxRequest) {
-                        ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+                        ee_session_set($sessKey, 'ro_flash_err', $ajaxErrorMsg);
                     }
                 }
                 break;
@@ -338,7 +353,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             case 'launch_runoff':
                 $posId = is_string($_POST['position_id'] ?? null) ? $_POST['position_id'] : null;
                 $launched = $engine->launchRunoffFromTie($posId);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', sprintf(
+                ee_session_set($sessKey, 'ro_flash_msg', sprintf(
                     'Tie-Break Run-Off Round %d opened for %s (%d seat%s).',
                     $launched['round_number'],
                     $launched['position_title'],
@@ -349,8 +364,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             case 'close_runoff':
                 $roundId = (int)($_POST['round_id'] ?? 0);
-                $engine->closeRunoffRound($roundId);
-                ee_session_set($tenant->tenantId, 'ro_flash_msg', 'Tie-break run-off round formally closed. Results are now unlocked.');
+                if (!$engine->closeRunoffRound($roundId)) {
+                    throw new \RuntimeException('Unable to close the specified tie-break run-off round (it may already be closed).');
+                }
+                ee_session_set($sessKey, 'ro_flash_msg', 'Tie-break run-off round formally closed. Results are now unlocked.');
                 break;
 
             case 'send_voter_email':
@@ -363,41 +380,49 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     throw new ElectionRuleException('No accredited voter dispatch roster found for this organization.');
                 }
                 $qData = $engine->getQuorumStats();
-                $rosterByName = [];
                 $rosterById = [];
                 foreach ($qData['roster'] as $rm) {
                     $rosterById[(int)$rm['id']] = $rm;
-                    $rosterByName[strtolower(trim((string)$rm['member_name']))] = $rm;
                 }
-                $existingLog = $engine->getLatestDispatchesByVoter();
                 $scope = (string)($_POST['dispatch_scope'] ?? 'single');
                 $targetVoterId = (int)($_POST['voter_id'] ?? 0);
+                $transportMode = Mailer::transportMode($tenant);
 
                 $sentCount = 0;
                 $failCount = 0;
+                $inFlightSkipped = 0;
                 $lastPreview = null;
                 $firstError = '';
 
                 foreach ($dispatchRows as $dr) {
-                    $matched = $rosterByName[strtolower(trim((string)$dr['member_name']))] ?? null;
-                    $vid = $matched ? (int)$matched['id'] : 0;
+                    $vid = isset($dr['voter_id']) ? (int)$dr['voter_id'] : 0;
+                    $matched = ($vid > 0 && isset($rosterById[$vid])) ? $rosterById[$vid] : null;
+                    if ($vid <= 0 || $matched === null) {
+                        continue;
+                    }
                     if ($scope === 'single') {
                         if ($vid !== $targetVoterId || $targetVoterId <= 0) {
                             continue;
                         }
                     } else {
-                        // Batch 'all_pending': skip already sent/simulated or already voted
-                        if ($vid > 0 && isset($existingLog[$vid]) && in_array((string)$existingLog[$vid]['status'], ['sent', 'simulated'], true)) {
+                        if (!empty($matched['consumed'])) {
                             continue;
                         }
-                        if ($matched && !empty($matched['consumed'])) {
-                            continue;
+                    }
+                    // Atomically claim dispatch slot under exclusive DB lock so concurrent RO sessions cannot double-send
+                    $skipReason = null;
+                    $slotId = $engine->claimDispatchSlot($vid, (string)($dr['email'] ?? ''), $transportMode, $scope !== 'single', $skipReason);
+                    if ($slotId === null) {
+                        if ($skipReason === 'sending') {
+                            $inFlightSkipped++;
                         }
+                        if ($scope === 'single') {
+                            break;
+                        }
+                        continue;
                     }
                     $res = Mailer::sendInvitation($tenant, $dr);
-                    if ($vid > 0) {
-                        $engine->recordDispatchEvent($vid, (string)($dr['email'] ?? ''), $res['status'], $res['transport'], $res['message']);
-                    }
+                    $engine->finalizeDispatchSlot($slotId, $res['status'], $res['transport'], $res['message']);
                     $lastPreview = array_merge($res['preview'], [
                         'status'    => $res['status'],
                         'transport' => $res['transport'],
@@ -419,28 +444,37 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 }
 
                 if ($lastPreview !== null) {
-                    ee_session_set($tenant->tenantId, 'ro_last_email_preview', $lastPreview);
+                    ee_session_set($sessKey, 'ro_last_email_preview', $lastPreview);
                 }
                 if ($sentCount > 0) {
                     $verb = ($tenant->isDemo || EE_APP_ENV === 'preview') ? 'Simulated live delivery of' : 'Dispatched';
-                    ee_session_set($tenant->tenantId, 'ro_flash_msg', "{$verb} {$sentCount} voter invitation email" . ($sentCount === 1 ? '' : 's') . '. Review the live email preview below.');
+                    $suffix = $inFlightSkipped > 0
+                        ? " ({$inFlightSkipped} pending-confirmation slot" . ($inFlightSkipped === 1 ? '' : 's') . ' skipped to prevent duplicate delivery.)'
+                        : '';
+                    ee_session_set($sessKey, 'ro_flash_msg', "{$verb} {$sentCount} voter invitation email" . ($sentCount === 1 ? '' : 's') . '. Review the live email preview below.' . $suffix);
                 } elseif ($firstError !== '') {
-                    ee_session_set($tenant->tenantId, 'ro_flash_err', $firstError);
+                    ee_session_set($sessKey, 'ro_flash_err', $firstError);
+                } elseif ($inFlightSkipped > 0) {
+                    ee_session_set(
+                        $sessKey,
+                        'ro_flash_msg',
+                        "Skipped {$inFlightSkipped} invitation" . ($inFlightSkipped === 1 ? '' : 's') . ' currently pending delivery confirmation. Wait 10 minutes and use single-member Resend if delivery was interrupted.'
+                    );
                 } else {
-                    ee_session_set($tenant->tenantId, 'ro_flash_msg', 'All eligible unvoted members with email addresses have already been dispatched.');
+                    ee_session_set($sessKey, 'ro_flash_msg', 'All eligible unvoted members with email addresses have already been dispatched.');
                 }
                 break;
         }
     } catch (ElectionRuleException $e) {
         $ajaxErrorMsg = $e->getMessage();
         if (!$isAjaxRequest) {
-            ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+            ee_session_set($sessKey, 'ro_flash_err', $ajaxErrorMsg);
         }
     } catch (\Throwable $e) {
         error_log('RO action error: ' . $e->getMessage());
         $ajaxErrorMsg = 'Action failed. Please try again.';
         if (!$isAjaxRequest) {
-            ee_session_set($tenant->tenantId, 'ro_flash_err', $ajaxErrorMsg);
+            ee_session_set($sessKey, 'ro_flash_err', $ajaxErrorMsg);
         }
     }
 
@@ -449,12 +483,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $sendJson(422, ['ok' => false, 'error' => $ajaxErrorMsg]);
         }
         $freshQuorum = $engine->getQuorumStats();
-        $freshVerified = $isAgmMode ? $engine->getVerifiedMeetingQuorum((int)$freshQuorum['required_count']) : null;
-        $freshQuorumSatisfied = !$tenant->quorumEnabled || (
-            $freshQuorum['required_count'] <= 0
-            || $freshQuorum['ballots_cast'] >= $freshQuorum['required_count']
-            || ($isAgmMode && ($freshQuorum['deliberative_count'] >= $freshQuorum['required_count'] || $freshVerified !== null))
-        );
+        $freshQuorumSatisfied = !empty($freshQuorum['is_quorum_met']);
         $freshPollsFormallyClosed = $engine->isPollsFormallyClosed();
         $freshBeforeTallyReveal = (!$tenant->isDemo && EE_APP_ENV !== 'preview' && $tenant->tallyRevealDelaySeconds > 0 && time() < $tenant->tallyRevealTimestamp);
         $freshCanClosePolls = !$freshPollsFormallyClosed && ($tenant->isDemo || EE_APP_ENV === 'preview' || (!$freshBeforeTallyReveal && $freshQuorumSatisfied));
@@ -501,38 +530,38 @@ $pollsClosed = $engine->isPollsClosed();
 $pollsFormallyClosed = $engine->isPollsFormallyClosed();
 $quorum = $isAuthenticated ? $engine->getQuorumStats() : null;
 $verifiedQuorum = ($quorum && $isAgmMode) ? $engine->getVerifiedMeetingQuorum((int)$quorum['required_count']) : null;
-$quorumSatisfied = !$tenant->quorumEnabled || ($quorum !== null && (
-    $quorum['required_count'] <= 0
-    || $quorum['ballots_cast'] >= $quorum['required_count']
-    || ($isAgmMode && ($quorum['deliberative_count'] >= $quorum['required_count'] || $verifiedQuorum !== null))
-));
+$quorumSatisfied = !$tenant->quorumEnabled || ($quorum !== null && !empty($quorum['is_quorum_met']));
 
 $isBeforeTallyReveal = (!$tenant->isDemo && EE_APP_ENV !== 'preview' && $tenant->tallyRevealDelaySeconds > 0 && time() < $tenant->tallyRevealTimestamp);
 $isTallySealed = $isBeforeTallyReveal || !$pollsFormallyClosed;
 $canClosePolls = !$pollsFormallyClosed && ($tenant->isDemo || EE_APP_ENV === 'preview' || (!$isBeforeTallyReveal && $quorumSatisfied));
 
-// CSV Exports (authenticated only)
+// CSV Exports (authenticated only; strict RFC 4180 CRLF & rectangular rows)
 if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
     $exportType = $_GET['export'];
-    $writeRow = static function ($stream, array $cells): void {
-        fputcsv($stream, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cells));
+    $writeRow = static function ($stream, array $cells, int $padCols = 0): void {
+        if ($padCols > 0 && count($cells) < $padCols) {
+            $cells = array_pad($cells, $padCols, '');
+        }
+        fputcsv($stream, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cells), ',', '"', '', "\r\n");
     };
     $slugPrefix = strtoupper($tenant->shortCode);
 
     if ($exportType === 'csv') {
-        if ($isTallySealed) {
+        $csvSnap = $engine->runInReadSnapshot(static function () use ($engine, $isBeforeTallyReveal): ?array {
+            if ($isBeforeTallyReveal || !$engine->isPollsFormallyClosed()) {
+                return null;
+            }
+            return $engine->getResults();
+        });
+        if ($csvSnap === null) {
             http_response_code(403);
             exit('Candidate results CSV remains sealed until polls are formally closed.');
         }
-        $res = $engine->getResults();
+        $res = $csvSnap;
         header('Content-Type: text/csv; charset=utf-8');
         header('Content-Disposition: attachment; filename="' . $slugPrefix . '_Election_Results_' . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
-        $writeRow($out, [$tenant->orgName . ' — Certified Election Results']);
-        $writeRow($out, ['Election', $tenant->electionTitle]);
-        $writeRow($out, ['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
-        $writeRow($out, ['Accredited Voters', $res['total_voters'], 'Ballots Cast', $res['ballots_cast'], 'Turnout %', $res['turnout_pct'] . '%']);
-        fputcsv($out, []);
         $writeRow($out, ['Position', 'Rank', 'Candidate Name', 'Votes', '% of Ballots', 'Status']);
         foreach ($res['positions'] as $posRes) {
             foreach ($posRes['classified']['rows'] as $row) {
@@ -554,9 +583,6 @@ if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
         $fileBase = $isAgmMode ? '_Quorum_Register_' : '_Voter_Turnout_';
         header('Content-Disposition: attachment; filename="' . $slugPrefix . $fileBase . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
-        $writeRow($out, [$tenant->orgName . ($isAgmMode ? ' — Quorum & Attendance Register' : ' — Accredited Voter Turnout Register')]);
-        $writeRow($out, ['Exported At', date('Y-m-d H:i:s') . ' ' . $tenant->timezoneAbbr]);
-        fputcsv($out, []);
         if ($isAgmMode) {
             $writeRow($out, ['ID', 'Member Name', 'Group', 'Attendance Status', 'Proxy Holder', 'Checked In At', 'Ballot Cast', 'Consumed Hour']);
             foreach ($rows as $r) {
@@ -604,21 +630,29 @@ if ($isAuthenticated && isset($_GET['export']) && is_string($_GET['export'])) {
 
     if ($exportType === 'runoff_csv') {
         $roundNum = (int)($_GET['round'] ?? 0);
-        $round = $engine->getRunoffRoundByNumber($roundNum);
-        if ($round === null || $round['status'] !== 'closed') {
+        $snap = $engine->runInReadSnapshot(static function () use ($engine, $roundNum): ?array {
+            $round = $engine->getRunoffRoundByNumber($roundNum);
+            if ($round === null || $round['status'] !== 'closed') {
+                return null;
+            }
+            $roRes = $engine->getRunoffResults($round['id']);
+            if (!is_array($roRes) || !is_array($roRes['classified']['rows'] ?? null)) {
+                return null;
+            }
+            return ['round' => $round, 'roRes' => $roRes];
+        });
+        if ($snap === null) {
             http_response_code(403);
             exit('Run-off CSV export is available only after the round is formally closed.');
         }
-        $roRes = $engine->getRunoffResults($round['id']);
+        $round = $snap['round'];
+        $roRes = $snap['roRes'];
         header('Content-Type: text/csv; charset=utf-8');
         header('Content-Disposition: attachment; filename="' . $slugPrefix . '_RunOff_Round_' . $roundNum . '_' . date('Ymd_His') . '.csv"');
         $out = fopen('php://output', 'w');
-        $writeRow($out, [$tenant->orgName . " — Tie-Break Run-Off Round {$roundNum} ({$round['position_title']})"]);
-        $writeRow($out, ['Seats to Fill', $round['seats_to_fill'], 'Ballots Cast', $roRes['ballots_cast'], 'Turnout %', $roRes['turnout_pct'] . '%']);
-        fputcsv($out, []);
-        $writeRow($out, ['Rank', 'Candidate Name', 'Votes', '% of Ballots', 'Status']);
+        $writeRow($out, ['Position', 'Round', 'Rank', 'Candidate Name', 'Votes', '% of Ballots', 'Status']);
         foreach ($roRes['classified']['rows'] as $row) {
-            $writeRow($out, [$row['display_rank'], $row['name'], $row['tally'], $row['percent'] . '%', $row['seat_status']]);
+            $writeRow($out, [$round['position_title'], $roundNum, $row['display_rank'], $row['name'], $row['tally'], $row['percent'] . '%', $row['seat_status']]);
         }
         fclose($out);
         exit;
@@ -1163,7 +1197,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                     <?php if (!empty($w['photo'])): ?>
                                         <img src="<?= htmlspecialchars((string)$w['photo']) ?>" alt="<?= htmlspecialchars((string)$w['candidate_name']) ?>" class="winner-avatar-img">
                                     <?php else: ?>
-                                        <div class="winner-avatar-initials"><?= htmlspecialchars(strtoupper(substr((string)$w['candidate_name'], 0, 2))) ?></div>
+                                        <div class="winner-avatar-initials"><?= htmlspecialchars(mb_strtoupper(mb_substr((string)$w['candidate_name'], 0, 2, 'UTF-8'), 'UTF-8')) ?></div>
                                     <?php endif; ?>
                                 </div>
                                 <div class="winner-card-body">
@@ -1290,6 +1324,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                 </tr>
                             <?php endforeach; ?>
                         </table>
+                    <?php elseif ($ro['status'] === 'void'): ?>
+                        <p style="font-size:0.86rem;color:#92400e;"><strong>Void Round (0 Ballots Cast):</strong> Closed without ballots; the prior cutoff tie remains open and a new run-off can be launched above.</p>
                     <?php else: ?>
                         <p style="font-size:0.86rem;color:var(--text-secondary);">Ballot box sealed while run-off voting is open. Members can reuse their existing personal voting link to cast a run-off ballot.</p>
                     <?php endif; ?>
@@ -1300,7 +1336,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
 
     <!-- Electorate Roster (AGM Attendance & Early Voting, or Standalone Turnout) -->
     <?php
-        $showEarlyVoteCol = ($tenant->allowEarlyVoting && !$pollsFormallyClosed);
+        $hasExistingEarlyGrants = !$pollsFormallyClosed && !empty(array_filter(
+            $quorum['roster'],
+            static fn(array $row): bool => empty($row['consumed']) && !empty($row['early_vote_allowed'])
+        ));
+        $showEarlyVoteCol = !$pollsFormallyClosed && ($tenant->allowEarlyVoting || $hasExistingEarlyGrants);
         $rosterHeading = $isAgmMode
             ? ($showEarlyVoteCol ? 'Accredited Electorate, Attendance &amp; Early Voting' : 'Accredited Electorate &amp; Attendance')
             : ($showEarlyVoteCol ? 'Accredited Voters &amp; Early Voting' : 'Accredited Voters &amp; Ballot Status');
@@ -1347,7 +1387,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                         <input type="hidden" name="action" value="set_attendance">
                                         <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">
                                         <input type="hidden" name="proxy_holder" value="<?= htmlspecialchars((string)($m['proxy_holder'] ?? '')) ?>">
-                                        <select name="status" class="attendance-status-select" aria-label="Attendance for <?= htmlspecialchars($m['member_name']) ?>" data-member-name="<?= htmlspecialchars($m['member_name']) ?>" data-current-status="<?= htmlspecialchars((string)$m['attendance_status']) ?>">
+                                        <select name="status" class="attendance-status-select" aria-label="Attendance for <?= htmlspecialchars($m['member_name']) ?>" data-member-name="<?= htmlspecialchars($m['member_name']) ?>" data-current-status="<?= htmlspecialchars((string)$m['attendance_status']) ?>"<?= $pollsFormallyClosed ? ' disabled title="Attendance is locked after formal poll closure"' : '' ?>>
                                             <?php foreach (['Pending', 'Present', 'Proxy', 'Apology'] as $st): ?>
                                                 <option value="<?= $st ?>" <?= ($m['attendance_status'] === $st) ? 'selected' : '' ?>><?= $st ?></option>
                                             <?php endforeach; ?>
@@ -1361,7 +1401,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             </td>
                             <?php if ($showEarlyVoteCol): ?>
                                 <td class="roster-cell roster-cell-early" data-label="Early Vote">
-                                    <?php if (empty($m['consumed'])): ?>
+                                    <?php if (empty($m['consumed']) && ($tenant->allowEarlyVoting || !empty($m['early_vote_allowed']))): ?>
                                         <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" class="roster-early-form">
                                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                                             <input type="hidden" name="action" value="toggle_early_vote">
@@ -1398,15 +1438,17 @@ require EE_ROOT . '/src/Views/layout_top.php';
         $mailMode = Mailer::transportMode($tenant);
         $mailModeLabel = Mailer::transportLabel($mailMode);
         $dispatchRowsForUi = !$tenant->isSandbox() ? TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin) : [];
-        $dispatchByName = [];
+        $dispatchById = [];
         foreach ($dispatchRowsForUi as $dr) {
-            $dispatchByName[strtolower(trim((string)$dr['member_name']))] = $dr;
+            if (!empty($dr['voter_id'])) {
+                $dispatchById[(int)$dr['voter_id']] = $dr;
+            }
         }
         $latestDispatches = $engine->getLatestDispatchesByVoter();
         $emailableCount = 0;
         $dispatchedCount = 0;
         foreach ($quorum['roster'] as $rm) {
-            $dr = $dispatchByName[strtolower(trim((string)$rm['member_name']))] ?? null;
+            $dr = $dispatchById[(int)$rm['id']] ?? null;
             $em = trim((string)($dr['email'] ?? ($rm['email'] ?? '')));
             if ($em !== '') {
                 $emailableCount++;
@@ -1494,7 +1536,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <?php foreach ($quorum['roster'] as $m): ?>
                             <?php
                                 $vid = (int)$m['id'];
-                                $dr = $dispatchByName[strtolower(trim((string)$m['member_name']))] ?? null;
+                                $dr = $dispatchById[$vid] ?? null;
                                 $memberEmail = trim((string)($dr['email'] ?? ($m['email'] ?? '')));
                                 $dLog = $latestDispatches[$vid] ?? null;
                                 $dStatus = $dLog ? (string)$dLog['status'] : 'not_sent';
@@ -1507,6 +1549,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                         <span style="color:#15803d;font-weight:600;">&#10003; Sent</span> <span style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars((string)$dLog['dispatched_at']) ?></span>
                                     <?php elseif ($dStatus === 'simulated'): ?>
                                         <span style="color:#1d4ed8;font-weight:600;">&#10003; Simulated</span> <span style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars((string)$dLog['dispatched_at']) ?></span>
+                                    <?php elseif ($dStatus === 'sending'): ?>
+                                        <span style="color:#b45309;font-weight:600;">&#9203; Pending Confirmation</span> <span style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars((string)$dLog['dispatched_at']) ?></span>
                                     <?php elseif ($dStatus === 'failed'): ?>
                                         <span style="color:#b91c1c;font-weight:600;">Failed</span>
                                     <?php else: ?>

@@ -71,7 +71,7 @@ class PlatformAuth {
     }
 
     public static function getUserById(int $id): ?array {
-        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at FROM platform_users WHERE id = :id LIMIT 1');
+        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version FROM platform_users WHERE id = :id LIMIT 1');
         $stmt->execute([':id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row ?: null;
@@ -79,7 +79,7 @@ class PlatformAuth {
 
     public static function listUsers(): array {
         return self::pdo()->query('
-            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at
+            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version
             FROM platform_users
             ORDER BY CASE status WHEN \'pending\' THEN 0 WHEN \'approved\' THEN 1 ELSE 2 END, id DESC
         ')->fetchAll(PDO::FETCH_ASSOC);
@@ -115,10 +115,11 @@ class PlatformAuth {
         $stmt = self::pdo()->prepare('
             UPDATE platform_users
             SET status = :status,
-                approved_at = CASE WHEN :status2 = \'approved\' THEN :now ELSE approved_at END
+                approved_at = CASE WHEN :status2 = \'approved\' THEN :now ELSE approved_at END,
+                session_version = CASE WHEN :status3 = \'suspended\' THEN session_version + 1 ELSE session_version END
             WHERE id = :id
         ');
-        $stmt->execute([':status' => $status, ':status2' => $status, ':now' => $now, ':id' => $userId]);
+        $stmt->execute([':status' => $status, ':status2' => $status, ':status3' => $status, ':now' => $now, ':id' => $userId]);
         return $stmt->rowCount() === 1;
     }
 
@@ -127,7 +128,7 @@ class PlatformAuth {
             throw new InvalidArgumentException('New password must be at least 8 characters long.');
         }
         $hash = password_hash($newPassword, PASSWORD_DEFAULT);
-        $stmt = self::pdo()->prepare('UPDATE platform_users SET password_hash = :hash WHERE id = :id');
+        $stmt = self::pdo()->prepare('UPDATE platform_users SET password_hash = :hash, session_version = session_version + 1 WHERE id = :id');
         $stmt->execute([':hash' => $hash, ':id' => $userId]);
         return $stmt->rowCount() === 1;
     }
@@ -197,10 +198,9 @@ class PlatformAuth {
             return 'Please enter your full name separated by a space.';
         }
 
-        // 5. DB-backed per-IP registration rate limit (max 3 per 15 min)
-        $rl = VoteEngine::reservePlatformAuthAttempt('self_register', $clientIp, 900, 3);
-        if (!$rl['allowed']) {
-            return 'Too many registration requests from this network. Please wait a few minutes and try again.';
+        // 5. Atomic DB-backed multi-tier registration rate limits (<=2/15m per IP, <=5/24h per IP, <=15/1h global)
+        if (!self::reserveRegistrationRateLimits($clientIp)) {
+            return 'Too many registration requests right now. Please wait before trying again.';
         }
 
         // 6. Single-use nonce replay lock
@@ -214,6 +214,423 @@ class PlatformAuth {
             return 'This registration form has already been submitted. Please refresh to submit another.';
         }
 
+        return null;
+    }
+
+    /**
+     * Atomically enforce per-IP 15m (<=2), per-IP 24h (<=5), and global 1h (<=15) registration limits.
+     */
+    private static function reserveRegistrationRateLimits(string $clientIp): bool {
+        $pdo = self::pdo();
+        $now = time();
+        $clientKey = hash_hmac('sha256', 'self_register:' . $clientIp, EE_PLATFORM_SECRET);
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $pdo->prepare("DELETE FROM auth_attempts WHERE scope = 'self_register' AND attempted_at < :cutoff")
+                ->execute([':cutoff' => $now - 86400]);
+
+            $stmt15 = $pdo->prepare("SELECT COUNT(*) FROM auth_attempts WHERE scope = 'self_register' AND client_key = :ck AND attempted_at >= :since");
+            $stmt15->execute([':ck' => $clientKey, ':since' => $now - 900]);
+            if ((int)$stmt15->fetchColumn() >= 2) {
+                $pdo->exec('ROLLBACK');
+                return false;
+            }
+
+            $stmt24 = $pdo->prepare("SELECT COUNT(*) FROM auth_attempts WHERE scope = 'self_register' AND client_key = :ck AND attempted_at >= :since");
+            $stmt24->execute([':ck' => $clientKey, ':since' => $now - 86400]);
+            if ((int)$stmt24->fetchColumn() >= 5) {
+                $pdo->exec('ROLLBACK');
+                return false;
+            }
+
+            $stmtGlobal = $pdo->prepare("SELECT COUNT(*) FROM auth_attempts WHERE scope = 'self_register' AND attempted_at >= :since");
+            $stmtGlobal->execute([':since' => $now - 3600]);
+            if ((int)$stmtGlobal->fetchColumn() >= 15) {
+                $pdo->exec('ROLLBACK');
+                return false;
+            }
+
+            $pdo->prepare("INSERT INTO auth_attempts (scope, client_key, attempted_at) VALUES ('self_register', :ck, :at)")
+                ->execute([':ck' => $clientKey, ':at' => $now]);
+
+            $pdo->exec('COMMIT');
+            return true;
+        } catch (\Throwable $e) {
+            @$pdo->exec('ROLLBACK');
+            return false;
+        }
+    }
+
+    /**
+     * Validate pixel dimensions and decoded memory budget before handing an image to GD.
+     *
+     * @return array{width: int, height: int, type: int}
+     */
+    public static function validateImageDimensions(string $tmpPath, int $maxDimension = 6000, int $maxPixels = 24000000): array {
+        $info = @getimagesize($tmpPath);
+        if (!is_array($info) || empty($info[0]) || empty($info[1])) {
+            throw new InvalidArgumentException('Uploaded image header is invalid or corrupted.');
+        }
+        $w = (int)$info[0];
+        $h = (int)$info[1];
+        $type = (int)($info[2] ?? 0);
+        if (!in_array($type, [IMAGETYPE_PNG, IMAGETYPE_JPEG, IMAGETYPE_WEBP], true)) {
+            throw new InvalidArgumentException('Unsupported image format. Only PNG, JPEG, and WebP are allowed.');
+        }
+        if ($w < 1 || $h < 1 || $w > $maxDimension || $h > $maxDimension || ($w * $h) > $maxPixels) {
+            throw new InvalidArgumentException(sprintf(
+                'Image dimensions (%dx%d) exceed the maximum allowed limit (%dx%d / %d MP).',
+                $w,
+                $h,
+                $maxDimension,
+                $maxDimension,
+                (int)round($maxPixels / 1000000)
+            ));
+        }
+        return ['width' => $w, 'height' => $h, 'type' => $type];
+    }
+
+    /**
+     * Decode PDF #XX hex-escaped name tokens (e.g. /J#61vaScript -> /JavaScript) for directive inspection.
+     */
+    private static function decodePdfHexNames(string $chunk): string {
+        return (string)preg_replace_callback('/#([0-9A-Fa-f]{2})/', static function (array $m): string {
+            $byte = hexdec($m[1]);
+            return ($byte >= 0x20 && $byte <= 0x7E) ? chr($byte) : $m[0];
+        }, $chunk);
+    }
+
+    /**
+     * Structural and deep active-content validation for uploaded PDF documents.
+     * Inspects both raw bytes (including #XX hex-escaped names) and boundedly decompressed
+     * /FlateDecode object streams to block scriptable or auto-executing PDF directives.
+     */
+    public static function validateSafePdfFile(string $tmpPath, int $maxBytes = 10485760): void {
+        if (!is_file($tmpPath) || !is_readable($tmpPath)) {
+            throw new InvalidArgumentException('Uploaded PDF file could not be read.');
+        }
+        $size = (int)filesize($tmpPath);
+        if ($size < 32 || $size > $maxBytes) {
+            throw new InvalidArgumentException('Uploaded PDF size is outside allowed bounds.');
+        }
+        $bytes = file_get_contents($tmpPath);
+        if (!is_string($bytes) || !preg_match('/^%PDF-[12]\.\d/s', $bytes)) {
+            throw new InvalidArgumentException('Invalid PDF header.');
+        }
+        $tail = substr($bytes, -2048);
+        if (!str_contains($tail, '%%EOF') || (!str_contains($bytes, '/Root') && !str_contains($bytes, 'xref'))) {
+            throw new InvalidArgumentException('PDF structure appears incomplete or malformed.');
+        }
+        $forbiddenRe = '/\/(?:JavaScript|JS|OpenAction|Launch|AA|RichMedia|EmbeddedFile|XFA|SubmitForm|ImportData|GoToR|GoToE)\b/i';
+        $decodedRaw = self::decodePdfHexNames($bytes);
+        if (preg_match($forbiddenRe, $bytes) || preg_match($forbiddenRe, $decodedRaw)) {
+            throw new InvalidArgumentException('PDF contains active scripts or embedded actions which are not permitted.');
+        }
+
+        // Boundedly inspect PDF streams using token-aware scanning (ignoring `%` comments and literal/hex strings),
+        // indirect-object dictionary lexing & strict /Length resolution; fail closed on non-object streams,
+        // unresolved indirect /Length, zero-byte Flate, or unreadable compressed streams.
+        $maxInflatedTotal = 20 * 1024 * 1024;
+        $inflatedTotal = 0;
+        $offset = 0;
+        $len = strlen($bytes);
+        $allowedImageFilters = ['DCTDecode', 'JPXDecode', 'CCITTFaxDecode', 'JBIG2Decode'];
+        while ($offset < $len && ($foundStream = self::findNextPdfStreamKeyword($bytes, $offset)) !== null) {
+            [$streamKeywordPos, $streamStart] = $foundStream;
+
+            // Locate the enclosing indirect object header `N M obj` preceding `stream` and lex its top-level dictionary
+            $winStart = max(0, $streamKeywordPos - 65536);
+            $window = substr($bytes, $winStart, $streamKeywordPos - $winStart);
+            if (!preg_match_all('/(?<![0-9A-Za-z_])\d+\s+\d+\s+obj(?![0-9A-Za-z_])/s', $window, $objMatches, PREG_OFFSET_CAPTURE) || empty($objMatches[0])) {
+                throw new InvalidArgumentException('PDF contains a stream outside a valid indirect object.');
+            }
+            $lastObj = end($objMatches[0]);
+            $cursor = $lastObj[1] + strlen($lastObj[0]);
+            $wLen = strlen($window);
+
+            // Skip whitespace & PDF `%` comments between `obj` and `<<`
+            while ($cursor < $wLen) {
+                $ch = $window[$cursor];
+                if ($ch === '%') {
+                    $nl = strcspn($window, "\r\n", $cursor);
+                    $cursor += $nl;
+                } elseif (str_contains(" \t\r\n\x0C\x00", $ch)) {
+                    $cursor++;
+                } else {
+                    break;
+                }
+            }
+            if ($cursor + 1 >= $wLen || $window[$cursor] !== '<' || $window[$cursor + 1] !== '<') {
+                throw new InvalidArgumentException('PDF stream indirect object is missing an enclosing dictionary.');
+            }
+
+            // Lex forward across the dictionary, ignoring literal strings `(...)`, hex strings `<...>`, and `%` comments,
+            // capturing only depth-1 top-level dictionary tokens so nested sub-dictionaries cannot spoof /Length or /Filter.
+            $depth = 0;
+            $topDictRaw = '';
+            $dictClosed = false;
+            while ($cursor < $wLen) {
+                $ch = $window[$cursor];
+                if ($ch === '%') {
+                    $cursor += strcspn($window, "\r\n", $cursor);
+                    continue;
+                }
+                if ($ch === '(') {
+                    // PDF literal string with balanced parentheses & backslash escapes
+                    $pDepth = 1;
+                    $cursor++;
+                    while ($cursor < $wLen && $pDepth > 0) {
+                        $sc = $window[$cursor];
+                        if ($sc === '\\') {
+                            $cursor += 2;
+                            continue;
+                        }
+                        if ($sc === '(') {
+                            $pDepth++;
+                        } elseif ($sc === ')') {
+                            $pDepth--;
+                        }
+                        $cursor++;
+                    }
+                    if ($pDepth !== 0) {
+                        throw new InvalidArgumentException('PDF stream dictionary contains an unterminated literal string.');
+                    }
+                    if ($depth === 1) {
+                        $topDictRaw .= ' ';
+                    }
+                    continue;
+                }
+                if ($ch === '<' && ($cursor + 1) < $wLen && $window[$cursor + 1] === '<') {
+                    $depth++;
+                    $cursor += 2;
+                    if ($depth === 2) {
+                        $topDictRaw .= ' ';
+                    }
+                    continue;
+                }
+                if ($ch === '>' && ($cursor + 1) < $wLen && $window[$cursor + 1] === '>') {
+                    $depth--;
+                    $cursor += 2;
+                    if ($depth === 0) {
+                        $dictClosed = true;
+                        break;
+                    }
+                    if ($depth < 0) {
+                        throw new InvalidArgumentException('PDF stream dictionary has unbalanced delimiters.');
+                    }
+                    continue;
+                }
+                if ($ch === '<') {
+                    // Hex string `<...>`
+                    $closeHex = strpos($window, '>', $cursor + 1);
+                    if ($closeHex === false) {
+                        throw new InvalidArgumentException('PDF stream dictionary contains an unterminated hex string.');
+                    }
+                    $cursor = $closeHex + 1;
+                    if ($depth === 1) {
+                        $topDictRaw .= ' ';
+                    }
+                    continue;
+                }
+                if ($depth === 1) {
+                    $topDictRaw .= $ch;
+                }
+                $cursor++;
+            }
+            if (!$dictClosed) {
+                throw new InvalidArgumentException('PDF stream dictionary is unbalanced or unterminated.');
+            }
+            // Only whitespace and comments may appear between closing `>>` and `stream`
+            while ($cursor < $wLen) {
+                $ch = $window[$cursor];
+                if ($ch === '%') {
+                    $cursor += strcspn($window, "\r\n", $cursor);
+                } elseif (str_contains(" \t\r\n\x0C\x00", $ch)) {
+                    $cursor++;
+                } else {
+                    throw new InvalidArgumentException('PDF contains unexpected tokens between stream dictionary and stream keyword.');
+                }
+            }
+
+            $topDict = self::decodePdfHexNames($topDictRaw);
+
+            // Strictly resolve stream /Length (fail closed on missing or unresolved indirect /Length)
+            $declaredLen = null;
+            if (preg_match('/\/Length\s+(\d+)\s+(\d+)\s+R\b/', $topDict, $mRef)) {
+                $objPattern = '/(?<![0-9A-Za-z_])' . preg_quote($mRef[1], '/') . '\s+' . preg_quote($mRef[2], '/') . '\s+obj\s+(\d+)\s+endobj(?![0-9A-Za-z_])/s';
+                if (preg_match($objPattern, $bytes, $mObjLen)) {
+                    $declaredLen = (int)$mObjLen[1];
+                } else {
+                    throw new InvalidArgumentException('PDF stream uses an unresolved indirect /Length reference that cannot be verified.');
+                }
+            } elseif (preg_match('/\/Length\s+(\d+)\b/', $topDict, $mLen)) {
+                $declaredLen = (int)$mLen[1];
+            } else {
+                throw new InvalidArgumentException('PDF stream is missing a valid /Length entry.');
+            }
+
+            if ($declaredLen < 0 || $declaredLen > $maxBytes || ($streamStart + $declaredLen) > $len) {
+                throw new InvalidArgumentException('PDF stream /Length is out of bounds.');
+            }
+            $afterSlice = substr($bytes, $streamStart + $declaredLen, 24);
+            if (!preg_match('/^(?:\r\n|\n|\r)?endstream(?![A-Za-z0-9_])/', $afterSlice, $mEnd)) {
+                throw new InvalidArgumentException('PDF stream /Length does not align with endstream boundary.');
+            }
+            $rawStream = substr($bytes, $streamStart, $declaredLen);
+            $offset = $streamStart + $declaredLen + strlen($mEnd[0]);
+
+            // Strictly resolve /Filter — reject indirect, unknown, or multi-stage filter chains
+            $filters = [];
+            if (preg_match('/\/Filter\b/i', $topDict)) {
+                if (preg_match('/\/Filter\s+\d+\s+\d+\s+R\b/i', $topDict)) {
+                    throw new InvalidArgumentException('PDF uses an indirect stream filter that cannot be verified.');
+                }
+                if (preg_match('/\/Filter\s*\[([^\]]*)\]/i', $topDict, $mArr)) {
+                    if (preg_match_all('/\/([A-Za-z0-9_-]+)/', $mArr[1], $mNames)) {
+                        $filters = $mNames[1];
+                    }
+                } elseif (preg_match('/\/Filter\s*\/([A-Za-z0-9_-]+)/i', $topDict, $mSingle)) {
+                    $filters = [$mSingle[1]];
+                }
+                if (empty($filters)) {
+                    throw new InvalidArgumentException('PDF declares an unreadable stream /Filter that cannot be verified.');
+                }
+            }
+
+            $isImageObject = (bool)preg_match('/\/Subtype\s*\/Image\b/i', $topDict);
+            $isImageOnlyFilter = false;
+            $isFlate = false;
+            if (!empty($filters)) {
+                if (count($filters) === 1 && strcasecmp($filters[0], 'FlateDecode') === 0) {
+                    $isFlate = true;
+                } elseif ($isImageObject && count($filters) === 1) {
+                    foreach ($allowedImageFilters as $allowedImgF) {
+                        if (strcasecmp($filters[0], $allowedImgF) === 0) {
+                            $isImageOnlyFilter = true;
+                            break;
+                        }
+                    }
+                }
+                if (!$isFlate && !$isImageOnlyFilter) {
+                    throw new InvalidArgumentException('PDF uses an unsupported encoded stream filter that cannot be verified.');
+                }
+            }
+
+            if ($isImageOnlyFilter || !$isFlate) {
+                continue;
+            }
+
+            // A valid FlateDecode stream is never zero bytes; fail closed if empty or unreadable
+            if ($rawStream === '') {
+                throw new InvalidArgumentException('PDF contains an empty /FlateDecode compressed stream that failed safety verification.');
+            }
+            if (strlen($rawStream) > $maxBytes) {
+                throw new InvalidArgumentException('PDF stream exceeds allowed size.');
+            }
+            $remaining = $maxInflatedTotal - $inflatedTotal;
+            if ($remaining <= 0) {
+                throw new InvalidArgumentException('PDF decompressed stream size exceeds safe inspection limits.');
+            }
+            $inflated = @gzuncompress($rawStream, $remaining + 1);
+            if ($inflated === false) {
+                $inflated = @gzinflate($rawStream, $remaining + 1);
+            }
+            if ($inflated === false) {
+                $trimmedPayload = rtrim($rawStream, "\r\n");
+                if ($trimmedPayload !== '' && $trimmedPayload !== $rawStream) {
+                    $inflated = @gzuncompress($trimmedPayload, $remaining + 1);
+                    if ($inflated === false) {
+                        $inflated = @gzinflate($trimmedPayload, $remaining + 1);
+                    }
+                }
+            }
+            if (!is_string($inflated)) {
+                throw new InvalidArgumentException('PDF contains an unreadable or oversized compressed stream that failed safety verification.');
+            }
+            if ($inflated !== '') {
+                $infLen = strlen($inflated);
+                $inflatedTotal += $infLen;
+                if ($inflatedTotal > $maxInflatedTotal) {
+                    throw new InvalidArgumentException('PDF decompressed stream size exceeds safe inspection limits.');
+                }
+                if (preg_match($forbiddenRe, $inflated) || preg_match($forbiddenRe, self::decodePdfHexNames($inflated))) {
+                    throw new InvalidArgumentException('PDF contains compressed active scripts or embedded actions which are not permitted.');
+                }
+            }
+        }
+    }
+
+    /**
+     * Locate the next PDF `stream` keyword in real token context (skipping `%` comments,
+     * balanced `(...)` literal strings, and `<...>` hex strings so harmless comments or text
+     * ending in `stream` never trigger false positives).
+     *
+     * @return array{0: int, 1: int}|null [keywordPos, streamDataStart]
+     */
+    private static function findNextPdfStreamKeyword(string $bytes, int $offset): ?array {
+        $len = strlen($bytes);
+        $i = $offset;
+        while ($i < $len) {
+            $skip = strcspn($bytes, '%(<s', $i);
+            $i += $skip;
+            if ($i >= $len) {
+                return null;
+            }
+            $ch = $bytes[$i];
+            if ($ch === '%') {
+                $i += strcspn($bytes, "\r\n", $i);
+                continue;
+            }
+            if ($ch === '(') {
+                $pDepth = 1;
+                $i++;
+                while ($i < $len && $pDepth > 0) {
+                    $sc = $bytes[$i];
+                    if ($sc === '\\') {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($sc === '(') {
+                        $pDepth++;
+                    } elseif ($sc === ')') {
+                        $pDepth--;
+                    }
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '<') {
+                if (($i + 1) < $len && $bytes[$i + 1] === '<') {
+                    $i += 2;
+                } else {
+                    $close = strpos($bytes, '>', $i + 1);
+                    if ($close === false) {
+                        $i++;
+                    } else {
+                        $i = $close + 1;
+                    }
+                }
+                continue;
+            }
+            // $ch === 's'
+            if (($i + 7) <= $len && substr($bytes, $i, 6) === 'stream') {
+                $prevOk = ($i === 0);
+                if (!$prevOk) {
+                    $pb = $bytes[$i - 1];
+                    $prevOk = !ctype_alnum($pb) && $pb !== '_';
+                }
+                if ($prevOk) {
+                    $after = $bytes[$i + 6];
+                    if ($after === "\n") {
+                        return [$i, $i + 7];
+                    }
+                    if ($after === "\r" && ($i + 7) < $len && $bytes[$i + 7] === "\n") {
+                        return [$i, $i + 8];
+                    }
+                }
+            }
+            $i++;
+        }
         return null;
     }
 
@@ -242,10 +659,7 @@ class PlatformAuth {
         $destDir = self::paymentProofsDir();
 
         if ($mime === 'application/pdf') {
-            $head = (string)file_get_contents($tmpPath, false, null, 0, 5);
-            if ($head !== '%PDF-') {
-                throw new InvalidArgumentException('Invalid PDF receipt file.');
-            }
+            self::validateSafePdfFile($tmpPath, 5 * 1024 * 1024);
             $fileName = $base . '.pdf';
             if (!copy($tmpPath, $destDir . '/' . $fileName)) {
                 throw new RuntimeException('Failed to store PDF receipt.');
@@ -258,26 +672,23 @@ class PlatformAuth {
             throw new InvalidArgumentException('Payment receipt must be a PNG, JPEG, WebP image, or PDF.');
         }
 
-        if (function_exists('imagecreatefromstring') && function_exists('imagepng')) {
-            $raw = file_get_contents($tmpPath);
-            $img = $raw !== false ? @imagecreatefromstring($raw) : false;
-            if ($img === false) {
-                throw new InvalidArgumentException('Uploaded receipt image is corrupted or invalid.');
-            }
-            $fileName = $base . '.png';
-            if (!imagepng($img, $destDir . '/' . $fileName, 6)) {
-                imagedestroy($img);
-                throw new RuntimeException('Failed to save sanitized receipt image.');
-            }
-            imagedestroy($img);
-            return $fileName;
+        $dims = self::validateImageDimensions($tmpPath, 6000, 24000000);
+
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagepng')) {
+            throw new RuntimeException('Image sanitization library (GD) is unavailable; upload cannot be processed safely.');
         }
 
-        $extMap = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/webp' => 'webp'];
-        $fileName = $base . '.' . $extMap[$mime];
-        if (!copy($tmpPath, $destDir . '/' . $fileName)) {
-            throw new RuntimeException('Failed to save payment receipt.');
+        $raw = file_get_contents($tmpPath);
+        $img = $raw !== false ? @imagecreatefromstring($raw) : false;
+        if ($img === false) {
+            throw new InvalidArgumentException('Uploaded receipt image is corrupted or invalid.');
         }
+        $fileName = $base . '.png';
+        if (!imagepng($img, $destDir . '/' . $fileName, 6)) {
+            imagedestroy($img);
+            throw new RuntimeException('Failed to save sanitized receipt image.');
+        }
+        imagedestroy($img);
         return $fileName;
     }
 
@@ -290,7 +701,9 @@ class PlatformAuth {
         string $amountKes,
         string $payerName,
         string $notes = '',
-        ?string $receiptFilename = null
+        ?string $receiptFilename = null,
+        ?string $expectedInstanceId = null,
+        ?int $requireOwnerUserId = null
     ): array {
         $tenantSlug = strtolower(trim($tenantSlug));
         $transactionRef = strtoupper(trim($transactionRef));
@@ -301,9 +714,6 @@ class PlatformAuth {
         if (!in_array($paymentMethod, $allowedMethods, true)) {
             $paymentMethod = 'M-Pesa';
         }
-        if (!TenantManager::tenantExists($tenantSlug)) {
-            throw new InvalidArgumentException('Target organization does not exist.');
-        }
         if (strlen($transactionRef) < 4 || strlen($transactionRef) > 80) {
             throw new InvalidArgumentException('Please enter a valid transaction / M-Pesa reference code.');
         }
@@ -311,29 +721,80 @@ class PlatformAuth {
             throw new InvalidArgumentException('Amount paid and payer name are required.');
         }
 
-        $now = date('Y-m-d H:i:s');
-        $pdo = self::pdo();
-        $stmt = $pdo->prepare('
-            INSERT INTO payment_submissions
-                (tenant_slug, submitted_by_user_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, notes, receipt_filename, status, submitted_at)
-            VALUES
-                (:slug, :uid, :email, :method, :ref, :amt, :payer, :notes, :file, \'pending\', :at)
-        ');
-        $stmt->execute([
-            ':slug'   => $tenantSlug,
-            ':uid'    => $userId,
-            ':email'  => $submittedByEmail,
-            ':method' => $paymentMethod,
-            ':ref'    => $transactionRef,
-            ':amt'    => mb_substr($amountKes, 0, 40),
-            ':payer'  => mb_substr($payerName, 0, 120),
-            ':notes'  => mb_substr(trim($notes), 0, 400),
-            ':file'   => $receiptFilename,
-            ':at'     => $now,
-        ]);
+        // Canonical lock hierarchy: tenant flock FIRST, platform SQLite write transaction SECOND
+        return TenantManager::withTenantLock($tenantSlug, static function () use (
+            $tenantSlug,
+            $userId,
+            $submittedByEmail,
+            $paymentMethod,
+            $transactionRef,
+            $amountKes,
+            $payerName,
+            $notes,
+            $receiptFilename,
+            $expectedInstanceId,
+            $requireOwnerUserId
+        ): array {
+            $tenantObj = TenantManager::loadTenant($tenantSlug);
+            if ($tenantObj === null) {
+                throw new InvalidArgumentException('Target organization does not exist.');
+            }
+            if ($expectedInstanceId !== null && $expectedInstanceId !== '' && !hash_equals($expectedInstanceId, $tenantObj->instanceId)) {
+                throw new InvalidArgumentException('Target organization instance changed while submitting payment. Please refresh and try again.');
+            }
+            if ($requireOwnerUserId !== null && ($tenantObj->ownerUserId === null || $tenantObj->ownerUserId !== $requireOwnerUserId)) {
+                throw new \RuntimeException('You do not have permission to submit payment for that organization.');
+            }
+            if ($tenantObj->isLiveProduction()) {
+                throw new InvalidArgumentException('This organization is already active for live voting.');
+            }
 
-        TenantManager::updateBillingStatus($tenantSlug, 'pending_verification', $transactionRef);
-        return self::getPaymentSubmission((int)$pdo->lastInsertId()) ?? [];
+            $now = date('Y-m-d H:i:s');
+            $pdo = self::pdo();
+            $pdo->exec('BEGIN IMMEDIATE');
+            try {
+                $stmt = $pdo->prepare('
+                    INSERT INTO payment_submissions
+                        (tenant_slug, tenant_instance_id, submitted_by_user_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, notes, receipt_filename, status, submitted_at)
+                    VALUES
+                        (:slug, :inst, :uid, :email, :method, :ref, :amt, :payer, :notes, :file, \'pending\', :at)
+                ');
+                $stmt->execute([
+                    ':slug'   => $tenantSlug,
+                    ':inst'   => $tenantObj->instanceId,
+                    ':uid'    => $userId,
+                    ':email'  => $submittedByEmail,
+                    ':method' => $paymentMethod,
+                    ':ref'    => $transactionRef,
+                    ':amt'    => mb_substr($amountKes, 0, 40),
+                    ':payer'  => mb_substr($payerName, 0, 120),
+                    ':notes'  => mb_substr(trim($notes), 0, 400),
+                    ':file'   => $receiptFilename,
+                    ':at'     => $now,
+                ]);
+                $newId = (int)$pdo->lastInsertId();
+                TenantManager::updateBillingStatus($tenantSlug, 'pending_verification', $transactionRef);
+                $pdo->exec('COMMIT');
+                return self::getPaymentSubmission($newId) ?? [];
+            } catch (\Throwable $e) {
+                @$pdo->exec('ROLLBACK');
+                throw $e;
+            }
+        });
+    }
+
+    public static function retirePendingPaymentsForTenant(string $tenantSlug, string $reason = 'Organization purged'): int {
+        $stmt = self::pdo()->prepare("
+            UPDATE payment_submissions
+            SET status = 'superseded', review_note = :note, reviewed_at = :at
+            WHERE tenant_slug = :slug AND status = 'pending'
+        ");
+        $stmt->execute([
+            ':note' => mb_substr($reason, 0, 300),
+            ':at'   => date('Y-m-d H:i:s'),
+            ':slug' => strtolower(trim($tenantSlug)),
+        ]);
+        return $stmt->rowCount();
     }
 
     public static function getPaymentSubmission(int $id): ?array {
@@ -356,27 +817,88 @@ class PlatformAuth {
         if (!in_array($decision, ['approved', 'rejected'], true)) {
             throw new InvalidArgumentException('Invalid review decision.');
         }
-        $sub = self::getPaymentSubmission($id);
-        if (!$sub) {
+        $initial = self::getPaymentSubmission($id);
+        if ($initial === null) {
             throw new InvalidArgumentException('Payment submission not found.');
         }
-
-        $now = date('Y-m-d H:i:s');
-        $stmt = self::pdo()->prepare('UPDATE payment_submissions SET status = :st, review_note = :note, reviewed_at = :at WHERE id = :id');
-        $stmt->execute([
-            ':st'   => $decision,
-            ':note' => mb_substr(trim($reviewNote), 0, 300),
-            ':at'   => $now,
-            ':id'   => $id,
-        ]);
-
-        $slug = (string)$sub['tenant_slug'];
-        if ($decision === 'approved') {
-            TenantManager::activateTenantAfterPayment($slug, (string)$sub['transaction_ref']);
-        } else {
-            TenantManager::updateBillingStatus($slug, 'sandbox', '');
+        $slug = strtolower(trim((string)$initial['tenant_slug']));
+        if ($slug === '') {
+            throw new InvalidArgumentException('Payment submission is missing target organization slug.');
         }
 
-        return self::getPaymentSubmission($id) ?? [];
+        // Canonical lock hierarchy: tenant flock FIRST, platform SQLite write transaction SECOND
+        return TenantManager::withTenantLock($slug, static function () use ($id, $slug, $decision, $reviewNote): array {
+            $pdo = self::pdo();
+            $now = date('Y-m-d H:i:s');
+            $note = mb_substr(trim($reviewNote), 0, 300);
+
+            $pdo->exec('BEGIN IMMEDIATE');
+            try {
+                $subStmt = $pdo->prepare('SELECT * FROM payment_submissions WHERE id = :id LIMIT 1');
+                $subStmt->execute([':id' => $id]);
+                $sub = $subStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$sub) {
+                    throw new InvalidArgumentException('Payment submission not found.');
+                }
+                if ((string)$sub['status'] !== 'pending') {
+                    throw new InvalidArgumentException('This payment submission has already been reviewed and cannot be modified.');
+                }
+                if (strtolower(trim((string)$sub['tenant_slug'])) !== $slug) {
+                    throw new InvalidArgumentException('Payment submission target mismatch.');
+                }
+
+                $recordedInst = trim((string)($sub['tenant_instance_id'] ?? ''));
+                $tenant = TenantManager::loadTenant($slug);
+                if ($tenant === null) {
+                    throw new InvalidArgumentException('Target organization no longer exists.');
+                }
+                if ($recordedInst !== '' && !hash_equals($tenant->instanceId, $recordedInst)) {
+                    throw new InvalidArgumentException('This payment submission belongs to an archived/purged instance of this organization and cannot be applied.');
+                }
+                if ($tenant->isLiveProduction()) {
+                    // Never downgrade or re-reset an already active live election
+                    if ($decision === 'rejected') {
+                        $upd = $pdo->prepare("UPDATE payment_submissions SET status = 'rejected', review_note = :note, reviewed_at = :at WHERE id = :id AND status = 'pending'");
+                        $upd->execute([':note' => $note !== '' ? $note : 'Superseded (organization already active)', ':at' => $now, ':id' => $id]);
+                        $pdo->exec('COMMIT');
+                        return self::getPaymentSubmission($id) ?? [];
+                    }
+                    throw new InvalidArgumentException('This organization is already active for live voting.');
+                }
+
+                // Conditional pending-only transition
+                $stmt = $pdo->prepare("UPDATE payment_submissions SET status = :st, review_note = :note, reviewed_at = :at WHERE id = :id AND status = 'pending'");
+                $stmt->execute([
+                    ':st'   => $decision,
+                    ':note' => $note,
+                    ':at'   => $now,
+                    ':id'   => $id,
+                ]);
+                if ($stmt->rowCount() !== 1) {
+                    throw new InvalidArgumentException('Payment submission was already reviewed by another session.');
+                }
+
+                if ($decision === 'approved') {
+                    // Supersede any other stale pending submissions for the same tenant
+                    $sup = $pdo->prepare("UPDATE payment_submissions SET status = 'superseded', review_note = 'Superseded by approved payment', reviewed_at = :at WHERE tenant_slug = :slug AND id != :id AND status = 'pending'");
+                    $sup->execute([':at' => $now, ':slug' => $slug, ':id' => $id]);
+                    TenantManager::activateTenantAfterPayment($slug, (string)$sub['transaction_ref']);
+                } else {
+                    // Only revert to sandbox if no other pending payment exists and tenant is not live
+                    $otherPending = $pdo->prepare("SELECT COUNT(*) FROM payment_submissions WHERE tenant_slug = :slug AND status = 'pending'");
+                    $otherPending->execute([':slug' => $slug]);
+                    if ((int)$otherPending->fetchColumn() === 0) {
+                        TenantManager::updateBillingStatus($slug, 'sandbox', '');
+                    }
+                }
+
+                $pdo->exec('COMMIT');
+            } catch (\Throwable $e) {
+                @$pdo->exec('ROLLBACK');
+                throw $e;
+            }
+
+            return self::getPaymentSubmission($id) ?? [];
+        });
     }
 }

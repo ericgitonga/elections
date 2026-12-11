@@ -20,7 +20,11 @@ jobs:
           extensions: pdo, pdo_sqlite, sqlite3, json, mbstring, zip, gd, fileinfo
 
       - name: PHP Syntax Lint
-        run: find . -name "*.php" -not -path "*/.git/*" -exec php -l {} \;
+        run: |
+          set -e
+          for f in $(git ls-files '*.php'); do
+            php -l "$f" >/dev/null
+          done
 
       - name: Setup Python & Playwright
         uses: actions/setup-python@v5

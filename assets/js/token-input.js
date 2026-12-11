@@ -18,6 +18,10 @@
 
             var prefix = cleanAlnum(group.getAttribute('data-token-prefix'));
             var allowLongSecond = group.getAttribute('data-allow-long-second') === '1';
+            var seg1Max = parseInt(group.getAttribute('data-seg1-len') || '6', 10);
+            if (seg1Max !== 4 && seg1Max !== 6) {
+                seg1Max = 6;
+            }
 
             function cleanAlnum(str) {
                 return String(str || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -27,7 +31,7 @@
                 if (allowLongSecond || p1 === 'TEST') {
                     return 7;
                 }
-                return 4;
+                return 6;
             }
 
             function syncHidden() {
@@ -41,11 +45,38 @@
 
             function parseCodeString(rawText) {
                 var trimmed = String(rawText || '').trim().toUpperCase();
+                var rawParts = trimmed.split(/[\s\-_]+/).map(cleanAlnum).filter(Boolean);
+                // Preserve 2-block separated codes (e.g. ABCDEF-123456) even when block 1 matches the org prefix
+                if (
+                    rawParts.length === 2
+                    && (
+                        rawParts[0] !== prefix
+                        || (rawParts[0].length === seg1Max && rawParts[1].length >= 4 && rawParts[1].length <= getPart2Max(rawParts[0]))
+                    )
+                ) {
+                    return {
+                        p1: rawParts[0].slice(0, 6),
+                        p2: rawParts[1].slice(0, Math.max(6, getPart2Max(rawParts[0])))
+                    };
+                }
+                if (rawParts.length >= 3 && prefix && rawParts[0] === prefix) {
+                    return {
+                        p1: rawParts[1].slice(0, 6),
+                        p2: rawParts[2].slice(0, Math.max(6, getPart2Max(rawParts[1])))
+                    };
+                }
                 if (prefix) {
                     var escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                     var sepMatch = trimmed.match(new RegExp('^' + escaped + '[\\s\\-_]+(.+)$'));
                     if (sepMatch) {
+                        var restDash = sepMatch[1].split(/[\s\-_]+/).map(cleanAlnum).filter(Boolean);
+                        if (restDash.length >= 2) {
+                            return { p1: restDash[0].slice(0, 6), p2: restDash[1].slice(0, Math.max(6, getPart2Max(restDash[0]))) };
+                        }
                         var rest = cleanAlnum(sepMatch[1]);
+                        if (rest.length >= 12) {
+                            return { p1: rest.slice(0, 6), p2: rest.slice(6, 12) };
+                        }
                         if (rest.length >= 6) {
                             var p1Sep = rest.slice(0, 4);
                             return { p1: p1Sep, p2: rest.slice(4, 4 + getPart2Max(p1Sep)) };
@@ -53,8 +84,17 @@
                     }
                 }
                 var alnum = cleanAlnum(trimmed);
-                if (prefix && alnum.indexOf(prefix) === 0 && alnum.length > 8 && alnum !== 'TESTPREVIEW') {
+                var expectedPayloadLen = seg1Max + 6;
+                if (prefix && alnum.indexOf(prefix) === 0 && alnum.length > expectedPayloadLen && alnum !== 'TESTPREVIEW') {
                     alnum = alnum.slice(prefix.length);
+                } else if (prefix && seg1Max === 4 && alnum.indexOf(prefix) === 0 && alnum.length > 8 && alnum.length < 12 && alnum !== 'TESTPREVIEW') {
+                    alnum = alnum.slice(prefix.length);
+                }
+                if (alnum.length >= 12) {
+                    return { p1: alnum.slice(0, 6), p2: alnum.slice(6, 12) };
+                }
+                if (alnum.length <= seg1Max) {
+                    return { p1: alnum, p2: '' };
                 }
                 var p1 = alnum.slice(0, 4);
                 var p2 = alnum.slice(4, 4 + getPart2Max(p1));
@@ -85,8 +125,8 @@
                     return;
                 }
 
-                // Trailing dash or space after 1-4 chars advances cleanly to part2
-                if (/[\-\s]$/.test(raw) && clean.length >= 1 && clean.length <= 4) {
+                // Trailing dash or space after 1..seg1Max chars advances cleanly to part2
+                if (/[\-\s]$/.test(raw) && clean.length >= 1 && clean.length <= seg1Max) {
                     part1.value = clean;
                     syncHidden();
                     part2.focus();
@@ -94,8 +134,8 @@
                     return;
                 }
 
-                // Multi-segment entry, autofill, or overflow beyond 4 chars
-                if (clean.length > 4 || (/[\-\s]/.test(raw) && clean.length > 0)) {
+                // Multi-segment entry, autofill, or overflow beyond seg1Max chars
+                if (clean.length > seg1Max || (/[\-\s]/.test(raw) && clean.length > 0)) {
                     var parsed = parseCodeString(raw);
                     part1.value = parsed.p1;
                     if (parsed.p2 !== '' && (part2.value === '' || parsed.p2.length > 1 || /[\-\s]/.test(raw))) {
@@ -110,7 +150,7 @@
                 var atEnd = part1.selectionStart === raw.length;
                 part1.value = clean;
                 syncHidden();
-                if (clean.length === 4 && atEnd) {
+                if (clean.length === seg1Max && atEnd) {
                     part2.focus();
                     if (part2.value === '') {
                         part2.setSelectionRange(0, 0);
@@ -129,12 +169,13 @@
                     return;
                 }
 
-                // User accidentally typed the org prefix across part1 + part2 (e.g. DEMO + VOTR0)
+                // User accidentally typed the org prefix across part1 + part2 (only strip when combined exceeds a full code)
                 var combined = p1Clean + p2Clean;
-                if (prefix && combined.indexOf(prefix) === 0 && combined.length > 8 && combined !== 'TESTPREVIEW') {
+                var fullCodeLen = seg1Max + getPart2Max(p1Clean);
+                if (prefix && combined.indexOf(prefix) === 0 && combined.length > fullCodeLen && combined !== 'TESTPREVIEW') {
                     var stripped = combined.slice(prefix.length);
-                    var nextP1 = stripped.slice(0, 4);
-                    var nextP2 = stripped.slice(4, 4 + getPart2Max(nextP1));
+                    var nextP1 = stripped.slice(0, seg1Max);
+                    var nextP2 = stripped.slice(seg1Max, seg1Max + getPart2Max(nextP1));
                     applyParsed({ p1: nextP1, p2: nextP2 });
                     return;
                 }
@@ -204,8 +245,22 @@
                     return;
                 }
                 var clean = cleanAlnum(text);
-                // If pasting a short 1-4 char block into part2 while part1 is already complete, only fill part2
-                if (e.target === part2 && cleanAlnum(part1.value).length === 4 && clean.length <= getPart2Max(cleanAlnum(part1.value)) && !/[\-\s]/.test(text.trim())) {
+                var p1Now = cleanAlnum(part1.value);
+                // If pasting a single block into part1 (no separators, <= seg1Max chars), only fill part1 without clobbering part2
+                if (e.target === part1 && clean.length > 0 && clean.length <= seg1Max && !/[\-\s]/.test(text.trim())) {
+                    e.preventDefault();
+                    part1.value = clean;
+                    syncHidden();
+                    if (clean.length === seg1Max) {
+                        part2.focus();
+                        part2.setSelectionRange(part2.value.length, part2.value.length);
+                    } else {
+                        part1.setSelectionRange(part1.value.length, part1.value.length);
+                    }
+                    return;
+                }
+                // If pasting just the second block into part2 while part1 is already complete (4 or seg1Max chars), only fill part2
+                if (e.target === part2 && (p1Now.length === seg1Max || p1Now.length === 4) && clean.length <= getPart2Max(p1Now) && !/[\-\s]/.test(text.trim())) {
                     e.preventDefault();
                     part2.value = clean;
                     syncHidden();
@@ -224,7 +279,7 @@
                 if (e.target === part1 || e.target === part2) {
                     return;
                 }
-                if (cleanAlnum(part1.value).length < 4) {
+                if (cleanAlnum(part1.value).length < seg1Max) {
                     part1.focus();
                 } else {
                     part2.focus();

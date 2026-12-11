@@ -159,11 +159,7 @@ $flashSuccess = (string)ee_session_get('__platform__', 'admin_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'admin_flash_err', '');
 ee_session_unset('__platform__', 'admin_flash_ok', 'admin_flash_err');
 
-$scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') == '443')) ? 'https' : 'http';
-$host = (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && preg_match('/^[a-zA-Z0-9.:-]+$/', $_SERVER['HTTP_HOST']))
-    ? $_SERVER['HTTP_HOST']
-    : 'elections.ericgitonga.com';
-$portalOrigin = $scheme . '://' . $host;
+$portalOrigin = ee_canonical_base_url();
 
 // Helper to build cross-joined org & organizer data
 $loadDashboardData = static function (): array {
@@ -243,7 +239,7 @@ if ($isSuperAdmin && isset($_GET['export']) && is_string($_GET['export'])) {
         header('Content-Disposition: attachment; filename="Societies_Elections_Organizations_' . date('Ymd_His') . '.csv"');
         header('X-Content-Type-Options: nosniff');
         $out = fopen('php://output', 'w');
-        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c));
+        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c), ',', '"', '', "\r\n");
         $writeRow([
             'Organization Name', 'Slug', 'Short Code', 'Election Title', 'Election Mode',
             'Billing Status', 'Poll Status', 'Owner Name', 'Owner Email', 'Signed Up At',
@@ -285,7 +281,7 @@ if ($isSuperAdmin && isset($_GET['export']) && is_string($_GET['export'])) {
         header('Content-Disposition: attachment; filename="Societies_Elections_Organizers_' . date('Ymd_His') . '.csv"');
         header('X-Content-Type-Options: nosniff');
         $out = fopen('php://output', 'w');
-        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c));
+        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c), ',', '"', '', "\r\n");
         $writeRow([
             'User ID', 'Full Name', 'Email', 'Organization Hint', 'Account Status',
             'Signup Source', 'Signed Up At', 'Approved At', 'Provisioned Instances', 'Instance Slugs',
@@ -334,7 +330,7 @@ if ($isSuperAdmin && isset($_GET['download']) && is_string($_GET['download'])) {
         header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $slug) . '_voter_dispatch_' . date('Ymd_His') . '.csv"');
         header('X-Content-Type-Options: nosniff');
         $out = fopen('php://output', 'w');
-        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c));
+        $writeRow = static fn(array $c) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $c), ',', '"', '', "\r\n");
         $writeRow(['Member Name', 'Email', 'Telephone', 'Group', 'Voting Eligible', 'Access Code', 'Personal Voting Link']);
         foreach ($dispatchRows as $r) {
             $writeRow([
@@ -391,7 +387,8 @@ if ($isSuperAdmin && isset($_GET['download']) && is_string($_GET['download'])) {
         header('Content-Type: ' . ($mimeMap[$ext] ?? 'application/octet-stream'));
         header('Content-Length: ' . (string)filesize($full));
         header('X-Content-Type-Options: nosniff');
-        header('Content-Disposition: inline; filename="' . basename($full) . '"');
+        header('Content-Security-Policy: sandbox');
+        header('Content-Disposition: ' . ($ext === 'pdf' ? 'attachment' : 'inline') . '; filename="' . basename($full) . '"');
         readfile($full);
         exit;
     }
@@ -452,9 +449,12 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
         } elseif ($act === 'upload_governing_doc') {
             $redirectHash = '#organizations';
             $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
-            if (!TenantManager::tenantExists($slug)) {
+            $tenantObj = TenantManager::loadTenant($slug);
+            if ($tenantObj === null) {
                 throw new \InvalidArgumentException("Organization '{$slug}' not found.");
             }
+            $docEngine = new VoteEngine($tenantObj);
+            TenantManager::assertDesignEditable($tenantObj, $docEngine);
             if (
                 !isset($_FILES['governing_doc'])
                 || !is_array($_FILES['governing_doc'])
@@ -516,14 +516,18 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
             $redirectHash = '#organizers';
             $uid = (int)($_POST['user_id'] ?? 0);
             $st = (string)($_POST['status'] ?? '');
-            PlatformAuth::setUserStatus($uid, $st);
+            if (!PlatformAuth::setUserStatus($uid, $st)) {
+                throw new \InvalidArgumentException('Organizer account not found; status was not changed.');
+            }
             ee_session_set('__platform__', 'admin_flash_ok', "Organizer account status updated to '{$st}'.");
         } elseif ($act === 'reset_user_password') {
             $redirectHash = '#organizers';
             $uid = (int)($_POST['user_id'] ?? 0);
             $newPw = (string)($_POST['new_password'] ?? '');
-            PlatformAuth::resetUserPassword($uid, $newPw);
-            ee_session_set('__platform__', 'admin_flash_ok', 'Organizer password updated successfully.');
+            if (!PlatformAuth::resetUserPassword($uid, $newPw)) {
+                throw new \InvalidArgumentException('Organizer account not found; password was not changed.');
+            }
+            ee_session_set('__platform__', 'admin_flash_ok', 'Organizer password updated successfully (prior sessions revoked).');
         }
     } catch (\Throwable $e) {
         ee_session_set('__platform__', 'admin_flash_err', $e->getMessage());

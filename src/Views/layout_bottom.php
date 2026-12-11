@@ -39,9 +39,12 @@
         <?php endif; ?>
 
         <?php if ($tenant->privacyLawName !== ''): ?>
-        <div class="dpa-footer-notice" style="margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid rgba(255,255,255,0.12); font-size: 0.78rem; color: #cbd5e1; max-width: 680px; margin-left: auto; margin-right: auto; line-height: 1.55;">
-            <strong>Privacy &amp; Ballot Secrecy Notice (<?= htmlspecialchars($tenant->privacyLawName) ?>):</strong>
-            Voter eligibility records are physically decoupled from cast ballot selections. No administrator, Returning Officer, or system operator can trace any ballot back to an individual voter.
+        <div class="dpa-footer-notice" style="margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid rgba(255,255,255,0.12); font-size: 0.78rem; color: #cbd5e1; max-width: 720px; margin-left: auto; margin-right: auto; line-height: 1.55;">
+            <strong>Privacy, Telemetry &amp; Ballot Secrecy Notice (<?= htmlspecialchars($tenant->privacyLawName) ?>):</strong>
+            Voter eligibility records are physically decoupled from cast ballot selections so no Returning Officer or operator can trace any ballot to a voter.
+            For portal security and diagnostics, page requests record the requested route, visit timestamp, masked IP address, browser user agent/device category, and credential category (e.g. Member Token or Practice Sandbox)&mdash;never raw access codes or ballot selections.
+            Operational logs are accessible only to authorized election/platform administrators, pruned after 90 days (or 5,000 records, whichever comes first), and never shared with third-party trackers.
+            To exercise data access, correction, or erasure rights, contact <?= htmlspecialchars($tenant->contactLabel) ?>.
         </div>
         <?php endif; ?>
 

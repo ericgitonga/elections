@@ -30,6 +30,7 @@ if (empty($tenant->modules['nominations'])) {
 
 $voteEngine = new VoteEngine($tenant);
 $nomEngine = new NominationEngine($tenant);
+$sessKey = $tenant->sessionKey();
 $clientIp = VoteEngine::getTrustedClientIp();
 $committeeUrl = $tenant->url('nominations');
 $nominateUrl = $tenant->url('nominate');
@@ -40,22 +41,17 @@ $maxPerIpAttempts = 5;
 $roIdleTimeout = 1800;
 $roAbsoluteTimeout = 14400;
 
-$roLoginCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_login_csrf');
+$roLoginCsrfToken = ee_csrf_token($sessKey, 'ro_login_csrf');
 $rateLimit = $voteEngine->checkRateLimit('ro_login', $clientIp, $lockoutWindow, $maxPerIpAttempts);
 $isLockedOut = !$rateLimit['allowed'];
 $remainingLockout = (int)$rateLimit['retry_after'];
 $authError = '';
 
-// Enforce RO / Electoral Committee session idle & absolute expiry
-if (ee_session_get($tenant->tenantId, 'registrar_authenticated', false)) {
-    $authAt = (int)ee_session_get($tenant->tenantId, 'ro_auth_at', 0);
-    $lastActivity = (int)ee_session_get($tenant->tenantId, 'ro_last_activity', 0);
-    if ($authAt <= 0 || ($now - $authAt) > $roAbsoluteTimeout || ($lastActivity > 0 && ($now - $lastActivity) > $roIdleTimeout)) {
-        ee_session_unset($tenant->tenantId, 'registrar_authenticated', 'ro_auth_at', 'ro_last_activity', 'ro_csrf_token');
-        $authError = 'Your Electoral Committee session expired due to inactivity. Please sign in again.';
-    } else {
-        ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
-    }
+// Enforce RO / Electoral Committee session idle & absolute expiry (scoped to tenant instance)
+$wasAuthedBeforeCheck = (bool)ee_session_get($sessKey, 'registrar_authenticated', false);
+$isAuthenticated = ee_is_ro_session($sessKey, $roIdleTimeout, $roAbsoluteTimeout);
+if ($wasAuthedBeforeCheck && !$isAuthenticated) {
+    $authError = 'Your Electoral Committee session expired due to inactivity. Please sign in again.';
 }
 
 // POST-only PIN Authentication
@@ -80,11 +76,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
-            ee_session_set($tenant->tenantId, 'registrar_authenticated', true);
-            ee_session_set($tenant->tenantId, 'ro_auth_at', $now);
-            ee_session_set($tenant->tenantId, 'ro_last_activity', $now);
-            ee_session_set($tenant->tenantId, 'ro_csrf_token', bin2hex(random_bytes(24)));
-            ee_session_set($tenant->tenantId, 'ro_login_csrf', bin2hex(random_bytes(24)));
+            ee_session_set($sessKey, 'registrar_authenticated', true);
+            ee_session_set($sessKey, 'ro_auth_at', $now);
+            ee_session_set($sessKey, 'ro_last_activity', $now);
+            ee_session_set($sessKey, 'ro_csrf_token', bin2hex(random_bytes(24)));
+            ee_session_set($sessKey, 'ro_login_csrf', bin2hex(random_bytes(24)));
             header('Location: ' . $committeeUrl, true, 303);
             exit;
         } else {
@@ -100,9 +96,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && array_key_exists('pin', $_P
     }
 }
 
-$isAuthenticated = (bool)ee_session_get($tenant->tenantId, 'registrar_authenticated', false);
-$roCsrfToken = ee_csrf_token($tenant->tenantId, 'ro_csrf_token');
-$isEditable = ($tenant->isDemo || (!$voteEngine->isPollsFormallyClosed() && $tenant->isDesignEditable()));
+$isAuthenticated = ee_is_ro_session($sessKey, $roIdleTimeout, $roAbsoluteTimeout);
+$roCsrfToken = ee_csrf_token($sessKey, 'ro_csrf_token');
+$isEditable = ($tenant->isDemo || (!$voteEngine->isPollsFormallyClosed() && (!$tenant->isLiveProduction() || !$voteEngine->hasOfficialBallots()) && $tenant->isDesignEditable()));
 $canResetNominations = $nomEngine->canResetNominations();
 
 $isAjaxRequest = (
@@ -136,7 +132,7 @@ if ($isAuthenticated && isset($_GET['export']) && $_GET['export'] === 'accepted_
     header('Content-Disposition: attachment; filename="' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId) . '_accepted_nominees_' . date('Ymd_His') . '.csv"');
     header('X-Content-Type-Options: nosniff');
     $out = fopen('php://output', 'w');
-    $writeRow = static fn(array $cols) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cols));
+    $writeRow = static fn(array $cols) => fputcsv($out, array_map([VoteEngine::class, 'sanitizeCsvCell'], $cols), ',', '"', '');
     $writeRow(['Position', 'Nominee Name', 'Member Group', 'Email', 'Online Nominations', 'Photo Ready', 'Write-Up Ready', 'Suggested Photo Filename', 'Suggested Write-Up Filename']);
     foreach ($reg['positions'] as $posBlock) {
         foreach ($posBlock['nominees'] as $nom) {
@@ -161,11 +157,11 @@ if ($isAuthenticated && isset($_GET['export']) && $_GET['export'] === 'accepted_
     exit;
 }
 
-$flashOk = (string)ee_session_get($tenant->tenantId, 'nomc_flash_ok', '');
-$flashErr = (string)ee_session_get($tenant->tenantId, 'nomc_flash_err', '');
-$lastUploadReport = ee_session_get($tenant->tenantId, 'nomc_upload_report', null);
-$lastEmailPreview = ee_session_get($tenant->tenantId, 'nomc_email_preview', null);
-ee_session_unset($tenant->tenantId, 'nomc_flash_ok', 'nomc_flash_err', 'nomc_upload_report', 'nomc_email_preview');
+$flashOk = (string)ee_session_get($sessKey, 'nomc_flash_ok', '');
+$flashErr = (string)ee_session_get($sessKey, 'nomc_flash_err', '');
+$lastUploadReport = ee_session_get($sessKey, 'nomc_upload_report', null);
+$lastEmailPreview = ee_session_get($sessKey, 'nomc_email_preview', null);
+ee_session_unset($sessKey, 'nomc_flash_ok', 'nomc_flash_err', 'nomc_upload_report', 'nomc_email_preview');
 
 // Authenticated Electoral Committee POST Actions
 if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['committee_action'])) {
@@ -175,7 +171,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
         if ($isAjaxRequest) {
             $sendJson(403, ['ok' => false, 'error' => 'Security token expired. Please refresh and try again.']);
         }
-        ee_session_set($tenant->tenantId, 'nomc_flash_err', 'Security token expired. Please try again.');
+        ee_session_set($sessKey, 'nomc_flash_err', 'Security token expired. Please try again.');
         header('Location: ' . $committeeUrl, true, 303);
         exit;
     }
@@ -186,7 +182,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             case 'toggle_nominations_open':
                 $open = (($_POST['open_state'] ?? '0') === '1');
                 $nomEngine->setNominationsOpen($open);
-                ee_session_set($tenant->tenantId, 'nomc_flash_ok', $open
+                ee_session_set($sessKey, 'nomc_flash_ok', $open
                     ? 'Nominations period is now OPEN. Members in good standing may submit nominations.'
                     : 'Nominations period is now CLOSED. You may now confirm Accept/Decline responses with each nominee.');
                 break;
@@ -203,7 +199,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if ($isAjaxRequest) {
                     $sendJson(200, ['ok' => true, 'status' => $status, 'message' => $msg, 'summary' => $summary]);
                 }
-                ee_session_set($tenant->tenantId, 'nomc_flash_ok', $msg);
+                ee_session_set($sessKey, 'nomc_flash_ok', $msg);
                 break;
 
             case 'add_committee_nomination':
@@ -214,7 +210,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     throw new \InvalidArgumentException('Please select both a position and a member in good standing.');
                 }
                 $nomEngine->submitNominationForm(0, [$posId => [$nomId]], 'committee');
-                ee_session_set($tenant->tenantId, 'nomc_flash_ok', 'Committee / floor nomination recorded on the register.');
+                ee_session_set($sessKey, 'nomc_flash_ok', 'Committee / floor nomination recorded on the register.');
                 break;
 
             case 'request_nominee_profile':
@@ -222,50 +218,74 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $scope = trim((string)($_POST['request_scope'] ?? 'single'));
                 $targetPos = trim((string)($_POST['position_id'] ?? ''));
                 $targetNomId = (int)($_POST['nominee_voter_id'] ?? 0);
-                $reg = $nomEngine->getCommitteeNominationsByPosition();
 
-                $sent = 0;
-                $failed = 0;
-                $firstErr = '';
-                $preview = null;
-
-                foreach ($reg['positions'] as $posBlock) {
-                    foreach ($posBlock['nominees'] as $nom) {
-                        if ($nom['status'] !== 'accepted') {
-                            continue;
+                $sendProfilesFn = static function () use ($tenant, $nomEngine, $scope, $targetPos, $targetNomId): array {
+                    $activeTenant = $tenant;
+                    $activeNom = $nomEngine;
+                    if (!$tenant->isDemo && is_file($tenant->tenantDir . '/config.json')) {
+                        $reloaded = \ElectionEngine\TenantManager::loadTenant($tenant->tenantId, $tenant->baseUrlPath);
+                        if ($reloaded === null) {
+                            throw new ElectionRuleException('Target organization portal no longer exists.');
                         }
-                        if ($scope === 'single') {
-                            if ($posBlock['position_id'] !== $targetPos || (int)$nom['nominee_voter_id'] !== $targetNomId) {
+                        $activeTenant = $reloaded;
+                        $activeNom = new NominationEngine($reloaded);
+                    }
+                    $activeNom->assertNominationsMutable('Nominee profile requests');
+                    $reg = $activeNom->getCommitteeNominationsByPosition();
+
+                    $sent = 0;
+                    $failed = 0;
+                    $firstErr = '';
+                    $preview = null;
+
+                    foreach ($reg['positions'] as $posBlock) {
+                        foreach ($posBlock['nominees'] as $nom) {
+                            if ($nom['status'] !== 'accepted') {
                                 continue;
                             }
-                        } elseif ($nom['photo_url'] !== '' && $nom['writeup_text'] !== '') {
-                            continue;
-                        }
-                        $res = Mailer::sendNomineeProfileRequest($tenant, array_merge($nom, ['position_title' => $posBlock['position_title']]));
-                        $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
-                        if ($res['ok']) {
-                            $nomEngine->markProfileRequestSent($posBlock['position_id'], (int)$nom['nominee_voter_id']);
-                            $sent++;
-                        } else {
-                            $failed++;
-                            if ($firstErr === '') {
-                                $firstErr = $res['message'];
+                            if ($scope === 'single') {
+                                if ($posBlock['position_id'] !== $targetPos || (int)$nom['nominee_voter_id'] !== $targetNomId) {
+                                    continue;
+                                }
+                            } elseif ($nom['photo_url'] !== '' && $nom['writeup_text'] !== '') {
+                                continue;
                             }
-                            if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
-                                break 2;
+                            $res = Mailer::sendNomineeProfileRequest($activeTenant, array_merge($nom, ['position_title' => $posBlock['position_title']]));
+                            $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
+                            if ($res['ok']) {
+                                $activeNom->markProfileRequestSent($posBlock['position_id'], (int)$nom['nominee_voter_id']);
+                                $sent++;
+                            } else {
+                                $failed++;
+                                if ($firstErr === '') {
+                                    $firstErr = $res['message'];
+                                }
+                                if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
+                                    break 2;
+                                }
                             }
                         }
                     }
-                }
+                    return ['sent' => $sent, 'failed' => $failed, 'firstErr' => $firstErr, 'preview' => $preview];
+                };
+
+                $sendOutcome = $tenant->isDemo
+                    ? $sendProfilesFn()
+                    : \ElectionEngine\TenantManager::withTenantLock($tenant->tenantId, $sendProfilesFn);
+                $sent = $sendOutcome['sent'];
+                $failed = $sendOutcome['failed'];
+                $firstErr = $sendOutcome['firstErr'];
+                $preview = $sendOutcome['preview'];
+
                 if ($preview !== null) {
-                    ee_session_set($tenant->tenantId, 'nomc_email_preview', $preview);
+                    ee_session_set($sessKey, 'nomc_email_preview', $preview);
                 }
                 if ($sent > 0 && $failed === 0) {
-                    ee_session_set($tenant->tenantId, 'nomc_flash_ok', sprintf('Passport photo & goals write-up request sent to %d accepted nominee%s.', $sent, $sent === 1 ? '' : 's'));
+                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Passport photo & goals write-up request sent to %d accepted nominee%s.', $sent, $sent === 1 ? '' : 's'));
                 } elseif ($sent > 0) {
-                    ee_session_set($tenant->tenantId, 'nomc_flash_ok', sprintf('Sent %d request%s (%d failed: %s).', $sent, $sent === 1 ? '' : 's', $failed, $firstErr));
+                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Sent %d request%s (%d failed: %s).', $sent, $sent === 1 ? '' : 's', $failed, $firstErr));
                 } else {
-                    ee_session_set($tenant->tenantId, 'nomc_flash_err', $firstErr !== '' ? $firstErr : 'No accepted nominees needed a profile request email.');
+                    ee_session_set($sessKey, 'nomc_flash_err', $firstErr !== '' ? $firstErr : 'No accepted nominees needed a profile request email.');
                 }
                 break;
 
@@ -281,9 +301,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $zipTmp = (string)$_FILES['nominee_bundle_zip']['tmp_name'];
                 }
                 $report = $nomEngine->ingestNomineeFolderUploads($folderItems, $zipTmp);
-                ee_session_set($tenant->tenantId, 'nomc_upload_report', $report);
+                ee_session_set($sessKey, 'nomc_upload_report', $report);
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'nomc_flash_ok',
                     sprintf(
                         'Folder processed: matched %d passport photo%s and %d goals write-up%s to accepted nominees.',
@@ -309,7 +329,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $photoTmp = (string)$_FILES['nominee_photo']['tmp_name'];
                 }
                 $nomEngine->updateNomineeProfileManual($posId, $nomId, $writeup, $photoTmp);
-                ee_session_set($tenant->tenantId, 'nomc_flash_ok', 'Accepted nominee photo/write-up updated.');
+                ee_session_set($sessKey, 'nomc_flash_ok', 'Accepted nominee photo/write-up updated.');
                 break;
 
             case 'submit_populate_nominees':
@@ -326,10 +346,13 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $popRes['writeups_attached'],
                     $popRes['writeups_attached'] === 1 ? '' : 's'
                 );
+                if (!empty($popRes['cleared_positions'])) {
+                    $msg .= ' Stale nomination candidates were cleared from: ' . implode(', ', $popRes['cleared_positions']) . '.';
+                }
                 if (!empty($popRes['unchanged_positions'])) {
                     $msg .= ' Positions with no accepted nominations yet were left unchanged: ' . implode(', ', $popRes['unchanged_positions']) . '.';
                 }
-                ee_session_set($tenant->tenantId, 'nomc_flash_ok', $msg);
+                ee_session_set($sessKey, 'nomc_flash_ok', $msg);
                 break;
 
             case 'reset_nominations':
@@ -344,7 +367,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $parts[] = sprintf('%d populated ballot candidate%s', $res['cleared_candidates'], $res['cleared_candidates'] === 1 ? '' : 's');
                 }
                 ee_session_set(
-                    $tenant->tenantId,
+                    $sessKey,
                     'nomc_flash_ok',
                     'All nominations reset cleanly (removed ' . implode(', ', $parts) . '). Nominations period is now open for fresh testing.'
                 );
@@ -354,7 +377,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
         if ($isAjaxRequest) {
             $sendJson(400, ['ok' => false, 'error' => $e->getMessage()]);
         }
-        ee_session_set($tenant->tenantId, 'nomc_flash_err', $e->getMessage());
+        ee_session_set($sessKey, 'nomc_flash_err', $e->getMessage());
     }
 
     header('Location: ' . $committeeUrl . $anchor, true, 303);
@@ -778,8 +801,8 @@ require EE_ROOT . '/src/Views/layout_top.php';
                         <?php endif; ?>
                     </p>
                 </div>
-                <button type="button" id="open-populate-nominees-modal-btn" class="btn btn-primary" style="background:#15803d;border-color:#15803d;min-width:220px;" <?= empty($acceptedFlat) ? 'disabled' : '' ?>>
-                    &#10003; Submit &amp; Auto-Populate Nominees
+                <button type="button" id="open-populate-nominees-modal-btn" class="btn btn-primary" style="background:#15803d;border-color:#15803d;min-width:220px;" <?= (empty($acceptedFlat) && !$tenant->hasPopulatedCandidates()) ? 'disabled' : '' ?>>
+                    &#10003; <?= empty($acceptedFlat) ? 'Clear Stale Nominees' : 'Submit &amp; Auto-Populate Nominees' ?>
                 </button>
             </div>
         <?php else: ?>
@@ -789,7 +812,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <?php endif; ?>
     </section>
 
-    <?php if ($isEditable && !empty($acceptedFlat)): ?>
+    <?php if ($isEditable && (!empty($acceptedFlat) || $tenant->hasPopulatedCandidates())): ?>
     <div id="populate-nominees-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="populate-nominees-title">
         <div class="modal-content">
             <h3 id="populate-nominees-title" class="ballot-title" style="margin-bottom:0.5rem;">Process Nominations &amp; Auto-Populate Nominees List</h3>

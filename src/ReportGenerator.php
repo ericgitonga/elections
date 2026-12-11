@@ -12,11 +12,26 @@ class ReportGenerator {
      *
      * @return array<string, mixed>
      */
-    public static function buildReportData(TenantConfig $tenant, VoteEngine $engine): array {
+    public static function buildReportData(TenantConfig $tenant, VoteEngine $engine, ?array $verifiedPubSnap = null): array {
         $results = $engine->getResults();
         $quorum = $engine->getQuorumStats();
+        $pubSnap = $verifiedPubSnap ?? $engine->getPublicationSnapshot();
         $allRunoffs = $engine->getAllRunoffRounds();
         $pollsClosedAtRaw = $engine->getPollsClosedAt();
+
+        // Use the immutable quorum record captured inside the poll-closure transaction for certified reports
+        if ($engine->isPollsFormallyClosed()) {
+            $certQ = $engine->getCertifiedQuorumSnapshot();
+            if (is_array($certQ)) {
+                foreach (['total_voters', 'quorum_enabled', 'threshold_pct', 'required_count', 'quorum_count', 'quorum_basis', 'deliberative_count', 'ballots_cast', 'is_quorum_met', 'verified_quorum'] as $qk) {
+                    if (array_key_exists($qk, $certQ)) {
+                        $quorum[$qk] = $certQ[$qk];
+                    }
+                }
+                $quorum['quorum_satisfied'] = !empty($quorum['is_quorum_met']);
+                $quorum['certified_snapshot'] = true;
+            }
+        }
         $pollsClosedLabel = $pollsClosedAtRaw !== ''
             ? (strtotime($pollsClosedAtRaw) !== false ? $tenant->formatTimestamp((int)strtotime($pollsClosedAtRaw)) : $pollsClosedAtRaw)
             : 'Pending Formal Closure';
@@ -131,7 +146,7 @@ class ReportGenerator {
         $modeLabel = $isAgm ? 'Annual General Meeting (AGM) Election' : 'Standalone Electronic Election';
 
         if ($tenant->quorumEnabled) {
-            $qSatisfied = !empty($quorum['quorum_satisfied']);
+            $qSatisfied = !empty($quorum['is_quorum_met']);
             $qSentence = sprintf(
                 'Under %s (%s), the required quorum of %d member%s was %s (%d recorded).',
                 $tenant->governingRule,
@@ -300,12 +315,12 @@ class ReportGenerator {
                 'voting_window_label' => $tenant->votingWindowSummaryLabel(),
                 'polls_closed_label'  => $pollsClosedLabel,
                 'generated_label'     => $tenant->formatTimestamp(time()),
-                'is_published'        => $engine->isResultsPublished(),
-                'public_report_mode'  => $engine->getPublicReportMode(),
-                'polls_closed'        => $engine->isPollsFormallyClosed(),
+                'is_published'        => $pubSnap['ok'] && $pubSnap['results_published'],
+                'public_report_mode'  => $pubSnap['public_report_mode'],
+                'polls_closed'        => $pubSnap['ok'] && $pubSnap['polls_closed'],
                 'quorum_enabled'      => $tenant->quorumEnabled,
                 'quorum_rule_label'   => $tenant->quorumRuleLabel,
-                'quorum_satisfied'    => !empty($quorum['quorum_satisfied']),
+                'quorum_satisfied'    => !empty($quorum['is_quorum_met']),
                 'quorum_count'        => (int)$quorum['quorum_count'],
                 'quorum_required'     => (int)$quorum['required_count'],
             ],
@@ -342,7 +357,9 @@ class ReportGenerator {
         $dispatch = $engine->getDispatchSummaryStats();
         $integrity = $engine->getBallotIntegrityStats();
         $runoffs = $engine->getAllRunoffRounds();
-        $rawAudit = $engine->getAuditLogEntries(500);
+        $pubSnap = $engine->getPublicationSnapshot();
+        $rawAudit = $engine->getAuditLogEntries(null);
+        $rawDispatches = $engine->getAnonymizedDispatchEvents();
 
         $nomSummary = [
             'enabled'         => !empty($tenant->modules['nominations']),
@@ -381,8 +398,34 @@ class ReportGenerator {
                 'created_at' => (string)($row['created_at'] ?? ''),
                 'action'     => $action,
                 'summary'    => $summary,
+                '_sort_src'  => 0,
             ];
         }
+        // Merge anonymized dispatch_log events (zero voter PII/emails/codes) into the chronological ledger
+        foreach ($rawDispatches as $dRow) {
+            $st = strtoupper((string)($dRow['status'] ?? 'UNKNOWN'));
+            $tr = (string)($dRow['transport'] ?? 'mail');
+            $ch = strtoupper((string)($dRow['channel'] ?? 'email'));
+            $events[] = [
+                'id'         => (int)($dRow['id'] ?? 0),
+                'created_at' => (string)($dRow['dispatched_at'] ?? ''),
+                'action'     => 'DISPATCH_' . $st,
+                'summary'    => sprintf('%s: %s (%s)', ucfirst(strtolower($ch)), strtolower($st), $tr),
+                '_sort_src'  => 1,
+            ];
+        }
+        usort($events, static function (array $a, array $b): int {
+            $cmp = strcmp((string)$a['created_at'], (string)$b['created_at']);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+            $srcCmp = ((int)$a['_sort_src']) <=> ((int)$b['_sort_src']);
+            return $srcCmp !== 0 ? $srcCmp : (((int)$a['id']) <=> ((int)$b['id']));
+        });
+        foreach ($events as &$ev) {
+            unset($ev['_sort_src']);
+        }
+        unset($ev);
 
         $pollsClosedAtRaw = $engine->getPollsClosedAt();
         $pollsClosedLabel = $pollsClosedAtRaw !== ''
@@ -407,8 +450,8 @@ class ReportGenerator {
                 'polls_close_label'   => $tenant->hasScheduledClose() ? $tenant->pollsCloseLabel() : 'Manual RO Closure',
                 'voting_window_label' => $tenant->votingWindowSummaryLabel() ?: 'Manual RO Closure',
                 'polls_closed_label'  => $pollsClosedLabel,
-                'public_report_mode'  => $engine->getPublicReportMode(),
-                'is_published'        => $engine->isResultsPublished(),
+                'public_report_mode'  => $pubSnap['public_report_mode'],
+                'is_published'        => $pubSnap['ok'] && $pubSnap['results_published'],
                 'generated_label'     => $tenant->formatTimestamp(time()),
                 'app_version'         => defined('EE_APP_VERSION') ? EE_APP_VERSION : '0.10.0',
             ],
@@ -419,7 +462,7 @@ class ReportGenerator {
                 'quorum_enabled'   => $tenant->quorumEnabled,
                 'quorum_count'     => (int)$quorum['quorum_count'],
                 'quorum_required'  => (int)$quorum['required_count'],
-                'quorum_satisfied' => !empty($quorum['quorum_satisfied']),
+                'quorum_satisfied' => !empty($quorum['is_quorum_met']),
             ],
             'nominations' => $nomSummary,
             'dispatch'    => $dispatch,

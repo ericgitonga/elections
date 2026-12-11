@@ -37,6 +37,7 @@ concurrency:
 jobs:
   test-and-deploy-prod:
     name: Test and Upload to elections.ericgitonga.com
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -53,7 +54,9 @@ jobs:
       - name: Run Pre-Deploy Verification
         run: |
           set -euo pipefail
-          find . -name "*.php" -not -path "*/.git/*" -exec php -l {} \;
+          while IFS= read -r phpfile; do
+            php -l "$phpfile"
+          done < <(git ls-files '*.php')
           php -d zend.assertions=1 tests/test_voting.php
           php -d zend.assertions=1 tests/test_http_security.php
 
@@ -74,7 +77,6 @@ jobs:
       - name: Detect Pertinent Changed Files
         if: steps.check_creds.outputs.configured == 'true'
         env:
-          BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
           EVENT_NAME: ${{ github.event_name }}
           SYNC_ALL: ${{ inputs.sync_all }}
@@ -82,13 +84,29 @@ jobs:
           set -euo pipefail
           : > /tmp/deleted_files.txt
           TRACKED=".htaccess index.php bootstrap.php router.php src assets api fixtures tenants/.htaccess data/.htaccess VERSION"
+          # Resolve the last verified deployed commit from live /api/health instead of assuming prior push succeeded
+          LIVE_SHA="$(python3 - << 'PYEOF'
+          import json, urllib.request
+          try:
+              req = urllib.request.Request("https://elections.ericgitonga.com/api/health", headers={"User-Agent": "ElectionsDeployProbe/1.0", "Cache-Control": "no-cache"})
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                  sha = str(data.get("release_sha") or "").strip()
+                  if len(sha) == 40 and all(c in "0123456789abcdef" for c in sha.lower()):
+                      print(sha)
+          except Exception:
+              pass
+          PYEOF
+          )"
+          echo "Last verified live commit: ${LIVE_SHA:-unknown (falling back to full sync)}"
+          git ls-files $TRACKED > /tmp/tracked_files.txt
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${SYNC_ALL:-false}" = "true" ]; then
-            git ls-files $TRACKED > /tmp/changed_files.txt
-          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            git diff -M --name-only --diff-filter=ACMRT "$BEFORE_SHA" "$AFTER_SHA" -- $TRACKED > /tmp/changed_files.txt
-            git diff -M --name-status "$BEFORE_SHA" "$AFTER_SHA" -- $TRACKED | python3 .github/scripts/ftps_deploy.py --mode prod --extract-retired-from-stdin > /tmp/deleted_files.txt || true
+            cp /tmp/tracked_files.txt /tmp/changed_files.txt
+          elif [ -n "$LIVE_SHA" ] && git cat-file -e "${LIVE_SHA}^{commit}" 2>/dev/null; then
+            git diff -M --name-only --diff-filter=ACMRT "$LIVE_SHA" "$AFTER_SHA" -- $TRACKED > /tmp/changed_files.txt
+            git diff -M --name-status "$LIVE_SHA" "$AFTER_SHA" -- $TRACKED | python3 .github/scripts/ftps_deploy.py --mode prod --extract-retired-from-stdin > /tmp/deleted_files.txt || true
           else
-            git ls-files $TRACKED > /tmp/changed_files.txt
+            cp /tmp/tracked_files.txt /tmp/changed_files.txt
           fi
           cat /tmp/changed_files.txt
 
@@ -149,16 +167,19 @@ jobs:
           if [[ "${FTP_SERVER}" != "angryhosting.com" && "${FTP_SERVER}" != *.angryhosting.com ]]; then
             TLS_ARG=(--tls-servername "angryhosting.com")
           fi
-          python3 .github/scripts/ftps_deploy.py --mode prod --app-root "$RESOLVED_ROOT" --files-list /tmp/changed_files.txt --deleted-files-list /tmp/deleted_files.txt --release-sha "${GITHUB_SHA}" "${TLS_ARG[@]}"
+          python3 .github/scripts/ftps_deploy.py --mode prod --app-root "$RESOLVED_ROOT" --files-list /tmp/changed_files.txt --deleted-files-list /tmp/deleted_files.txt --tracked-files-list /tmp/tracked_files.txt --release-sha "${GITHUB_SHA}" "${TLS_ARG[@]}"
 
       - name: Verify Live Health Readiness
         if: steps.check_creds.outputs.configured == 'true'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           EXPECTED_VER="$(tr -d '[:space:]' < VERSION)"
-          python3 - "$EXPECTED_VER" << 'PYEOF'
+          python3 - "$EXPECTED_VER" "$EXPECTED_SHA" << 'PYEOF'
           import json, sys, time, urllib.error, urllib.request
           expected = sys.argv[1]
+          expected_sha = sys.argv[2]
           url = "https://elections.ericgitonga.com/api/health"
           last_err = ""
           for _ in range(8):
@@ -170,6 +191,7 @@ jobs:
                           resp.status == 200
                           and data.get("status") == "ok"
                           and data.get("version") == expected
+                          and data.get("release_sha") == expected_sha
                           and data.get("storage_isolated") is True
                       ):
                           # Also assert demo SQLite is NOT reachable via HTTP under webroot
@@ -178,7 +200,7 @@ jobs:
                               last_err = "CRITICAL: /tenants/demo/election.sqlite was publicly reachable!"
                           except urllib.error.HTTPError as he:
                               if he.code in (403, 404):
-                                  print(f"Verified elections.ericgitonga.com ready: version={expected}, storage_isolated=True, sqlite_http={he.code}")
+                                  print(f"Verified elections.ericgitonga.com ready: version={expected}, sha={expected_sha[:8]}, storage_isolated=True, sqlite_http={he.code}")
                                   sys.exit(0)
                               last_err = f"Unexpected sqlite probe status: {he.code}"
                           continue

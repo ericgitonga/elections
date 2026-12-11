@@ -57,6 +57,8 @@ def cast_demo_ballot(page, base_url: str, token: str, chair_name: str, comm_name
         page.click("form.token-form button[type='submit']")
     else:
         page.goto(f"{base_url}/?token={token}", wait_until="domcontentloaded")
+        page.wait_for_selector("button:has-text('Continue to My Secret Ballot')", timeout=8000)
+        page.click("button:has-text('Continue to My Secret Ballot')")
 
     page.wait_for_selector("#ballot-form", timeout=8000)
     assert "token=" not in page.url, f"Bearer token leaked in URL: {page.url}"
@@ -139,6 +141,9 @@ def main() -> int:
 
             cast_demo_ballot(page, base_url, "DEMO-VOTR-0002", "Halima Duchamps", ["Diego Haaland"], manual_entry=True)
             page.goto(f"{base_url}/?token=DEMO-VOTR-0002", wait_until="domcontentloaded")
+            page.wait_for_selector("button:has-text('Continue to My Secret Ballot')", timeout=8000)
+            page.click("button:has-text('Continue to My Secret Ballot')")
+            page.wait_for_selector("text=Ballot Already Recorded", timeout=5000)
             assert "Ballot Already Recorded" in page.inner_text("body")
             ctx.close()
             print("PASSED")
@@ -190,7 +195,7 @@ def main() -> int:
             page.fill("#short-code", "NBC")
             # Upload an optional Constitution / Election Rules PDF during Step 1
             sample_pdf = tmp_dir / "NBC_Constitution_2026.pdf"
-            sample_pdf.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
+            sample_pdf.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n")
             page.set_input_files("#governing-doc", str(sample_pdf))
             page.click("button.wizard-next-btn[data-next='2']")
 
@@ -320,7 +325,6 @@ def main() -> int:
 
             assert page.input_value("#quorum-preset") == "none", "Standalone mode should default quorum preset to none"
             assert not page.is_checked("#allow-early-voting"), "Standalone mode should default early voting unchecked"
-            page.select_option("#polls-status-override", "open")
             page.fill("#tally-delay", "0")
             page.fill("#registrar-pin", "KTC-PIN-555")
             page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nOtieno A,a@ktc.org,+254700301,Member,Y\nAchieng B,b@ktc.org,+254700302,Member,Y")
@@ -529,12 +533,23 @@ def main() -> int:
             assert "Alice test bio before reset." not in nominees_after
             assert "Nominations in Progress" in nominees_after
 
-            # 4h. Voter Guide Hub (/guide) & 1-click "Nominate Myself" UX (#69, #70)
+            # 4h. Voter Guide Hub (/guide) & 1-click "Nominate Myself" UX (#69, #70, HIGH-04 Personal Access Code)
             print("PASSED\n[E2E 4h] Chromium — Voter Guide Hub (/guide) & 1-click Nominate Myself UX... ", end="", flush=True)
+            import re as _re
+            csv_resp = val_ctx.request.get(f"{base_url}/agaa-val-check/results?export=dispatch")
+            assert csv_resp.status == 200
+            m_alice_code = _re.search(r"Alice Test[^\n]*?(AGAV-[A-Z0-9]{4,6}-[A-Z0-9]{4,6})", csv_resp.text())
+            assert m_alice_code is not None, f"Could not extract Alice access code from dispatch CSV: {csv_resp.text()[:200]}"
+            alice_code = m_alice_code.group(1)
+
             val_page.goto(f"{base_url}/agaa-val-check/guide", wait_until="domcontentloaded")
             assert "Voter &amp; Civic Education Hub" in val_page.content() or "Voter & Civic Education Hub" in val_page.content()
             val_page.goto(f"{base_url}/agaa-val-check/nominate", wait_until="domcontentloaded")
+            # Email-only login is strictly rejected; Personal Access Code succeeds
             val_page.fill("#member-credential", "alice@agav.org")
+            val_page.click("button:has-text('Continue to Nomination Form')")
+            val_page.wait_for_selector("text=Email addresses alone are not accepted", timeout=5000)
+            val_page.fill("#member-credential", alice_code)
             val_page.click("button:has-text('Continue to Nomination Form')")
             val_page.wait_for_selector(".nom-self-btn", timeout=6000)
             val_page.locator(".nom-self-btn").first.click()

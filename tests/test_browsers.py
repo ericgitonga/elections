@@ -373,7 +373,10 @@ def main() -> int:
             page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nOtieno A,a@ktc.org,+254700301,Member,Y\nAchieng B,b@ktc.org,+254700302,Member,Y")
             page.click("button.wizard-next-btn[data-next='3']")
 
-            # Step 3 is positions-only (no manual candidates)
+            # Step 3 is positions-only (no manual candidates); clear slate and select only Chairperson for single-office finalization test
+            page.click("#clear-exec-slate-btn")
+            page.click("label.slate-pill-option[data-slate-key='chairperson']")
+            assert page.locator("#positions-builder-container .builder-position-card").count() == 1
             page.click("button.wizard-next-btn[data-next='4']")
             assert "Standalone Election" in page.inner_text("#wizard-review-summary")
             page.click("button[type='submit']:has-text('Instantiate Election Portal')")
@@ -646,6 +649,61 @@ def main() -> int:
             assert slug_page.get_attribute("#tenant-slug", "aria-invalid") is None
             slug_page.click("button.wizard-next-btn[data-next='2']")
             slug_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
+
+            # Verify Step 3 Standard Slate starts all 7 pre-selected, allows 1-click unselect, and offers preset selection on + Add Position
+            slug_page.click("button.wizard-step-tab[data-step='3']")
+            slug_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=5000)
+
+            def read_slate_rows(p_obj):
+                return p_obj.evaluate("""() => {
+                    return Array.from(document.querySelectorAll('#positions-builder-container .builder-position-card')).map(card => ({
+                        title: card.querySelector('input[name$="[title]"]')?.value || '',
+                        desc: card.querySelector('input[name$="[description]"]')?.value || '',
+                        seats: card.querySelector('input[name$="[seats]"]')?.value || '',
+                        max: card.querySelector('input[name$="[max]"]')?.value || ''
+                    }));
+                }""")
+
+            expected_slate = [
+                {"title": "Chairperson", "desc": "Presides over all society and committee meetings", "seats": "1", "max": "1"},
+                {"title": "Vice Chairperson", "desc": "Deputizes for the Chairperson", "seats": "1", "max": "1"},
+                {"title": "Secretary", "desc": "Maintains society records, minutes, and correspondence", "seats": "1", "max": "1"},
+                {"title": "Assistant Secretary", "desc": "Deputizes for the Secretary", "seats": "1", "max": "1"},
+                {"title": "Treasurer", "desc": "Oversees financial stewardship and audited accounts", "seats": "1", "max": "1"},
+                {"title": "Assistant Treasurer", "desc": "Deputizes for the Treasurer", "seats": "1", "max": "1"},
+                {"title": "Executive Committee", "desc": "General Executive Committee members", "seats": "3", "max": "3"},
+            ]
+            assert slug_page.locator("#standard-slate-picker input.standard-slate-checkbox:checked").count() == 7
+            assert read_slate_rows(slug_page) == expected_slate, f"Expected all 7 pre-selected on Step 3, got: {read_slate_rows(slug_page)}"
+
+            # Unselect Assistant Secretary & Assistant Treasurer by clicking their pills
+            slug_page.click("label.slate-pill-option[data-slate-key='assistant_secretary']")
+            slug_page.click("label.slate-pill-option[data-slate-key='assistant_treasurer']")
+            assert not slug_page.is_checked("input.standard-slate-checkbox[data-slate-key='assistant_secretary']")
+            assert not slug_page.is_checked("input.standard-slate-checkbox[data-slate-key='assistant_treasurer']")
+            remaining_titles = [r["title"] for r in read_slate_rows(slug_page)]
+            assert remaining_titles == ["Chairperson", "Vice Chairperson", "Secretary", "Treasurer", "Executive Committee"], f"Unexpected remaining titles: {remaining_titles}"
+
+            # Clicking + Add Position provides a Standard Slate dropdown; picking Assistant Treasurer fills it & syncs pill
+            slug_page.click("#add-position-btn")
+            new_select = slug_page.locator("#positions-builder-container .builder-position-card .slate-preset-select").last
+            assert new_select.locator("option[value='chairperson']").is_disabled(), "Already-selected Chairperson should be disabled in preset dropdown"
+            assert not new_select.locator("option[value='assistant_treasurer']").is_disabled(), "Unselected Assistant Treasurer should be selectable in preset dropdown"
+            new_select.select_option("assistant_treasurer")
+            assert slug_page.is_checked("input.standard-slate-checkbox[data-slate-key='assistant_treasurer']")
+            last_row = read_slate_rows(slug_page)[-1]
+            assert last_row == {"title": "Assistant Treasurer", "desc": "Deputizes for the Treasurer", "seats": "1", "max": "1"}, f"Unexpected preset fill: {last_row}"
+
+            # Clear Slate empties cards, shows hint, and blocks Next until at least 1 office is selected
+            slug_page.click("#clear-exec-slate-btn")
+            assert slug_page.locator("#positions-builder-container .builder-position-card").count() == 0
+            assert slug_page.is_visible("#positions-empty-hint")
+            slug_page.click("button.wizard-next-btn[data-next='4']")
+            slug_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=5000)
+
+            # Select All restores all 7 offices in canonical ballot order
+            slug_page.click("#load-exec-slate-btn")
+            assert read_slate_rows(slug_page) == expected_slate, f"Unexpected Standard Slate after Select All: {read_slate_rows(slug_page)}"
 
             slug_ctx.close()
             print("PASSED")

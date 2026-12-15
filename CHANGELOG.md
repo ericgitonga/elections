@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.6] - 2026-12-15
+
+### Added
+- **Interactive Standard Slate Picker & Assistant Offices (`src/Pages/setup.php`, `assets/js/setup.js`, `assets/js/results.js`, `assets/css/style.css`)**:
+  - Expanded the Standard Slate to 7 offices in ballot order by adding **Assistant Secretary** (`Deputizes for the Secretary`, 1 seat) and **Assistant Treasurer** (`Deputizes for the Treasurer`, 1 seat).
+  - Pre-selected all 7 Standard Slate offices on `/setup` Step 3 as clickable toggle pills with **Select All (7)** and **Clear Slate** actions so organizers can simply click to unselect offices they do not need (or re-add them in canonical ballot order) without deleting cards one by one.
+  - Added a **Select from Standard Slate (optional)** preset dropdown to newly added position cards in both `/setup` (`+ Add Position`) and the Returning Officer Review Mode editor (`/<slug>/results`), auto-filling title, description, and seat counts while staying synced with the toggle pills and disabling already-selected offices.
+  - Added Step 3 empty-slate validation and Playwright E2E regression coverage in `tests/test_browsers.py`.
+
 ## [0.10.5] - 2026-12-15
 
 ### Added

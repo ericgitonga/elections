@@ -392,6 +392,16 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (addPosBtn && posContainer) {
+        var roStandardSlate = [
+            { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
+            { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
+            { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
+            { title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
+            { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
+            { title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
+            { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
+        ];
+
         addPosBtn.addEventListener('click', function () {
             var nextPosIdx = 0;
             posContainer.querySelectorAll('.ro-pos-card').forEach(function (c) {
@@ -420,6 +430,26 @@ document.addEventListener('DOMContentLoaded', function () {
             hdr.appendChild(titleStrong);
             hdr.appendChild(remPos);
             card.appendChild(hdr);
+
+            var presetRow = document.createElement('div');
+            presetRow.className = 'form-field slate-preset-row';
+            var presetLbl = document.createElement('label');
+            presetLbl.textContent = 'Select from Standard Slate (optional)';
+            var presetSel = document.createElement('select');
+            presetSel.className = 'slate-preset-select';
+            var customOpt = document.createElement('option');
+            customOpt.value = '';
+            customOpt.textContent = '-- Custom position (type title below) --';
+            presetSel.appendChild(customOpt);
+            roStandardSlate.forEach(function (spec, sIdx) {
+                var opt = document.createElement('option');
+                opt.value = String(sIdx);
+                opt.textContent = spec.title + ' — ' + spec.desc;
+                presetSel.appendChild(opt);
+            });
+            presetRow.appendChild(presetLbl);
+            presetRow.appendChild(presetSel);
+            card.appendChild(presetRow);
 
             var gTitle = document.createElement('div');
             gTitle.className = 'wizard-grid-2';
@@ -455,6 +485,7 @@ document.addEventListener('DOMContentLoaded', function () {
             gSeats.style.display = 'grid';
             gSeats.style.gridTemplateColumns = 'repeat(3,1fr)';
             gSeats.style.gap = '0.65rem';
+            var seatInputs = {};
             [['Seats', 'seats', '1', '1'], ['Min Selections', 'min', '0', '1'], ['Max Selections', 'max', '1', '1']].forEach(function (spec) {
                 var ff = document.createElement('div');
                 ff.className = 'form-field';
@@ -465,9 +496,21 @@ document.addEventListener('DOMContentLoaded', function () {
                 ii.min = spec[2];
                 ii.value = spec[3];
                 ii.name = 'positions[' + nextPosIdx + '][' + spec[1] + ']';
+                seatInputs[spec[1]] = ii;
                 ff.appendChild(ll);
                 ff.appendChild(ii);
                 gSeats.appendChild(ff);
+            });
+
+            presetSel.addEventListener('change', function () {
+                var idx = parseInt(presetSel.value, 10);
+                if (!isNaN(idx) && roStandardSlate[idx]) {
+                    var chosen = roStandardSlate[idx];
+                    iTitle.value = chosen.title;
+                    iDesc.value = chosen.desc;
+                    if (seatInputs.seats) seatInputs.seats.value = String(chosen.seats);
+                    if (seatInputs.max) seatInputs.max.value = String(chosen.seats);
+                }
             });
             card.appendChild(gSeats);
 

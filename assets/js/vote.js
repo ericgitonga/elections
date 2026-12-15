@@ -169,10 +169,10 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         });
 
-        // Keep submit button clickable so voters always receive a clear warning if any required box was missed
+        // Keep submit button enabled and clickable so voters always receive a clear warning if any required box was missed
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.setAttribute('aria-disabled', incompleteInfos.length > 0 ? 'true' : 'false');
+            submitBtn.removeAttribute('aria-disabled');
         }
 
         if (warningBox && !warningBox.hidden) {

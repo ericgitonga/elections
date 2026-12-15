@@ -2467,6 +2467,188 @@ try {
         );
     });
 
+    // 25. /setup preserves all Step 1-3 wizard entries across server-side POST validation errors (#176, #178)
+    http_test('/setup preserves Step 1-3 entries on server-side POST error with XSS escaping, safe PIN handling, and file re-attach notices', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        $sLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        assert_ok($sLogin['status'] === 303 && $sLogin['location'] === '/admin', 'Super-Admin signed in for /setup draft test');
+
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $openAt = date('Y-m-d\TH:i', time() + 86400 * 14);
+        $closeAt = date('Y-m-d\TH:i', time() + 86400 * 16);
+        $freezeAt = date('Y-m-d\TH:i', time() + 86400 * 7);
+        $xssOrg = 'Draft <script>alert("xss")</script> & "Co"';
+        $csvPasted = "Name,Email,Phone,Group,Eligible\nGrace Njeri,grace@draft.org,+254700991,Member,Y\nDavid Kamau,david@draft.org,+254700992,Member,Y";
+
+        // Trigger server-side validation error by attaching an invalid (non-image) org_logo file alongside full Steps 1-3 data
+        $failedPost = http_multipart_post(
+            "{$baseUrl}/setup",
+            [
+                'csrf_token'                    => $setupCsrf,
+                'setup_action'                  => 'instantiate_tenant',
+                'election_mode'                 => 'standalone',
+                'org_name'                      => $xssOrg,
+                'tenant_slug'                   => 'draft-preserve-2027',
+                'short_code'                    => 'DRFT',
+                'election_title'                => '2027 Draft Board Election',
+                'tagline'                       => 'Member Democracy Portal',
+                'timezone'                      => 'Europe/London',
+                'primary_color'                 => '#223344',
+                'accent_color'                  => '#abcdef',
+                'governing_rule'                => 'Bylaws Section 12',
+                'contact_label'                 => 'Returning Secretariat',
+                'privacy_law'                   => 'UK GDPR & DPA',
+                'polls_open_at'                 => $openAt,
+                'voting_window_hours'           => '48',
+                'polls_close_at'                => $closeAt,
+                'tally_reveal_delay_min'        => '15',
+                'public_report_mode'            => 'winners_only',
+                'quorum_preset'                 => '1/3',
+                'registrar_pin'                 => 'SUPER-SECRET-PIN-999',
+                'polls_status_override'         => 'open',
+                'edit_deadline_at'              => $freezeAt,
+                'edit_deadline_note'            => 'Freeze 7 days prior',
+                'initial_billing_status'        => 'sandbox',
+                'mod_nominees'                  => '1',
+                'mod_nominations'               => '1',
+                'mod_register'                  => '1',
+                'allow_self_nomination_present' => '1',
+                'mod_guide_present'             => '1',
+                'mod_guide'                     => '1',
+                'mod_safeguards'                => '1',
+                'guide_nominations_window'      => 'May 1 - May 15, 2027',
+                'guide_support_contact'         => 'help@draft.org',
+                'guide_custom_notices'          => 'Remember to verify <img src=x onerror=alert(1)> details.',
+                'voter_csv_text'                => $csvPasted,
+                'positions[0][slate_key]'       => 'chairperson',
+                'positions[0][title]'           => 'Chairperson',
+                'positions[0][description]'     => 'Chairs all board sessions',
+                'positions[0][seats]'           => '1',
+                'positions[0][min]'             => '1',
+                'positions[0][max]'             => '1',
+                'positions[1][slate_key]'       => 'treasurer',
+                'positions[1][title]'           => 'Treasurer',
+                'positions[1][description]'     => 'Audits annual accounts',
+                'positions[1][seats]'           => '1',
+                'positions[1][min]'             => '0',
+                'positions[1][max]'             => '1',
+                'positions[2][slate_key]'       => '',
+                'positions[2][title]'           => 'Chaplain',
+                'positions[2][description]'     => 'Community welfare advisor',
+                'positions[2][seats]'           => '2',
+                'positions[2][min]'             => '0',
+                'positions[2][max]'             => '2',
+            ],
+            [
+                'org_logo' => [
+                    'filename' => 'broken_logo.png',
+                    'content'  => 'this is definitely not a valid image file',
+                    'mime'     => 'image/png',
+                ],
+                'governing_doc' => [
+                    'filename' => 'bylaws.pdf',
+                    'content'  => "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\ntrailer << /Size 2 /Root 1 0 R >>\n%%EOF\n",
+                    'mime'     => 'application/pdf',
+                ],
+                'voter_csv_file' => [
+                    'filename' => 'members.csv',
+                    'content'  => $csvPasted,
+                    'mime'     => 'text/csv',
+                ],
+            ],
+            $adminC
+        );
+        assert_ok($failedPost['status'] === 303 && $failedPost['location'] === '/setup', 'Failed /setup POST redirects 303 back to /setup');
+
+        $reRendered = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $html = $reRendered['body'];
+        assert_ok($reRendered['status'] === 200 && str_contains($html, 'id="setup-flash-error"'), 'Re-rendered /setup displays error banner');
+        assert_ok(str_contains($html, 'data-has-draft="1"'), 'Form flags repopulated draft state');
+
+        // XSS safety: raw script/img tags must never appear unescaped; escaped values must appear
+        assert_ok(!str_contains($html, '<script>alert("xss")</script>'), 'XSS script payload in org_name is strictly escaped');
+        assert_ok(!str_contains($html, '<img src=x onerror=alert(1)>'), 'XSS img payload in guide_custom_notices is strictly escaped');
+        assert_ok(
+            str_contains($html, htmlspecialchars($xssOrg, ENT_QUOTES, 'UTF-8'))
+            && str_contains($html, 'value="draft-preserve-2027"')
+            && str_contains($html, 'value="DRFT"')
+            && str_contains($html, 'value="2027 Draft Board Election"')
+            && str_contains($html, 'value="Member Democracy Portal"')
+            && str_contains($html, '<option value="Europe/London" selected>')
+            && str_contains($html, 'value="#223344"')
+            && str_contains($html, 'value="#abcdef"')
+            && str_contains($html, 'value="Bylaws Section 12"')
+            && str_contains($html, 'value="Returning Secretariat"')
+            && str_contains($html, 'value="UK GDPR &amp; DPA"')
+            && (bool)preg_match('/id="election-mode-standalone"[^>]*checked/', $html),
+            'All Step 1 fields and standalone election mode are preserved intact'
+        );
+
+        // Step 2 preservation + safe registrar_pin handling (never echoed!)
+        assert_ok(
+            !str_contains($html, 'SUPER-SECRET-PIN-999')
+            && str_contains($html, 'id="registrar-pin-reenter-note"'),
+            'registrar_pin is never echoed back into HTML and shows a re-entry notice'
+        );
+        assert_ok(
+            str_contains($html, 'value="' . htmlspecialchars($openAt, ENT_QUOTES, 'UTF-8') . '"')
+            && str_contains($html, 'value="48"')
+            && str_contains($html, 'value="' . htmlspecialchars($closeAt, ENT_QUOTES, 'UTF-8') . '"')
+            && str_contains($html, 'value="15"')
+            && str_contains($html, '<option value="winners_only" selected>')
+            && str_contains($html, '<option value="1/3" selected>')
+            && str_contains($html, '<option value="open" selected>')
+            && str_contains($html, 'value="' . htmlspecialchars($freezeAt, ENT_QUOTES, 'UTF-8') . '"')
+            && str_contains($html, 'value="Freeze 7 days prior"')
+            && str_contains($html, '<option value="sandbox" selected>')
+            && str_contains($html, 'value="May 1 - May 15, 2027"')
+            && str_contains($html, 'value="help@draft.org"')
+            && str_contains($html, 'Grace Njeri,grace@draft.org,+254700991,Member,Y')
+            && (bool)preg_match('/name="mod_register"[^>]*checked/', $html)
+            && !(bool)preg_match('/name="allow_early_voting"[^>]*checked/', $html)
+            && !(bool)preg_match('/name="allow_self_nomination"[^>]*checked/', $html),
+            'All Step 2 schedule, governance checkboxes, guide fields, and pasted voter CSV rows are preserved intact'
+        );
+
+        // File re-attachment notices for all 3 previously attached files
+        assert_ok(
+            str_contains($html, 'id="org-logo-reattach-note"') && str_contains($html, 'broken_logo.png')
+            && str_contains($html, 'id="governing-doc-reattach-note"') && str_contains($html, 'bylaws.pdf')
+            && str_contains($html, 'id="voter-csv-file-reattach-note"') && str_contains($html, 'members.csv'),
+            'File re-attachment notices render next to all previously attached file inputs'
+        );
+
+        // Step 3 exact positions & synced Standard Slate pills
+        assert_ok(
+            str_contains($html, 'Chairs all board sessions')
+            && str_contains($html, 'Audits annual accounts')
+            && str_contains($html, 'value="Chaplain"')
+            && str_contains($html, 'Community welfare advisor')
+            && (bool)preg_match('/class="standard-slate-checkbox" data-slate-key="chairperson" checked/', $html)
+            && (bool)preg_match('/class="standard-slate-checkbox" data-slate-key="treasurer" checked/', $html)
+            && !(bool)preg_match('/class="standard-slate-checkbox" data-slate-key="assistant_secretary" checked/', $html)
+            && !(bool)preg_match('/class="standard-slate-checkbox" data-slate-key="vice_chairperson" checked/', $html),
+            'Step 3 restores exact submitted positions and syncs Standard Slate checkboxes'
+        );
+
+        // Subsequent clean GET /setup consumes the one-time flash draft so fresh visits start clean
+        $cleanNext = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            $cleanNext['status'] === 200
+            && !str_contains($cleanNext['body'], 'data-has-draft="1"')
+            && !str_contains($cleanNext['body'], 'draft-preserve-2027'),
+            'One-time draft is cleared on subsequent clean GET /setup'
+        );
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

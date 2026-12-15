@@ -48,7 +48,8 @@ $clearSetupSession = static function (): void {
         'last_dispatch_rows',
         'last_dispatch_slug',
         'setup_flash_ok',
-        'setup_flash_err'
+        'setup_flash_err',
+        'setup_wizard_draft'
     );
 };
 
@@ -225,7 +226,97 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && array_key_exists('check_s
 
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
-ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err');
+$setupDraft = ee_session_get('__platform__', 'setup_wizard_draft', null);
+if (!is_array($setupDraft)) {
+    $setupDraft = null;
+}
+ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err', 'setup_wizard_draft');
+
+$captureSetupWizardDraft = static function (array $post, array $files): array {
+    $str = static function (string $key, int $maxLen = 500) use ($post): string {
+        $val = isset($post[$key]) && is_string($post[$key]) ? $post[$key] : '';
+        return mb_substr($val, 0, $maxLen);
+    };
+    $positions = [];
+    if (isset($post['positions']) && is_array($post['positions'])) {
+        $count = 0;
+        foreach ($post['positions'] as $pData) {
+            if (!is_array($pData)) {
+                continue;
+            }
+            if ($count >= TenantConfig::MAX_POSITIONS) {
+                break;
+            }
+            $positions[] = [
+                'slate_key'   => preg_replace('/[^a-z0-9_]/', '', strtolower(trim((string)($pData['slate_key'] ?? '')))),
+                'title'       => mb_substr(trim((string)($pData['title'] ?? '')), 0, 160),
+                'description' => mb_substr(trim((string)($pData['description'] ?? '')), 0, 400),
+                'seats'       => (string)max(1, min(TenantConfig::MAX_SEATS_PER_POSITION, (int)($pData['seats'] ?? 1))),
+                'min'         => (string)max(0, min(TenantConfig::MAX_SEATS_PER_POSITION, (int)($pData['min'] ?? 1))),
+                'max'         => (string)max(1, min(TenantConfig::MAX_SEATS_PER_POSITION, (int)($pData['max'] ?? 1))),
+            ];
+            $count++;
+        }
+    }
+    $reattachFiles = [];
+    foreach (['org_logo', 'governing_doc', 'voter_csv_file'] as $fileKey) {
+        if (
+            isset($files[$fileKey])
+            && is_array($files[$fileKey])
+            && ($files[$fileKey]['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE
+        ) {
+            $rawName = is_string($files[$fileKey]['name'] ?? null) ? $files[$fileKey]['name'] : '';
+            $cleanName = preg_replace('/[\x00-\x1F\x7F]+/', '', basename(trim($rawName))) ?: 'attached file';
+            $reattachFiles[$fileKey] = mb_substr($cleanName, 0, 120);
+        }
+    }
+    $rawMode = strtolower(trim($str('election_mode', 32)));
+    $mode = in_array($rawMode, TenantConfig::ELECTION_MODES, true) ? $rawMode : 'agm';
+    $rawReportMode = strtolower(trim($str('public_report_mode', 32)));
+    $reportMode = in_array($rawReportMode, TenantConfig::PUBLIC_REPORT_MODES, true) ? $rawReportMode : 'full_tally';
+
+    return [
+        'election_mode'            => $mode,
+        'org_name'                 => $str('org_name', 200),
+        'tenant_slug'              => $str('tenant_slug', 80),
+        'short_code'               => $str('short_code', 16),
+        'election_title'           => $str('election_title', 200),
+        'tagline'                  => $str('tagline', 240),
+        'timezone'                 => $str('timezone', 64),
+        'primary_color'            => TenantConfig::sanitizeHexColor($post['primary_color'] ?? null, '#1b4332'),
+        'accent_color'             => TenantConfig::sanitizeHexColor($post['accent_color'] ?? null, '#d4a017'),
+        'governing_rule'           => $str('governing_rule', 240),
+        'contact_label'            => $str('contact_label', 240),
+        'privacy_law'              => $str('privacy_law', 240),
+        'polls_open_at'            => $str('polls_open_at', 40),
+        'voting_window_hours'      => $str('voting_window_hours', 16),
+        'polls_close_at'           => $str('polls_close_at', 40),
+        'tally_reveal_delay_min'   => $str('tally_reveal_delay_min', 16),
+        'public_report_mode'       => $reportMode,
+        'quorum_preset'            => $str('quorum_preset', 16),
+        'polls_status_override'    => $str('polls_status_override', 16),
+        'edit_deadline_at'         => $str('edit_deadline_at', 40),
+        'edit_deadline_note'       => $str('edit_deadline_note', 220),
+        'initial_billing_status'   => ($str('initial_billing_status', 16) === 'sandbox') ? 'sandbox' : 'active',
+        'allow_early_voting'       => !empty($post['allow_early_voting']),
+        'enable_runoffs'           => !empty($post['enable_runoffs']),
+        'mod_nominees'             => !empty($post['mod_nominees']),
+        'mod_nominations'          => !empty($post['mod_nominations']),
+        'mod_register'             => !empty($post['mod_register']),
+        'allow_self_nomination'    => !array_key_exists('allow_self_nomination_present', $post) || !empty($post['allow_self_nomination']),
+        'mod_guide'                => !array_key_exists('mod_guide_present', $post) || !empty($post['mod_guide']),
+        'mod_safeguards'           => !empty($post['mod_safeguards']),
+        'mod_practice'             => !empty($post['mod_practice']),
+        'guide_nominations_window' => $str('guide_nominations_window', 180),
+        'guide_support_contact'    => $str('guide_support_contact', 300),
+        'guide_custom_notices'     => $str('guide_custom_notices', 4000),
+        'voter_csv_text'           => $str('voter_csv_text', 262144),
+        // Never persist registrar_pin plaintext in session or HTML; only record whether it was provided.
+        'had_registrar_pin'        => isset($post['registrar_pin']) && is_string($post['registrar_pin']) && $post['registrar_pin'] !== '',
+        'positions'                => $positions,
+        'reattach_files'           => $reattachFiles,
+    ];
+};
 
 $portalOrigin = ee_canonical_base_url();
 
@@ -370,7 +461,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
     try {
         if ($act === 'logout') {
-            ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf', 'last_dispatch_rows', 'last_dispatch_slug', 'last_created_tenant');
+            ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf', 'last_dispatch_rows', 'last_dispatch_slug', 'last_created_tenant', 'setup_wizard_draft');
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
@@ -684,7 +775,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
             try {
                 $logoUrl = '';
-                if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                if (isset($_FILES['org_logo']) && is_array($_FILES['org_logo']) && ($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                    if (($_FILES['org_logo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                        throw new \InvalidArgumentException('Organization logo upload failed. Please try again with a PNG, JPEG, or WebP image under 5 MB.');
+                    }
                     $logoUrl = TenantManager::storeSanitizedImage((string)$_FILES['org_logo']['tmp_name'], $slug, 'org_logo');
                 }
 
@@ -788,15 +882,19 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 }
 
                 $voterCsv = trim((string)($_POST['voter_csv_text'] ?? ''));
-                if (isset($_FILES['voter_csv_file']) && is_array($_FILES['voter_csv_file']) && ($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                if (isset($_FILES['voter_csv_file']) && is_array($_FILES['voter_csv_file']) && ($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                    if (($_FILES['voter_csv_file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                        throw new \InvalidArgumentException('Voter roster CSV upload failed. Please try again with a valid .csv file under 5 MB.');
+                    }
                     $csvTmpPath = (string)$_FILES['voter_csv_file']['tmp_name'];
                     if (is_file($csvTmpPath) && filesize($csvTmpPath) > 5 * 1024 * 1024) {
                         throw new \InvalidArgumentException('Uploaded voter roster CSV exceeds the 5 MB limit.');
                     }
-                    $uploadedCsv = file_get_contents($csvTmpPath);
-                    if (is_string($uploadedCsv) && trim($uploadedCsv) !== '') {
-                        $voterCsv = trim($uploadedCsv);
+                    $uploadedCsv = is_file($csvTmpPath) ? file_get_contents($csvTmpPath) : false;
+                    if (!is_string($uploadedCsv) || trim($uploadedCsv) === '') {
+                        throw new \InvalidArgumentException('Uploaded voter roster CSV file is empty.');
                     }
+                    $voterCsv = trim($uploadedCsv);
                 }
                 if ($voterCsv === '') {
                     throw new \InvalidArgumentException('Please upload or paste at least one accredited voter row in Step 2.');
@@ -911,6 +1009,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 'practiceUrl'   => $newTenant->url('practice'),
                 'resultsUrl'    => $newTenant->url('results'),
             ]);
+            ee_session_unset('__platform__', 'setup_wizard_draft');
             ee_session_set('__platform__', 'setup_flash_ok', $newTenant->isSandbox()
                 ? "Sandbox portal created for '{$newTenant->orgName}' at /{$newTenant->tenantId}/! Test freely using {$newTenant->testVoterToken}, then submit Proof of Payment below to unlock live voting and voter links."
                 : "Organization '{$newTenant->orgName}' instantiated LIVE at /{$newTenant->tenantId}/ with {$result['voters_seeded']} accredited voters.");
@@ -920,6 +1019,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
     } catch (\Throwable $e) {
         if ($act === 'instantiate_tenant') {
             ee_session_unset('__platform__', 'last_created_tenant');
+            ee_session_set('__platform__', 'setup_wizard_draft', $captureSetupWizardDraft($_POST, $_FILES));
         }
         ee_session_set('__platform__', 'setup_flash_err', $e->getMessage());
         header('Location: /setup', true, 303);
@@ -1086,11 +1186,155 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
 
 <?php else: ?>
 
+    <?php
+        $esc = static fn(string $v): string => htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
+        $hasSetupDraft = is_array($setupDraft);
+        $dStr = static function (string $key, string $default) use ($setupDraft, $hasSetupDraft): string {
+            if (!$hasSetupDraft || !array_key_exists($key, $setupDraft) || !is_string($setupDraft[$key])) {
+                return $default;
+            }
+            return $setupDraft[$key];
+        };
+        $dBool = static function (string $key, bool $default) use ($setupDraft, $hasSetupDraft): bool {
+            if (!$hasSetupDraft || !array_key_exists($key, $setupDraft)) {
+                return $default;
+            }
+            return !empty($setupDraft[$key]);
+        };
+
+        $draftElectionMode = $dStr('election_mode', 'agm');
+        if (!in_array($draftElectionMode, TenantConfig::ELECTION_MODES, true)) {
+            $draftElectionMode = 'agm';
+        }
+        $draftOrgName = $dStr('org_name', '');
+        $draftSlug = $dStr('tenant_slug', '');
+        $draftShortCode = $dStr('short_code', '');
+        $draftElectionTitle = $dStr('election_title', 'Annual General Meeting Elections');
+        $draftTagline = $dStr('tagline', 'Official Electronic Voting Portal');
+        $draftTimezone = $dStr('timezone', 'Africa/Nairobi');
+        $draftPrimaryColor = TenantConfig::sanitizeHexColor($dStr('primary_color', '#1b4332'), '#1b4332');
+        $draftAccentColor = TenantConfig::sanitizeHexColor($dStr('accent_color', '#d4a017'), '#d4a017');
+        $draftGoverningRule = $dStr('governing_rule', 'Society Constitution & Election Bylaws');
+        $draftContactLabel = $dStr('contact_label', 'the Honorary Secretary or Returning Officer');
+        $draftPrivacyLaw = $dStr('privacy_law', 'Kenya Data Protection Act, 2019 (Sections 29 & 32)');
+
+        $draftPollsOpen = $dStr('polls_open_at', $defaultOpenInput);
+        $draftVotingWindowHrs = $dStr('voting_window_hours', '');
+        $draftPollsClose = $dStr('polls_close_at', '');
+        $draftTallyDelay = $dStr('tally_reveal_delay_min', '30');
+        $draftPublicReportMode = $dStr('public_report_mode', 'full_tally');
+        $draftQuorumPreset = $dStr('quorum_preset', '2/3');
+        $draftStatusOverride = $dStr('polls_status_override', '');
+        $draftEditDeadlineAt = $dStr('edit_deadline_at', '');
+        $draftEditDeadlineNote = $dStr('edit_deadline_note', '');
+        $draftInitialBilling = $dStr('initial_billing_status', 'active');
+
+        $draftAllowEarly = $dBool('allow_early_voting', true);
+        $draftEnableRunoffs = $dBool('enable_runoffs', true);
+        $draftModNominees = $dBool('mod_nominees', true);
+        $draftModNominations = $dBool('mod_nominations', true);
+        $draftModRegister = $dBool('mod_register', false);
+        $draftAllowSelfNom = $dBool('allow_self_nomination', true);
+        $draftModGuide = $dBool('mod_guide', true);
+        $draftModSafeguards = $dBool('mod_safeguards', true);
+        $draftModPractice = $dBool('mod_practice', true);
+
+        $draftGuideNomWindow = $dStr('guide_nominations_window', '');
+        $draftGuideSupport = $dStr('guide_support_contact', '');
+        $draftGuideNotices = $dStr('guide_custom_notices', '');
+        $draftVoterCsvText = $dStr('voter_csv_text', '');
+        $draftHadPin = $dBool('had_registrar_pin', false);
+        $reattachFiles = ($hasSetupDraft && is_array($setupDraft['reattach_files'] ?? null)) ? $setupDraft['reattach_files'] : [];
+
+        $standardSlatePreset = [
+            ['key' => 'chairperson', 'title' => 'Chairperson', 'desc' => 'Presides over all society and committee meetings', 'seats' => 1],
+            ['key' => 'vice_chairperson', 'title' => 'Vice Chairperson', 'desc' => 'Deputizes for the Chairperson', 'seats' => 1],
+            ['key' => 'secretary', 'title' => 'Secretary', 'desc' => 'Maintains society records, minutes, and correspondence', 'seats' => 1],
+            ['key' => 'assistant_secretary', 'title' => 'Assistant Secretary', 'desc' => 'Deputizes for the Secretary', 'seats' => 1],
+            ['key' => 'treasurer', 'title' => 'Treasurer', 'desc' => 'Oversees financial stewardship and audited accounts', 'seats' => 1],
+            ['key' => 'assistant_treasurer', 'title' => 'Assistant Treasurer', 'desc' => 'Deputizes for the Treasurer', 'seats' => 1],
+            ['key' => 'executive_committee', 'title' => 'Executive Committee', 'desc' => 'General Executive Committee members', 'seats' => 3],
+        ];
+        $standardSlateByKey = [];
+        $standardSlateKeyByTitle = [];
+        foreach ($standardSlatePreset as $item) {
+            $standardSlateByKey[$item['key']] = $item;
+            $standardSlateKeyByTitle[strtolower($item['title'])] = $item['key'];
+        }
+
+        $renderPositions = [];
+        $activeSlateKeys = [];
+        if ($hasSetupDraft) {
+            $draftPosList = is_array($setupDraft['positions'] ?? null) ? $setupDraft['positions'] : [];
+            foreach ($draftPosList as $dp) {
+                if (!is_array($dp)) {
+                    continue;
+                }
+                $sKey = is_string($dp['slate_key'] ?? null) ? $dp['slate_key'] : '';
+                $pTitle = is_string($dp['title'] ?? null) ? $dp['title'] : '';
+                if ($sKey !== '' && isset($standardSlateByKey[$sKey]) && !isset($activeSlateKeys[$sKey])) {
+                    $resolvedKey = $sKey;
+                } elseif ($sKey === '' && $pTitle !== '' && isset($standardSlateKeyByTitle[strtolower($pTitle)])) {
+                    $candidateKey = $standardSlateKeyByTitle[strtolower($pTitle)];
+                    $resolvedKey = !isset($activeSlateKeys[$candidateKey]) ? $candidateKey : '';
+                } else {
+                    $resolvedKey = '';
+                }
+                if ($resolvedKey !== '') {
+                    $activeSlateKeys[$resolvedKey] = true;
+                }
+                $renderPositions[] = [
+                    'slate_key'   => $resolvedKey,
+                    'title'       => $pTitle,
+                    'description' => is_string($dp['description'] ?? null) ? $dp['description'] : '',
+                    'seats'       => (string)max(1, (int)($dp['seats'] ?? 1)),
+                    'min'         => (string)max(0, (int)($dp['min'] ?? 1)),
+                    'max'         => (string)max(1, (int)($dp['max'] ?? 1)),
+                ];
+            }
+        } else {
+            foreach ($standardSlatePreset as $item) {
+                $activeSlateKeys[$item['key']] = true;
+                $renderPositions[] = [
+                    'slate_key'   => $item['key'],
+                    'title'       => $item['title'],
+                    'description' => $item['desc'],
+                    'seats'       => (string)$item['seats'],
+                    'min'         => '1',
+                    'max'         => (string)$item['seats'],
+                ];
+            }
+        }
+
+        $timezoneOptions = [
+            'Africa/Nairobi'      => 'Africa/Nairobi (EAT, UTC+3)',
+            'UTC'                 => 'UTC',
+            'Europe/London'       => 'Europe/London (GMT/BST)',
+            'America/New_York'    => 'America/New_York (ET)',
+            'Africa/Johannesburg' => 'Africa/Johannesburg (SAST)',
+            'Africa/Lagos'        => 'Africa/Lagos (WAT)',
+        ];
+        if (!array_key_exists($draftTimezone, $timezoneOptions)) {
+            $draftTimezone = 'Africa/Nairobi';
+        }
+    ?>
+
     <?php if ($flashSuccess !== ''): ?>
-        <div class="alert alert-success" style="margin-bottom:1.25rem;"><?= htmlspecialchars($flashSuccess) ?></div>
+        <div class="alert alert-success" role="status" style="margin-bottom:1.25rem;"><?= $esc($flashSuccess) ?></div>
     <?php endif; ?>
     <?php if ($flashError !== ''): ?>
-        <div class="alert alert-error" style="margin-bottom:1.25rem;"><?= htmlspecialchars($flashError) ?></div>
+        <div id="setup-flash-error" class="alert alert-error" role="alert" style="margin-bottom:1.25rem;">
+            <div><?= $esc($flashError) ?></div>
+            <?php if ($hasSetupDraft): ?>
+                <div style="margin-top:0.45rem;font-size:0.86rem;font-weight:500;">
+                    <?php if (!empty($reattachFiles)): ?>
+                        Your entries across Steps 1&ndash;3 have been preserved. Because browsers clear file selectors after a form submission, please re-select any file you previously attached before submitting again.
+                    <?php else: ?>
+                        Your entries across Steps 1&ndash;3 have been preserved &mdash; please fix the flagged issue and submit again.
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+        </div>
     <?php endif; ?>
 
     <?php if (is_array($lastCreated)): ?>
@@ -1142,8 +1386,8 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
             <button type="button" class="wizard-step-tab" data-step="4"><div class="wizard-step-num">Step 4</div><div>Review &amp; Create</div></button>
         </div>
 
-        <form id="setup-wizard-form" method="POST" action="/setup" enctype="multipart/form-data" novalidate>
-            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($setupCsrf) ?>">
+        <form id="setup-wizard-form" method="POST" action="/setup" enctype="multipart/form-data" novalidate<?= $hasSetupDraft ? ' data-has-draft="1"' : '' ?>>
+            <input type="hidden" name="csrf_token" value="<?= $esc($setupCsrf) ?>">
             <input type="hidden" name="setup_action" value="instantiate_tenant">
             <div id="wizard-validation-alert" class="alert alert-error" role="alert" style="margin-bottom:1rem;" hidden></div>
 
@@ -1152,15 +1396,15 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="form-field" style="margin-bottom: 1.25rem;">
                     <label style="margin-bottom: 0.5rem;">How will this election be conducted? *</label>
                     <div class="election-mode-picker" role="radiogroup" aria-label="Election conduct format">
-                        <label class="election-mode-option" data-mode="standalone">
-                            <input type="radio" name="election_mode" id="election-mode-standalone" value="standalone">
+                        <label class="election-mode-option<?= $draftElectionMode === 'standalone' ? ' selected' : '' ?>" data-mode="standalone">
+                            <input type="radio" name="election_mode" id="election-mode-standalone" value="standalone"<?= $draftElectionMode === 'standalone' ? ' checked' : '' ?>>
                             <div class="election-mode-copy">
                                 <strong>Standalone Election</strong>
                                 <span>Voting happens on its own (online window, board, or club election). No AGM attendance roll, proxy tracking, or meeting check-in.</span>
                             </div>
                         </label>
-                        <label class="election-mode-option selected" data-mode="agm">
-                            <input type="radio" name="election_mode" id="election-mode-agm" value="agm" checked>
+                        <label class="election-mode-option<?= $draftElectionMode !== 'standalone' ? ' selected' : '' ?>" data-mode="agm">
+                            <input type="radio" name="election_mode" id="election-mode-agm" value="agm"<?= $draftElectionMode !== 'standalone' ? ' checked' : '' ?>>
                             <div class="election-mode-copy">
                                 <strong>Part of an AGM / General Meeting</strong>
                                 <span>Voting occurs during an AGM or SGM. Includes live attendance tracking (Present / Proxy / Apology), auto check-in, and meeting quorum enforcement.</span>
@@ -1172,73 +1416,78 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="wizard-grid-2">
                     <div class="form-field">
                         <label for="org-name">Organization Name *</label>
-                        <input id="org-name" name="org_name" type="text" required placeholder="e.g. Alliance Girls Alumni Association">
+                        <input id="org-name" name="org_name" type="text" required value="<?= $esc($draftOrgName) ?>" placeholder="e.g. Alliance Girls Alumni Association">
                     </div>
                     <div class="form-field">
                         <?php $slugPreviewHost = preg_replace('#^https?://#i', '', rtrim($portalOrigin, '/')) ?: 'elections.ericgitonga.com'; ?>
                         <label for="tenant-slug">URL Slug *</label>
                         <div class="slug-input-group" id="tenant-slug-group">
-                            <span class="slug-url-prefix" aria-hidden="true"><?= htmlspecialchars($slugPreviewHost) ?>/</span>
-                            <input id="tenant-slug" name="tenant_slug" type="text" required pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]" placeholder="e.g. agaa-2027" autocomplete="off" spellcheck="false" aria-describedby="tenant-slug-status">
+                            <span class="slug-url-prefix" aria-hidden="true"><?= $esc($slugPreviewHost) ?>/</span>
+                            <input id="tenant-slug" name="tenant_slug" type="text" required pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]" value="<?= $esc($draftSlug) ?>" placeholder="e.g. agaa-2027" autocomplete="off" spellcheck="false" aria-describedby="tenant-slug-status">
                         </div>
                         <div id="tenant-slug-status" class="form-help slug-status" role="status" aria-live="polite" hidden></div>
                     </div>
                     <div class="form-field">
                         <label for="short-code">Token / Receipt Short Code *</label>
-                        <input id="short-code" name="short_code" type="text" required maxlength="8" placeholder="e.g. AGAA">
+                        <input id="short-code" name="short_code" type="text" required maxlength="8" value="<?= $esc($draftShortCode) ?>" placeholder="e.g. AGAA">
                     </div>
                     <div class="form-field">
                         <label for="election-title">Election Title *</label>
-                        <input id="election-title" name="election_title" type="text" required value="Annual General Meeting Elections">
+                        <input id="election-title" name="election_title" type="text" required value="<?= $esc($draftElectionTitle) ?>">
                     </div>
                     <div class="form-field">
                         <label for="tagline">Portal Tagline / Subtitle</label>
-                        <input id="tagline" name="tagline" type="text" value="Official Electronic Voting Portal">
+                        <input id="tagline" name="tagline" type="text" value="<?= $esc($draftTagline) ?>">
                     </div>
                     <div class="form-field">
                         <label for="timezone">Timezone</label>
                         <select id="timezone" name="timezone">
-                            <option value="Africa/Nairobi" selected>Africa/Nairobi (EAT, UTC+3)</option>
-                            <option value="UTC">UTC</option>
-                            <option value="Europe/London">Europe/London (GMT/BST)</option>
-                            <option value="America/New_York">America/New_York (ET)</option>
-                            <option value="Africa/Johannesburg">Africa/Johannesburg (SAST)</option>
-                            <option value="Africa/Lagos">Africa/Lagos (WAT)</option>
+                            <?php foreach ($timezoneOptions as $tzVal => $tzLabel): ?>
+                                <option value="<?= $esc($tzVal) ?>"<?= $draftTimezone === $tzVal ? ' selected' : '' ?>><?= $esc($tzLabel) ?></option>
+                            <?php endforeach; ?>
                         </select>
                     </div>
                     <div class="form-field">
                         <label for="primary-color">Primary Brand Color</label>
-                        <input id="primary-color" name="primary_color" type="color" value="#1b4332" style="width:100%;height:42px;cursor:pointer;">
+                        <input id="primary-color" name="primary_color" type="color" value="<?= $esc($draftPrimaryColor) ?>" style="width:100%;height:42px;cursor:pointer;">
                     </div>
                     <div class="form-field">
                         <label for="accent-color">Accent Brand Color</label>
-                        <input id="accent-color" name="accent_color" type="color" value="#d4a017" style="width:100%;height:42px;cursor:pointer;">
+                        <input id="accent-color" name="accent_color" type="color" value="<?= $esc($draftAccentColor) ?>" style="width:100%;height:42px;cursor:pointer;">
                     </div>
                     <div class="form-field">
                         <label for="org-logo">Organization Logo (Optional PNG/JPEG/WebP, max 5 MB)</label>
-                        <input id="org-logo" name="org_logo" type="file" accept="image/png,image/jpeg,image/webp">
+                        <input id="org-logo" name="org_logo" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="org-logo-status<?= isset($reattachFiles['org_logo']) ? ' org-logo-reattach-note' : '' ?>">
+                        <div id="org-logo-status" class="form-help file-validation-status" role="status" aria-live="polite" hidden></div>
+                        <?php if (isset($reattachFiles['org_logo'])): ?>
+                            <div id="org-logo-reattach-note" class="file-reattach-note" role="note">Please re-select your Organization Logo file (previously attached: <?= $esc((string)$reattachFiles['org_logo']) ?>) before submitting again.</div>
+                        <?php endif; ?>
                     </div>
                     <div class="form-field">
                         <label for="governing-rule">Governing Rule / Bylaw Citation</label>
-                        <input id="governing-rule" name="governing_rule" type="text" value="Society Constitution & Election Bylaws">
+                        <input id="governing-rule" name="governing_rule" type="text" value="<?= $esc($draftGoverningRule) ?>">
                     </div>
                     <div class="form-field">
                         <label for="governing-doc">Constitution / Election Rules File (Optional PDF, DOCX, or TXT, max 10 MB)</label>
-                        <input id="governing-doc" name="governing_doc" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain">
+                        <input id="governing-doc" name="governing_doc" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" aria-describedby="governing-doc-status<?= isset($reattachFiles['governing_doc']) ? ' governing-doc-reattach-note' : '' ?>">
+                        <div id="governing-doc-status" class="form-help file-validation-status" role="status" aria-live="polite" hidden></div>
+                        <?php if (isset($reattachFiles['governing_doc'])): ?>
+                            <div id="governing-doc-reattach-note" class="file-reattach-note" role="note">Please re-select your Constitution / Election Rules file (previously attached: <?= $esc((string)$reattachFiles['governing_doc']) ?>) before submitting again.</div>
+                        <?php endif; ?>
                     </div>
                     <div class="form-field">
                         <label for="contact-label">Secretariat / Support Contact Label</label>
-                        <input id="contact-label" name="contact_label" type="text" value="the Honorary Secretary or Returning Officer">
+                        <input id="contact-label" name="contact_label" type="text" value="<?= $esc($draftContactLabel) ?>">
                     </div>
                     <div class="form-field">
                         <label for="privacy-law">Data Protection Citation</label>
-                        <input id="privacy-law" name="privacy_law" type="text" value="Kenya Data Protection Act, 2019 (Sections 29 & 32)">
+                        <input id="privacy-law" name="privacy_law" type="text" value="<?= $esc($draftPrivacyLaw) ?>">
                     </div>
                 </div>
 
-                <div id="brand-preview" class="brand-preview-bar" style="background: #1b4332; border-bottom: 4px solid #d4a017;">
-                    <div id="preview-org-title" style="font-family:var(--font-heading);font-size:1.2rem;text-transform:uppercase;">Your Organization Name</div>
-                    <div id="preview-org-tagline" style="font-family:var(--font-subheading);font-style:italic;opacity:0.9;color:#f3d26b;">Official Electronic Voting Portal</div>
+                <div id="brand-preview" class="brand-preview-bar" style="background: <?= $esc($draftPrimaryColor) ?>; border-bottom: 4px solid <?= $esc($draftAccentColor) ?>;">
+                    <div id="preview-org-title" style="font-family:var(--font-heading);font-size:1.2rem;text-transform:uppercase;"><?= $esc($draftOrgName !== '' ? $draftOrgName : 'Your Organization Name') ?></div>
+                    <div id="preview-org-tagline" style="font-family:var(--font-subheading);font-style:italic;opacity:0.9;color:#f3d26b;"><?= $esc($draftTagline !== '' ? $draftTagline : 'Official Electronic Voting Portal') ?></div>
                 </div>
 
                 <div style="display:flex;justify-content:flex-end;margin-top:1.25rem;">
@@ -1254,70 +1503,73 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="wizard-grid-2">
                     <div class="form-field">
                         <label for="polls-open-at">Polls Opening Date &amp; Time *</label>
-                        <input id="polls-open-at" name="polls_open_at" type="datetime-local" value="<?= htmlspecialchars($defaultOpenInput) ?>">
+                        <input id="polls-open-at" name="polls_open_at" type="datetime-local" value="<?= $esc($draftPollsOpen) ?>">
                     </div>
                     <div class="form-field">
                         <label for="voting-window-hours">Voting Window Duration in Hours (Optional)</label>
-                        <input id="voting-window-hours" name="voting_window_hours" type="number" min="0" max="720" step="1" placeholder="e.g. 24 or 48 (0 / blank = manual close)">
+                        <input id="voting-window-hours" name="voting_window_hours" type="number" min="0" max="720" step="1" value="<?= $esc($draftVotingWindowHrs) ?>" placeholder="e.g. 24 or 48 (0 / blank = manual close)">
                         <div class="form-help">Enter any duration (e.g. <code>24</code> for 1 day, <code>48</code> for 2 days across global time zones, <code>72</code> for 3 days) or leave blank for manual RO closure.</div>
                     </div>
                     <div class="form-field">
                         <label for="polls-close-at">Or Exact Polls Closing Date &amp; Time (Optional)</label>
-                        <input id="polls-close-at" name="polls_close_at" type="datetime-local" value="">
+                        <input id="polls-close-at" name="polls_close_at" type="datetime-local" value="<?= $esc($draftPollsClose) ?>">
                         <div class="form-help">If set, overrides the hours field above and automatically closes voting at this exact timestamp.</div>
                     </div>
                     <div class="form-field">
                         <label for="tally-delay">Ballot Box Seal Delay After Opening (Minutes)</label>
-                        <input id="tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="30">
+                        <input id="tally-delay" name="tally_reveal_delay_min" type="number" min="0" max="1440" value="<?= $esc($draftTallyDelay) ?>">
                     </div>
                     <div class="form-field">
                         <label for="public-report-mode">Public Member Results Display</label>
                         <select id="public-report-mode" name="public_report_mode">
-                            <option value="winners_only">Winners Only (Hide candidate vote counts from public)</option>
-                            <option value="full_tally" selected>Full Tally &amp; Written Report (Show all candidate counts)</option>
+                            <option value="winners_only"<?= $draftPublicReportMode === 'winners_only' ? ' selected' : '' ?>>Winners Only (Hide candidate vote counts from public)</option>
+                            <option value="full_tally"<?= $draftPublicReportMode !== 'winners_only' ? ' selected' : '' ?>>Full Tally &amp; Written Report (Show all candidate counts)</option>
                         </select>
                     </div>
                     <div class="form-field">
                         <label id="quorum-preset-label" for="quorum-preset">Constitutional Quorum Threshold</label>
                         <select id="quorum-preset" name="quorum_preset">
-                            <option value="2/3" selected>Two-Thirds (2/3 &mdash; 66.7%)</option>
-                            <option value="1/2">Simple Majority (1/2 &mdash; 50%)</option>
-                            <option value="1/3">One-Third (1/3 &mdash; 33.3%)</option>
-                            <option value="1/4">One-Quarter (1/4 &mdash; 25%)</option>
-                            <option value="none">No Quorum Gate</option>
+                            <option value="2/3"<?= $draftQuorumPreset === '2/3' ? ' selected' : '' ?>>Two-Thirds (2/3 &mdash; 66.7%)</option>
+                            <option value="1/2"<?= $draftQuorumPreset === '1/2' ? ' selected' : '' ?>>Simple Majority (1/2 &mdash; 50%)</option>
+                            <option value="1/3"<?= $draftQuorumPreset === '1/3' ? ' selected' : '' ?>>One-Third (1/3 &mdash; 33.3%)</option>
+                            <option value="1/4"<?= $draftQuorumPreset === '1/4' ? ' selected' : '' ?>>One-Quarter (1/4 &mdash; 25%)</option>
+                            <option value="none"<?= $draftQuorumPreset === 'none' ? ' selected' : '' ?>>No Quorum Gate</option>
                         </select>
                     </div>
                     <div class="form-field">
                         <label for="registrar-pin">Returning Officer PIN / Password * (min 6 chars)</label>
                         <div class="password-input-wrap">
-                            <input id="registrar-pin" name="registrar_pin" type="password" required minlength="6" autocomplete="new-password" placeholder="Strong PIN or passphrase">
+                            <input id="registrar-pin" name="registrar_pin" type="password" required minlength="6" autocomplete="new-password" placeholder="Strong PIN or passphrase"<?= $draftHadPin ? ' aria-describedby="registrar-pin-reenter-note"' : '' ?>>
                             <button type="button" class="password-toggle-btn" data-target="registrar-pin" aria-pressed="false" aria-label="Show password">Show</button>
                         </div>
                         <div class="form-help">Stored strictly as a bcrypt hash; never persisted in plaintext.</div>
+                        <?php if ($draftHadPin): ?>
+                            <div id="registrar-pin-reenter-note" class="file-reattach-note" role="note">For security, your Returning Officer PIN is not echoed back &mdash; please re-enter it before submitting again.</div>
+                        <?php endif; ?>
                     </div>
                     <div class="form-field">
                         <label for="polls-status-override">Initial Poll Activation Mode</label>
                         <select id="polls-status-override" name="polls_status_override">
-                            <option value="" selected>Automatic Time-Bar (Opens at Scheduled Time)</option>
-                            <option value="open">Open Immediately Upon Activation</option>
+                            <option value=""<?= $draftStatusOverride !== 'open' ? ' selected' : '' ?>>Automatic Time-Bar (Opens at Scheduled Time)</option>
+                            <option value="open"<?= $draftStatusOverride === 'open' ? ' selected' : '' ?>>Open Immediately Upon Activation</option>
                         </select>
                     </div>
                     <div class="form-field">
                         <label for="edit-deadline-at">Constitutional Design Freeze Deadline (Optional)</label>
-                        <input id="edit-deadline-at" name="edit_deadline_at" type="datetime-local" value="">
+                        <input id="edit-deadline-at" name="edit_deadline_at" type="datetime-local" value="<?= $esc($draftEditDeadlineAt) ?>">
                         <div class="form-help">Last date/time voters, candidates, or timings may be changed per your constitution/election rules (must be on or before Polls Opening; leave blank to allow edits until polls open or design is confirmed).</div>
                         <div id="edit-deadline-error" class="form-help" style="color:#b91c1c;font-weight:600;" hidden></div>
                     </div>
                     <div class="form-field">
                         <label for="edit-deadline-note">Freeze Deadline Rule Citation (Optional)</label>
-                        <input id="edit-deadline-note" name="edit_deadline_note" type="text" maxlength="220" placeholder="e.g. Constitution Art. 5.2 — changes freeze 7 days before polls">
+                        <input id="edit-deadline-note" name="edit_deadline_note" type="text" maxlength="220" value="<?= $esc($draftEditDeadlineNote) ?>" placeholder="e.g. Constitution Art. 5.2 — changes freeze 7 days before polls">
                     </div>
                     <?php if ($isSuperAdmin): ?>
                     <div class="form-field">
                         <label for="initial-billing-status">Initial Billing / Deployment State</label>
                         <select id="initial-billing-status" name="initial_billing_status">
-                            <option value="active" selected>Live Active (Payment Confirmed / White-Glove)</option>
-                            <option value="sandbox">Unpaid Sandbox / Demo Mode (Requires Payment)</option>
+                            <option value="active"<?= $draftInitialBilling !== 'sandbox' ? ' selected' : '' ?>>Live Active (Payment Confirmed / White-Glove)</option>
+                            <option value="sandbox"<?= $draftInitialBilling === 'sandbox' ? ' selected' : '' ?>>Unpaid Sandbox / Demo Mode (Requires Payment)</option>
                         </select>
                     </div>
                     <?php endif; ?>
@@ -1326,17 +1578,17 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="form-field">
                     <label>Enabled Governance &amp; Portal Modules</label>
                     <div style="display:flex;flex-wrap:wrap;gap:0.75rem;padding-top:0.25rem;font-size:0.86rem;">
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" id="allow-early-voting" name="allow_early_voting" value="1" checked> <span id="allow-early-voting-label">Early/Absentee Voting</span></label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1" checked> Tie-Break Run-Offs</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1" checked> Candidates Page</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominations" value="1" checked> Nominations Module</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1"> Public Register (publishes member names &amp; eligibility &mdash; enable only with lawful basis &amp; member notice)</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" id="allow-early-voting" name="allow_early_voting" value="1"<?= $draftAllowEarly ? ' checked' : '' ?>> <span id="allow-early-voting-label">Early/Absentee Voting</span></label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="enable_runoffs" value="1"<?= $draftEnableRunoffs ? ' checked' : '' ?>> Tie-Break Run-Offs</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominees" value="1"<?= $draftModNominees ? ' checked' : '' ?>> Candidates Page</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_nominations" value="1"<?= $draftModNominations ? ' checked' : '' ?>> Nominations Module</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_register" value="1"<?= $draftModRegister ? ' checked' : '' ?>> Public Register (publishes member names &amp; eligibility &mdash; enable only with lawful basis &amp; member notice)</label>
                         <input type="hidden" name="allow_self_nomination_present" value="1">
                         <input type="hidden" name="mod_guide_present" value="1">
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_self_nomination" value="1" checked> Allow Self-Nomination</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_guide" value="1" checked> Voter Guide Hub</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1" checked> Safeguards Guide</label>
-                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1" checked> Practice Sandbox</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="allow_self_nomination" value="1"<?= $draftAllowSelfNom ? ' checked' : '' ?>> Allow Self-Nomination</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_guide" value="1"<?= $draftModGuide ? ' checked' : '' ?>> Voter Guide Hub</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1"<?= $draftModSafeguards ? ' checked' : '' ?>> Safeguards Guide</label>
+                        <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1"<?= $draftModPractice ? ' checked' : '' ?>> Practice Sandbox</label>
                     </div>
                 </div>
 
@@ -1345,26 +1597,30 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <div class="wizard-grid-2" style="gap:0.75rem;margin-top:0.35rem;">
                         <div class="form-field" style="margin:0;">
                             <label for="guide-nominations-window" style="font-size:0.8rem;">Nominations Window Label</label>
-                            <input id="guide-nominations-window" name="guide_nominations_window" type="text" maxlength="180" placeholder="e.g. Jan 15 – Feb 10, 2027">
+                            <input id="guide-nominations-window" name="guide_nominations_window" type="text" maxlength="180" value="<?= $esc($draftGuideNomWindow) ?>" placeholder="e.g. Jan 15 – Feb 10, 2027">
                         </div>
                         <div class="form-field" style="margin:0;">
                             <label for="guide-support-contact" style="font-size:0.8rem;">Member Support / Helpdesk Note</label>
-                            <input id="guide-support-contact" name="guide_support_contact" type="text" maxlength="300" placeholder="e.g. Email elections@organization.org or call Secretariat">
+                            <input id="guide-support-contact" name="guide_support_contact" type="text" maxlength="300" value="<?= $esc($draftGuideSupport) ?>" placeholder="e.g. Email elections@organization.org or call Secretariat">
                         </div>
                     </div>
                     <div class="form-field" style="margin-top:0.55rem;margin-bottom:0;">
                         <label for="guide-custom-notices" style="font-size:0.8rem;">Electoral Committee Notices / Civic Education Notes</label>
-                        <textarea id="guide-custom-notices" name="guide_custom_notices" rows="2" placeholder="Key dates, eligibility reminders, or civic education guidance shown on /guide..."></textarea>
+                        <textarea id="guide-custom-notices" name="guide_custom_notices" rows="2" placeholder="Key dates, eligibility reminders, or civic education guidance shown on /guide..."><?= $esc($draftGuideNotices) ?></textarea>
                     </div>
                 </div>
 
                 <div class="form-field">
                     <label for="voter-csv-file">Upload Accredited Voter Roster CSV (Optional if pasting below)</label>
-                    <input id="voter-csv-file" name="voter_csv_file" type="file" accept=".csv,text/csv">
+                    <input id="voter-csv-file" name="voter_csv_file" type="file" accept=".csv,text/csv" aria-describedby="voter-csv-file-status<?= isset($reattachFiles['voter_csv_file']) ? ' voter-csv-file-reattach-note' : '' ?>">
+                    <div id="voter-csv-file-status" class="form-help file-validation-status" role="status" aria-live="polite" hidden></div>
+                    <?php if (isset($reattachFiles['voter_csv_file'])): ?>
+                        <div id="voter-csv-file-reattach-note" class="file-reattach-note" role="note">Please re-select your Voter Roster CSV file (previously attached: <?= $esc((string)$reattachFiles['voter_csv_file']) ?>) or paste the voter rows below before submitting again.</div>
+                    <?php endif; ?>
                 </div>
                 <div class="form-field">
                     <label for="voter-csv-text">Or Paste Voter Roster CSV *</label>
-                    <textarea id="voter-csv-text" name="voter_csv_text" rows="5" placeholder="Name,Email,Phone,Group,Eligible&#10;Jane Wanjiku,jane@example.org,+254700000001,Full Member,Y&#10;Peter Otieno,peter@example.org,+254700000002,Full Member,Y"></textarea>
+                    <textarea id="voter-csv-text" name="voter_csv_text" rows="5" placeholder="Name,Email,Phone,Group,Eligible&#10;Jane Wanjiku,jane@example.org,+254700000001,Full Member,Y&#10;Peter Otieno,peter@example.org,+254700000002,Full Member,Y"><?= $esc($draftVoterCsvText) ?></textarea>
                     <div id="csv-preview-count" class="form-help">0 voter rows detected.</div>
                 </div>
 
@@ -1375,17 +1631,6 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
             </div>
 
             <!-- STEP 3 -->
-            <?php
-                $standardSlatePreset = [
-                    ['key' => 'chairperson', 'title' => 'Chairperson', 'desc' => 'Presides over all society and committee meetings', 'seats' => 1],
-                    ['key' => 'vice_chairperson', 'title' => 'Vice Chairperson', 'desc' => 'Deputizes for the Chairperson', 'seats' => 1],
-                    ['key' => 'secretary', 'title' => 'Secretary', 'desc' => 'Maintains society records, minutes, and correspondence', 'seats' => 1],
-                    ['key' => 'assistant_secretary', 'title' => 'Assistant Secretary', 'desc' => 'Deputizes for the Secretary', 'seats' => 1],
-                    ['key' => 'treasurer', 'title' => 'Treasurer', 'desc' => 'Oversees financial stewardship and audited accounts', 'seats' => 1],
-                    ['key' => 'assistant_treasurer', 'title' => 'Assistant Treasurer', 'desc' => 'Deputizes for the Treasurer', 'seats' => 1],
-                    ['key' => 'executive_committee', 'title' => 'Executive Committee', 'desc' => 'General Executive Committee members', 'seats' => 3],
-                ];
-            ?>
             <div class="wizard-panel" data-panel="3">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
                     <div>
@@ -1414,9 +1659,10 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     </div>
                     <div class="standard-slate-pills" role="group" aria-label="Standard Slate Positions">
                         <?php foreach ($standardSlatePreset as $slateItem): ?>
-                            <label class="slate-pill-option is-selected" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>">
-                                <input type="checkbox" class="standard-slate-checkbox" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>" checked>
-                                <span><?= htmlspecialchars($slateItem['title']) ?></span>
+                            <?php $isPillSelected = isset($activeSlateKeys[$slateItem['key']]); ?>
+                            <label class="slate-pill-option<?= $isPillSelected ? ' is-selected' : '' ?>" data-slate-key="<?= $esc($slateItem['key']) ?>">
+                                <input type="checkbox" class="standard-slate-checkbox" data-slate-key="<?= $esc($slateItem['key']) ?>"<?= $isPillSelected ? ' checked' : '' ?>>
+                                <span><?= $esc($slateItem['title']) ?></span>
                                 <?php if ((int)$slateItem['seats'] > 1): ?>
                                     <span class="slate-pill-seats">(<?= (int)$slateItem['seats'] ?> seats)</span>
                                 <?php endif; ?>
@@ -1426,25 +1672,26 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 </div>
 
                 <div id="positions-builder-container">
-                    <?php foreach ($standardSlatePreset as $idx => $slateItem): ?>
-                        <div class="builder-position-card" data-pos-idx="<?= (int)$idx ?>" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>">
+                    <?php foreach ($renderPositions as $idx => $posItem): ?>
+                        <div class="builder-position-card" data-pos-idx="<?= (int)$idx ?>"<?= $posItem['slate_key'] !== '' ? (' data-slate-key="' . $esc($posItem['slate_key']) . '"') : '' ?>>
+                            <input type="hidden" class="position-slate-key-input" name="positions[<?= (int)$idx ?>][slate_key]" value="<?= $esc($posItem['slate_key']) ?>">
                             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
                                 <strong class="position-card-heading" style="color:var(--brand-primary-dark);">Position #<?= (int)$idx + 1 ?></strong>
                                 <button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>
                             </div>
                             <div class="wizard-grid-2">
-                                <div class="form-field"><label>Position Title *</label><input name="positions[<?= (int)$idx ?>][title]" type="text" required value="<?= htmlspecialchars($slateItem['title']) ?>"></div>
-                                <div class="form-field"><label>Description</label><input name="positions[<?= (int)$idx ?>][description]" type="text" value="<?= htmlspecialchars($slateItem['desc']) ?>" placeholder="Optional role guidance"></div>
+                                <div class="form-field"><label>Position Title *</label><input name="positions[<?= (int)$idx ?>][title]" type="text" required value="<?= $esc($posItem['title']) ?>"></div>
+                                <div class="form-field"><label>Description</label><input name="positions[<?= (int)$idx ?>][description]" type="text" value="<?= $esc($posItem['description']) ?>" placeholder="Optional role guidance"></div>
                             </div>
                             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">
-                                <div class="form-field"><label>Seats to Fill</label><input name="positions[<?= (int)$idx ?>][seats]" type="number" min="1" value="<?= (int)$slateItem['seats'] ?>"></div>
-                                <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[<?= (int)$idx ?>][min]" type="number" min="0" value="1"></div>
-                                <div class="form-field"><label>Max Selections</label><input name="positions[<?= (int)$idx ?>][max]" type="number" min="1" value="<?= (int)$slateItem['seats'] ?>"></div>
+                                <div class="form-field"><label>Seats to Fill</label><input name="positions[<?= (int)$idx ?>][seats]" type="number" min="1" value="<?= $esc($posItem['seats']) ?>"></div>
+                                <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[<?= (int)$idx ?>][min]" type="number" min="0" value="<?= $esc($posItem['min']) ?>"></div>
+                                <div class="form-field"><label>Max Selections</label><input name="positions[<?= (int)$idx ?>][max]" type="number" min="1" value="<?= $esc($posItem['max']) ?>"></div>
                             </div>
                         </div>
                     <?php endforeach; ?>
                 </div>
-                <div id="positions-empty-hint" class="positions-empty-hint" hidden>
+                <div id="positions-empty-hint" class="positions-empty-hint"<?= empty($renderPositions) ? '' : ' hidden' ?>>
                     No positions selected yet. Click any office in the Standard Slate above or press <strong>+ Add Position</strong>.
                 </div>
 

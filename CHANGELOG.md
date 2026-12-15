@@ -2,6 +2,20 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.7] - 2026-12-15
+
+### Fixed
+- **Pre-Submit File Validation & Full Form Draft Preservation on `/setup` (`src/Pages/setup.php`, `assets/js/setup.js`, `assets/css/style.css`)** (#176, #177, #178):
+  - Added immediate client-side file validation (`change`, Next-step navigation, tab navigation, and Step 4 submit) using `FileReader`/`slice` magic-byte inspection and strict CSP-compliant listeners in `assets/js/setup.js`:
+    - **Organization Logo (`#org-logo`)**: rejects non-PNG/JPEG/WebP files (extension, MIME, and image header signature) and files over 5 MB with inline warning and red highlight.
+    - **Constitution / Election Rules (`#governing-doc`)**: rejects non-PDF/DOCX/TXT files (extension plus `%PDF-`, ZIP/PK, or strict UTF-8 plain-text verification) and files over 10 MB with inline warning.
+    - **Voter Roster CSV (`#voter-csv-file`)**: rejects non-CSV/binary files (`.xlsx`, `.pdf`, `.docx`, etc.), files over 5 MB, empty files, malformed CSV quotes, header-only files, and rows missing required Name or Email/Phone contact info; displays detected voter row count in sync with `#csv-preview-count` when valid.
+  - Blocked advancing past Steps 1 or 2 and Step 4 submission while any attached file is invalid, jumping to and focusing the offending file input with an actionable message until replaced or cleared.
+  - Preserved all Step 1–3 wizard entries across server-side `POST /setup` (`instantiate_tenant`) validation errors via a one-time session draft (`setup_wizard_draft`), strictly escaping every repopulated value via `htmlspecialchars(..., ENT_QUOTES, 'UTF-8')`.
+  - Restored Step 1 identity/brand colors/mode card/live brand preview, Step 2 schedule/governance/modules/guide fields/pasted CSV rows (with automatic row count sync), and Step 3 exact submitted `positions[]` list with synchronized Standard Slate toggle pills.
+  - Handled `registrar_pin` safely without persisting or echoing secrets in HTML/logs (showing a security re-entry note when previously provided) and rendered clear file re-attachment reminders next to previously attached file inputs.
+  - Added regression coverage in `tests/test_http_security.php` (HTTP 25) and `tests/test_browsers.py` (`E2E 4j`, `E2E 4k`).
+
 ## [0.10.6] - 2026-12-15
 
 ### Added

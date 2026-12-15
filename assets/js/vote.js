@@ -1,6 +1,7 @@
 document.addEventListener('DOMContentLoaded', function () {
     const sections = Array.from(document.querySelectorAll('.position-section'));
     const submitBtn = document.getElementById('cast-vote-btn');
+    const warningBox = document.getElementById('ballot-validation-warning');
     const modal = document.getElementById('confirm-modal');
     const modalList = document.getElementById('modal-candidate-list');
     const modalConfirmBtn = document.getElementById('modal-confirm-btn');
@@ -9,42 +10,138 @@ document.addEventListener('DOMContentLoaded', function () {
 
     if (!sections.length) return;
 
-    function updateAllSections() {
-        let allValid = true;
+    function evaluateSection(section) {
+        const title = section.getAttribute('data-title') || 'Ballot';
+        const minSel = parseInt(section.getAttribute('data-min') || '1', 10);
+        const maxSel = parseInt(section.getAttribute('data-max') || '1', 10);
+        const requiredMin = minSel > 0 ? minSel : 1;
+        const checkboxes = Array.from(section.querySelectorAll('input.candidate-checkbox'));
+        const abstainCb = section.querySelector('input.abstain-checkbox');
+        const checked = checkboxes.filter(function (cb) { return cb.checked; });
+        const abstained = !!(abstainCb && abstainCb.checked);
+        const count = checked.length;
+        const valid = abstained
+            ? count === 0
+            : (count >= requiredMin && count <= maxSel);
+
+        return {
+            section: section,
+            title: title,
+            minSel: minSel,
+            maxSel: maxSel,
+            requiredMin: requiredMin,
+            checkboxes: checkboxes,
+            abstainCb: abstainCb,
+            checked: checked,
+            abstained: abstained,
+            count: count,
+            valid: valid,
+        };
+    }
+
+    function describeMissingRequirement(info) {
+        if (info.count === 0) {
+            if (info.requiredMin === info.maxSel) {
+                return 'select ' + info.requiredMin + ' candidate' + (info.requiredMin === 1 ? '' : 's') + ' or check Abstain';
+            }
+            return 'select ' + info.requiredMin + ' to ' + info.maxSel + ' candidates or check Abstain';
+        }
+        if (info.count < info.requiredMin) {
+            const needed = info.requiredMin - info.count;
+            return 'select ' + needed + ' more candidate' + (needed === 1 ? '' : 's') + ' (or uncheck and choose Abstain)';
+        }
+        return 'select at most ' + info.maxSel + ' candidate' + (info.maxSel === 1 ? '' : 's');
+    }
+
+    function renderValidationWarning(incompleteInfos) {
+        if (!warningBox) return;
+        if (!incompleteInfos.length) {
+            warningBox.hidden = true;
+            warningBox.textContent = '';
+            return;
+        }
+        warningBox.textContent = '';
+        const heading = document.createElement('strong');
+        heading.textContent = 'Not all boxes that need to be clicked have been clicked.';
+        warningBox.appendChild(heading);
+
+        const intro = document.createElement('div');
+        intro.style.marginTop = '0.35rem';
+        intro.textContent = 'Please complete every position below (either select your candidate(s) or check Abstain) before casting your ballot:';
+        warningBox.appendChild(intro);
+
+        const list = document.createElement('ul');
+        list.style.margin = '0.45rem 0 0 1.2rem';
+        list.style.padding = '0';
+        incompleteInfos.forEach(function (info) {
+            const li = document.createElement('li');
+            const nameStrong = document.createElement('strong');
+            nameStrong.textContent = info.title;
+            li.appendChild(nameStrong);
+            li.appendChild(document.createTextNode(' — ' + describeMissingRequirement(info) + '.'));
+            list.appendChild(li);
+        });
+        warningBox.appendChild(list);
+        warningBox.hidden = false;
+    }
+
+    function updateAllSections(showIncompleteHighlights) {
+        const incompleteInfos = [];
 
         sections.forEach(function (section) {
-            const minSel = parseInt(section.getAttribute('data-min') || '1', 10);
-            const maxSel = parseInt(section.getAttribute('data-max') || '1', 10);
-            const checkboxes = Array.from(section.querySelectorAll('input.candidate-checkbox'));
+            const info = evaluateSection(section);
             const cards = Array.from(section.querySelectorAll('.candidate-card'));
-            const counterEl = section.querySelector('.position-counter-current');
+            const abstainCard = section.querySelector('.abstain-card');
             const badgeEl = section.querySelector('.position-counter-badge');
+            const statusTextEl = section.querySelector('.position-status-text');
 
-            const checked = checkboxes.filter(function (cb) { return cb.checked; });
-            const count = checked.length;
-
-            if (counterEl) {
-                counterEl.textContent = String(count);
+            if (statusTextEl) {
+                statusTextEl.textContent = '';
+                if (info.abstained) {
+                    statusTextEl.textContent = 'Abstained';
+                } else {
+                    statusTextEl.appendChild(document.createTextNode('Selected: '));
+                    const curSpan = document.createElement('span');
+                    curSpan.className = 'position-counter-current';
+                    curSpan.textContent = String(info.count);
+                    statusTextEl.appendChild(curSpan);
+                    statusTextEl.appendChild(document.createTextNode('/' + String(info.maxSel)));
+                }
             }
 
-            const sectionValid = count >= minSel && count <= maxSel;
-            if (!sectionValid) {
-                allValid = false;
+            if (!info.valid) {
+                incompleteInfos.push(info);
             }
+
+            if (info.valid) {
+                section.classList.remove('position-incomplete');
+            } else if (showIncompleteHighlights) {
+                section.classList.add('position-incomplete');
+            }
+
             if (badgeEl) {
-                badgeEl.classList.toggle('is-valid', sectionValid);
+                badgeEl.classList.toggle('is-valid', info.valid);
+                badgeEl.classList.toggle('is-incomplete', !info.valid && section.classList.contains('position-incomplete'));
             }
 
+            // Mutual exclusion & greying out:
+            // - If Abstain is checked -> all candidate cards are greyed out & disabled
+            // - If any candidate is checked -> Abstain card is greyed out & disabled
             cards.forEach(function (card) {
                 const cb = card.querySelector('input.candidate-checkbox');
                 if (!cb) return;
-                if (cb.checked) {
+                if (info.abstained) {
+                    cb.checked = false;
+                    cb.disabled = true;
+                    card.classList.remove('selected');
+                    card.classList.add('disabled');
+                } else if (cb.checked) {
                     card.classList.add('selected');
                     card.classList.remove('disabled');
                     cb.disabled = false;
                 } else {
                     card.classList.remove('selected');
-                    if (count >= maxSel) {
+                    if (info.count >= info.maxSel) {
                         card.classList.add('disabled');
                         cb.disabled = true;
                     } else {
@@ -53,22 +150,50 @@ document.addEventListener('DOMContentLoaded', function () {
                     }
                 }
             });
+
+            if (abstainCard && info.abstainCb) {
+                if (info.abstained) {
+                    abstainCard.classList.add('selected');
+                    abstainCard.classList.remove('disabled');
+                    info.abstainCb.disabled = false;
+                } else if (info.count > 0) {
+                    info.abstainCb.checked = false;
+                    info.abstainCb.disabled = true;
+                    abstainCard.classList.remove('selected');
+                    abstainCard.classList.add('disabled');
+                } else {
+                    info.abstainCb.disabled = false;
+                    abstainCard.classList.remove('selected');
+                    abstainCard.classList.remove('disabled');
+                }
+            }
         });
 
+        // Keep submit button clickable so voters always receive a clear warning if any required box was missed
         if (submitBtn) {
-            submitBtn.disabled = !allValid;
-            submitBtn.classList.toggle('disabled', !allValid);
+            submitBtn.disabled = false;
+            submitBtn.setAttribute('aria-disabled', incompleteInfos.length > 0 ? 'true' : 'false');
         }
+
+        if (warningBox && !warningBox.hidden) {
+            renderValidationWarning(incompleteInfos);
+        }
+
+        return incompleteInfos;
     }
 
     sections.forEach(function (section) {
         const maxSel = parseInt(section.getAttribute('data-max') || '1', 10);
         const checkboxes = Array.from(section.querySelectorAll('input.candidate-checkbox'));
         const cards = Array.from(section.querySelectorAll('.candidate-card'));
+        const abstainCb = section.querySelector('input.abstain-checkbox');
 
         checkboxes.forEach(function (cb) {
             cb.addEventListener('change', function () {
-                // Single-selection ergonomic toggle: checking a new option when max=1 swaps cleanly
+                if (cb.checked && abstainCb) {
+                    abstainCb.checked = false;
+                }
+                // Single-selection ergonomic toggle: checking a new candidate when max=1 swaps cleanly
                 if (maxSel === 1 && cb.checked) {
                     checkboxes.forEach(function (other) {
                         if (other !== cb) {
@@ -76,16 +201,32 @@ document.addEventListener('DOMContentLoaded', function () {
                         }
                     });
                 }
-                updateAllSections();
+                updateAllSections(false);
             });
         });
+
+        if (abstainCb) {
+            abstainCb.addEventListener('change', function () {
+                if (abstainCb.checked) {
+                    checkboxes.forEach(function (cb) {
+                        cb.checked = false;
+                    });
+                }
+                updateAllSections(false);
+            });
+        }
 
         cards.forEach(function (card) {
             card.addEventListener('click', function (e) {
                 if (e.target && e.target.tagName && e.target.tagName.toLowerCase() === 'input') return;
                 const cb = card.querySelector('input.candidate-checkbox');
                 if (!cb) return;
-                // Only intercept single-seat radio-like switching; native <label> handles normal checkbox toggling
+                // When Abstain is checked, candidate cards are greyed out & locked until Abstain is unchecked
+                if (abstainCb && abstainCb.checked) {
+                    e.preventDefault();
+                    return;
+                }
+                // Single-seat radio-like switching between candidates
                 if (maxSel === 1 && !cb.checked) {
                     e.preventDefault();
                     checkboxes.forEach(function (other) {
@@ -93,7 +234,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         other.disabled = false;
                     });
                     cb.checked = true;
-                    updateAllSections();
+                    updateAllSections(false);
                 }
             });
         });
@@ -102,19 +243,25 @@ document.addEventListener('DOMContentLoaded', function () {
     if (submitBtn && modal && modalList) {
         submitBtn.addEventListener('click', function (e) {
             e.preventDefault();
-            modalList.innerHTML = '';
-
-            for (let i = 0; i < sections.length; i++) {
-                const section = sections[i];
-                const title = section.getAttribute('data-title') || 'Ballot';
-                const minSel = parseInt(section.getAttribute('data-min') || '1', 10);
-                const maxSel = parseInt(section.getAttribute('data-max') || '1', 10);
-                const checked = Array.from(section.querySelectorAll('input.candidate-checkbox')).filter(function (cb) { return cb.checked; });
-
-                if (checked.length < minSel || checked.length > maxSel) {
-                    window.alert('For ' + title + ', please select between ' + minSel + ' and ' + maxSel + ' candidate(s).');
-                    return;
+            const incompleteInfos = updateAllSections(true);
+            if (incompleteInfos.length > 0) {
+                renderValidationWarning(incompleteInfos);
+                const firstBad = incompleteInfos[0].section;
+                if (firstBad && typeof firstBad.scrollIntoView === 'function') {
+                    firstBad.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
+                return;
+            }
+
+            if (warningBox) {
+                warningBox.hidden = true;
+                warningBox.textContent = '';
+            }
+
+            modalList.textContent = '';
+
+            sections.forEach(function (section, i) {
+                const info = evaluateSection(section);
 
                 if (sections.length > 1) {
                     const headingLi = document.createElement('li');
@@ -122,24 +269,24 @@ document.addEventListener('DOMContentLoaded', function () {
                     headingLi.style.listStyle = 'none';
                     headingLi.style.marginTop = i > 0 ? '0.6rem' : '0';
                     headingLi.style.color = 'var(--brand-primary-dark)';
-                    headingLi.textContent = title;
+                    headingLi.textContent = info.title;
                     modalList.appendChild(headingLi);
                 }
 
-                if (checked.length === 0) {
+                if (info.abstained || info.checked.length === 0) {
                     const abstLi = document.createElement('li');
                     abstLi.style.fontStyle = 'italic';
                     abstLi.style.color = '#64748b';
-                    abstLi.textContent = '(Abstain — no candidate selected)';
+                    abstLi.textContent = 'Abstain (no candidate selected)';
                     modalList.appendChild(abstLi);
                 } else {
-                    checked.forEach(function (cb) {
+                    info.checked.forEach(function (cb) {
                         const li = document.createElement('li');
                         li.textContent = cb.value;
                         modalList.appendChild(li);
                     });
                 }
-            }
+            });
 
             modal.classList.add('active');
         });
@@ -159,5 +306,5 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    updateAllSections();
+    updateAllSections(false);
 });

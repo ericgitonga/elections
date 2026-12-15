@@ -599,9 +599,12 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     $inputName = $isRunoffActive
                         ? 'runoff_candidates[]'
                         : 'selections[' . $posId . '][]';
+                    $abstainInputName = $isRunoffActive
+                        ? 'runoff_abstain'
+                        : 'abstain[' . $posId . ']';
                     $ruleText = ($minSel === $maxSel)
-                        ? ("Select exactly {$minSel}")
-                        : ($minSel === 0 ? "Optional: select up to {$maxSel}" : "Select {$minSel} to {$maxSel}");
+                        ? ("Select {$minSel} or Abstain")
+                        : ($minSel === 0 ? "Select up to {$maxSel} or Abstain" : "Select {$minSel} to {$maxSel} or Abstain");
                 ?>
                 <section
                     class="position-section"
@@ -618,7 +621,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <?php endif; ?>
                         </div>
                         <div class="position-counter-badge">
-                            <?= htmlspecialchars($ruleText) ?> &bull; Selected: <span class="position-counter-current">0</span>/<?= $maxSel ?>
+                            <span class="position-rule-text"><?= htmlspecialchars($ruleText) ?></span> &bull; <span class="position-status-text">Selected: <span class="position-counter-current">0</span>/<?= $maxSel ?></span>
                         </div>
                     </div>
 
@@ -650,8 +653,26 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             </label>
                         <?php endforeach; ?>
                     </div>
+
+                    <div class="abstain-option-wrap">
+                        <label class="abstain-card">
+                            <input
+                                type="checkbox"
+                                class="abstain-checkbox"
+                                name="<?= htmlspecialchars($abstainInputName) ?>"
+                                value="1"
+                            >
+                            <div class="abstain-card-body">
+                                <div class="abstain-card-title">Abstain</div>
+                                <div class="abstain-card-desc">Choose not to vote for any candidate for <?= htmlspecialchars($pos['title']) ?></div>
+                            </div>
+                            <div class="selection-indicator" aria-hidden="true">&#10003;</div>
+                        </label>
+                    </div>
                 </section>
             <?php endforeach; ?>
+
+            <div id="ballot-validation-warning" class="alert alert-error ballot-validation-warning" role="alert" hidden></div>
 
             <div style="text-align: center; margin-top: 1.5rem;">
                 <button type="submit" id="cast-vote-btn" class="btn btn-primary" style="min-width: 260px;">

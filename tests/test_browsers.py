@@ -112,6 +112,49 @@ def main() -> int:
             ctx.close()
             print("PASSED")
 
+            # 1b. Chromium Desktop: Abstain mutual-exclusion grey-out + incomplete submit warning + mixed abstain vote
+            print("[E2E 1b] Chromium Desktop — Abstain grey-out, incomplete warning & mixed abstain receipt... ", end="", flush=True)
+            ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = ctx.new_page()
+            page.goto(f"{base_url}/?token=DEMO-VOTR-0010", wait_until="domcontentloaded")
+            page.wait_for_selector("button:has-text('Continue to My Secret Ballot')", timeout=8000)
+            page.click("button:has-text('Continue to My Secret Ballot')")
+            page.wait_for_selector("#ballot-form", timeout=8000)
+
+            # Clicking submit with nothing clicked MUST show the warning banner and NOT open confirm modal
+            page.click("#cast-vote-btn")
+            page.wait_for_selector("#ballot-validation-warning:not([hidden])", timeout=3000)
+            warn_text = page.inner_text("#ballot-validation-warning")
+            assert "Not all boxes that need to be clicked have been clicked" in warn_text, f"Missing incomplete warning: {warn_text}"
+            assert not page.locator("#confirm-modal.active").is_visible(), "Confirm modal must not open on incomplete ballot"
+            assert page.locator(".position-section.position-incomplete").count() == 2, "Both incomplete sections highlighted"
+
+            # Clicking Abstain on Chairperson MUST grey out & disable all Chairperson candidate checkboxes
+            chair_sec = page.locator(".position-section[data-position-id='chairperson']")
+            chair_sec.locator("label.abstain-card").click()
+            assert chair_sec.locator("input.abstain-checkbox").is_checked(), "Chairperson Abstain should be checked"
+            assert chair_sec.locator("input.candidate-checkbox").first.is_disabled(), "Candidate checkboxes must be disabled when Abstain is checked"
+            assert "disabled" in (chair_sec.locator("label.candidate-card").first.get_attribute("class") or ""), "Candidate cards must be greyed out when Abstain is checked"
+
+            # Clicking a candidate on General Committee MUST grey out & disable General Committee Abstain box
+            comm_sec = page.locator(".position-section[data-position-id='general_committee']")
+            comm_sec.locator("label.candidate-card:has-text('Diego Haaland')").click()
+            assert comm_sec.locator("input.abstain-checkbox").is_disabled(), "Abstain checkbox must be disabled when a candidate is selected"
+            assert "disabled" in (comm_sec.locator("label.abstain-card").get_attribute("class") or ""), "Abstain card must be greyed out when a candidate is selected"
+
+            # Warning banner auto-clears once every position is complete; submit opens modal and casts cleanly
+            assert page.locator("#ballot-validation-warning").is_hidden(), "Warning should clear once all sections are complete"
+            page.click("#cast-vote-btn")
+            page.wait_for_selector("#confirm-modal.active", timeout=5000)
+            modal_text = page.inner_text("#modal-candidate-list")
+            assert "Abstain (no candidate selected)" in modal_text and "Diego Haaland" in modal_text, f"Unexpected modal text: {modal_text}"
+            page.click("#modal-confirm-btn")
+            page.wait_for_url("**/receipt?id=DEMO-*", timeout=8000)
+            rec_body = page.inner_text("body")
+            assert "Abstained (no selection recorded)" in rec_body and "Diego Haaland" in rec_body, "Receipt must reflect Abstain + chosen candidate"
+            ctx.close()
+            print("PASSED")
+
             # 2. Chromium Mobile (390x844): Pre-filled prefix UX, paste/backspace, manual code entry & double-vote block
             print("[E2E 2] Chromium Mobile (390x844) — Pre-filled code UX, manual entry & double-vote block... ", end="", flush=True)
             ctx = browser.new_context(viewport={"width": 390, "height": 844})

@@ -2409,6 +2409,64 @@ try {
         );
     });
 
+    // 24. Per-position Abstain checkbox rendered on portal, accepted on POST, shown on private receipt, and conflicts rejected
+    http_test('Per-position Abstain box renders, records mixed abstain/vote ballot, and rejects abstain+candidate conflict', function () use ($baseUrl) {
+        $vc = [];
+        $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0011", [], $vc);
+        $r2 = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => extract_input($r1['body'], 'csrf_token'),
+            'form_proof' => extract_input($r1['body'], 'form_proof'),
+            'token'      => 'DEMO-VOTR-0011',
+        ], $vc);
+        assert_ok(
+            $r2['status'] === 200
+            && str_contains($r2['body'], 'name="abstain[chairperson]"')
+            && str_contains($r2['body'], 'name="abstain[general_committee]"')
+            && str_contains($r2['body'], 'id="ballot-validation-warning"'),
+            'Ballot page renders per-position Abstain checkboxes and incomplete warning container'
+        );
+
+        $csrf = extract_input($r2['body'], 'csrf_token');
+
+        // Conflict (both abstain and candidate in same position) must be rejected without consuming voter
+        $badSub = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'       => $csrf,
+            'token'            => 'DEMO-VOTR-0011',
+            'ballot_type'      => 'primary',
+            'selections'       => [
+                'chairperson'       => ['Aaron Brady'],
+                'general_committee' => ['Bramwel Chan'],
+            ],
+            'abstain'          => ['chairperson' => '1'],
+            'ballot_form_tail' => '1',
+        ], $vc);
+        assert_ok($badSub['status'] === 303 && !str_contains($badSub['location'], '/receipt'), 'Abstain + candidate conflict rejected');
+
+        // Valid mixed ballot: Abstain on Chairperson, vote for Diego Haaland on General Committee
+        $r3 = http_req('GET', "{$baseUrl}/", [], $vc);
+        assert_ok(str_contains($r3['body'], 'cannot select both Abstain and a candidate'), 'Conflict error message shown to voter');
+
+        $okSub = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'       => extract_input($r3['body'], 'csrf_token'),
+            'token'            => 'DEMO-VOTR-0011',
+            'ballot_type'      => 'primary',
+            'selections'       => [
+                'general_committee' => ['Diego Haaland'],
+            ],
+            'abstain'          => ['chairperson' => '1'],
+            'ballot_form_tail' => '1',
+        ], $vc);
+        assert_ok($okSub['status'] === 303 && str_contains($okSub['location'], '/receipt?id=DEMO-'), 'Mixed Abstain + vote ballot accepted');
+
+        $rec = http_req('GET', "{$baseUrl}{$okSub['location']}", [], $vc);
+        assert_ok(
+            $rec['status'] === 200
+            && str_contains($rec['body'], 'Abstained (no selection recorded)')
+            && str_contains($rec['body'], 'Diego Haaland'),
+            'Private confirmation receipt shows Abstained for Chairperson and chosen candidate for General Committee'
+        );
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

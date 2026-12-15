@@ -378,6 +378,21 @@ class VoteEngine {
     }
 
     /**
+     * Normalize incoming per-position abstain flags into ['position_id' => bool].
+     *
+     * @return array<string, bool>
+     */
+    private function normalizeAbstainPayload(array $rawAbstain, array $positions): array {
+        $normalized = [];
+        foreach ($positions as $pos) {
+            $posId = $pos['id'];
+            $val = $rawAbstain[$posId] ?? (ctype_digit((string)$posId) ? ($rawAbstain[(int)$posId] ?? null) : null);
+            $normalized[$posId] = ($val === true || $val === 1 || $val === '1' || $val === 'true' || $val === 'on');
+        }
+        return $normalized;
+    }
+
+    /**
      * Cast a secret ballot (single- or multi-position) with serialized admission gates and cryptographic decoupling.
      */
     /**
@@ -385,8 +400,9 @@ class VoteEngine {
      *
      * @return array{validated: array<string, array<int, string>>, total_selections: int}
      */
-    private function validateSelectionsForPositions(array $selectionsInput, array $positions, bool $isPractice): array {
+    private function validateSelectionsForPositions(array $selectionsInput, array $positions, bool $isPractice, array $abstainInput = []): array {
         $byPos = $this->normalizeSelectionsPayload($selectionsInput, $positions);
+        $abstainByPos = $this->normalizeAbstainPayload($abstainInput, $positions);
         $validatedByPos = [];
         $totalSelections = 0;
 
@@ -395,6 +411,7 @@ class VoteEngine {
             $posTitle = $pos['title'];
             $minSel = (int)$pos['minSelections'];
             $maxSel = (int)$pos['maxSelections'];
+            $isAbstained = !empty($abstainByPos[$posId]);
             $rawList = $byPos[$posId] ?? [];
             if (!is_array($rawList)) {
                 throw new ElectionRuleException("Invalid selection payload for {$posTitle}.");
@@ -412,10 +429,18 @@ class VoteEngine {
             }
 
             $count = count($cleanedList);
+            if ($isAbstained) {
+                if ($count > 0) {
+                    throw new ElectionRuleException("For {$posTitle}, you cannot select both Abstain and a candidate. Please choose either candidate(s) or Abstain.");
+                }
+                $validatedByPos[$posId] = [];
+                continue;
+            }
+
             if ($count < $minSel || $count > $maxSel) {
                 if ($minSel === $maxSel) {
                     throw new ElectionRuleException(sprintf(
-                        'For %s, please select exactly %d candidate%s. You selected %d.',
+                        'For %s, please select exactly %d candidate%s (or check Abstain). You selected %d.',
                         $posTitle,
                         $minSel,
                         $minSel === 1 ? '' : 's',
@@ -423,7 +448,7 @@ class VoteEngine {
                     ));
                 }
                 throw new ElectionRuleException(sprintf(
-                    'For %s, you must select between %d and %d candidates. You selected %d.',
+                    'For %s, you must select between %d and %d candidates (or check Abstain). You selected %d.',
                     $posTitle,
                     $minSel,
                     $maxSel,
@@ -471,7 +496,7 @@ class VoteEngine {
         return $summary;
     }
 
-    public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null): array {
+    public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
         $clean = self::cleanToken($token);
         if ($clean === '') {
             throw new ElectionRuleException('Voter access token is required.');
@@ -486,7 +511,7 @@ class VoteEngine {
                     'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
                 );
             }
-            $valRes = $this->validateSelectionsForPositions($selectionsInput, $positions, $isPractice);
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $positions, $isPractice, $abstainInput);
             $totalSelections = $valRes['total_selections'];
             $ballotId = $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6)));
 
@@ -517,13 +542,13 @@ class VoteEngine {
         }
 
         $tokenHash = $this->hashToken($clean);
-        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen);
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput);
     }
 
     /**
      * Cast an official primary ballot using a server-verified voter token hash (e.g. from signed invite exchange).
      */
-    public function castBallotForHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null): array {
+    public function castBallotForHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
         if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
             throw new ElectionRuleException('Invalid voter session state. Please re-verify your access code.');
         }
@@ -531,15 +556,15 @@ class VoteEngine {
             throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
         }
 
-        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen);
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput);
     }
 
     /**
      * Atomically verify slate, schedule/cutoff under shared tenant lock + exclusive DB write lock,
      * consume eligibility, and persist secret ballot.
      */
-    private function commitBallotByHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null): array {
-        $commitFn = function () use ($tokenHash, $selectionsInput, $generalPollsOpen): array {
+    private function commitBallotByHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
+        $commitFn = function () use ($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput): array {
             // Re-verify fresh tenant lifecycle AND vetted candidate slate under shared tenant lock
             $effectiveTenant = $this->tenant;
             if (!$this->tenant->isDemo && is_file($this->tenant->tenantDir . '/config.json')) {
@@ -564,7 +589,7 @@ class VoteEngine {
                     'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
                 );
             }
-            $valRes = $this->validateSelectionsForPositions($selectionsInput, $effectiveTenant->positions, false);
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $effectiveTenant->positions, false, $abstainInput);
             $validatedByPos = $valRes['validated'];
             $totalSelections = $valRes['total_selections'];
             $ballotId = $effectiveTenant->shortCode . '-' . strtoupper(bin2hex(random_bytes(8)));
@@ -2002,7 +2027,7 @@ class VoteEngine {
         }
     }
 
-    public function castRunoffBallot(string $token, array $selectedCandidates, ?int $expectedRoundId = null): array {
+    public function castRunoffBallot(string $token, array $selectedCandidates, ?int $expectedRoundId = null, bool $abstain = false): array {
         $clean = self::cleanToken($token);
         if ($clean === '') {
             throw new ElectionRuleException('Voter access token is required.');
@@ -2020,8 +2045,12 @@ class VoteEngine {
         }
         $count = count($normalized);
         $unique = array_values(array_unique($normalized));
-        if ($count < 1) {
-            throw new ElectionRuleException('Please select at least 1 candidate for the tie-break run-off ballot.');
+        if ($abstain) {
+            if ($count > 0) {
+                throw new ElectionRuleException('You cannot select both Abstain and a candidate in the tie-break run-off. Please choose either candidate(s) or Abstain.');
+            }
+        } elseif ($count < 1) {
+            throw new ElectionRuleException('Please select at least 1 candidate (or check Abstain) for the tie-break run-off ballot.');
         }
         if (count($unique) !== $count) {
             throw new ElectionRuleException('Duplicate candidate selections are not allowed.');
@@ -2044,13 +2073,18 @@ class VoteEngine {
                 }
             }
             return [
-                'success'          => true,
-                'ballot_id'        => $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6))),
-                'timestamp'        => date('Y-m-d H:i:s'),
-                'selections_count' => $count,
-                'is_test'          => true,
-                'is_runoff'        => true,
-                'runoff_round'     => $active['round_number'],
+                'success'            => true,
+                'ballot_id'          => $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6))),
+                'timestamp'          => date('Y-m-d H:i:s'),
+                'selections_count'   => $count,
+                'selections_summary' => [[
+                    'position_id'    => (string)($active['position_id'] ?? 'default'),
+                    'position_title' => 'Tie-Break Run-Off Round ' . (int)$active['round_number'] . ' — ' . (string)($active['position_title'] ?? 'Run-Off'),
+                    'candidates'     => $unique,
+                ]],
+                'is_test'            => true,
+                'is_runoff'          => true,
+                'runoff_round'       => $active['round_number'],
             ];
         }
 
@@ -2058,7 +2092,7 @@ class VoteEngine {
         return $this->commitRunoffBallotByHash($tokenHash, $unique, $expectedRoundId);
     }
 
-    public function castRunoffBallotForHash(string $tokenHash, array $selectedCandidates, ?int $expectedRoundId = null): array {
+    public function castRunoffBallotForHash(string $tokenHash, array $selectedCandidates, ?int $expectedRoundId = null, bool $abstain = false): array {
         if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
             throw new ElectionRuleException('Invalid voter session state. Please re-verify your access code.');
         }
@@ -2073,8 +2107,12 @@ class VoteEngine {
             }
         }
         $count = count($cleaned);
-        if ($count < 1) {
-            throw new ElectionRuleException('Please select at least one candidate in the tie-break run-off.');
+        if ($abstain) {
+            if ($count > 0) {
+                throw new ElectionRuleException('You cannot select both Abstain and a candidate in the tie-break run-off. Please choose either candidate(s) or Abstain.');
+            }
+        } elseif ($count < 1) {
+            throw new ElectionRuleException('Please select at least one candidate (or check Abstain) in the tie-break run-off.');
         }
         $unique = array_values(array_unique($cleaned));
         if (count($unique) !== $count) {

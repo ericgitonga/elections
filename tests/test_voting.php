@@ -2730,6 +2730,51 @@ PHP;
         assert_eq(['Diego Haaland'], $dryRun['selections_summary'][1]['candidates'], 'Dry-run summary includes General Committee selection');
     });
 
+    // 33. Per-position Abstain box support (allows abstaining on min>=1 positions, rejects candidate+abstain conflict)
+    test_case('Per-position Abstain succeeds on required positions and rejects candidate + abstain conflict', function () {
+        $demo = TenantManager::loadDemo('');
+        $eng = new VoteEngine($demo);
+        $eng->resetElectionState(true);
+
+        // Combining Abstain + candidate for the same position MUST be rejected
+        $conflictRejected = false;
+        try {
+            $eng->castBallot('DEMO-VOTR-0008', [
+                'chairperson'       => ['Aaron Brady'],
+                'general_committee' => ['Bramwel Chan'],
+            ], false, null, ['chairperson' => '1']);
+        } catch (ElectionRuleException $e) {
+            $conflictRejected = stripos($e->getMessage(), 'both Abstain and a candidate') !== false;
+        }
+        assert_true($conflictRejected, 'Selecting both Abstain and a candidate for the same position is rejected');
+
+        // Explicit Abstain on Chairperson (min=1) + vote on General Committee succeeds cleanly
+        $mixed = $eng->castBallot('DEMO-VOTR-0008', [
+            'chairperson'       => [],
+            'general_committee' => ['Bramwel Chan'],
+        ], false, null, ['chairperson' => '1']);
+        assert_true($mixed['success'], 'Mixed abstain + vote ballot recorded cleanly');
+        assert_eq(1, $mixed['selections_count'], 'Only non-abstained selection counted');
+        assert_eq([], $mixed['selections_summary'][0]['candidates'], 'Abstained position has empty candidate list in summary');
+        assert_eq(['Bramwel Chan'], $mixed['selections_summary'][1]['candidates'], 'Voted position preserved in summary');
+
+        // Full all-position Abstain ballot records ballots header, consumes voter, and writes 0 votes rows
+        $allAbstain = $eng->castBallot('DEMO-VOTR-0009', [], false, null, [
+            'chairperson'       => '1',
+            'general_committee' => '1',
+        ]);
+        assert_true($allAbstain['success'], 'All-position explicit Abstain ballot recorded');
+        assert_eq(0, $allAbstain['selections_count'], 'All-abstain ballot has 0 selections');
+        assert_eq(2, (int)$eng->getAggregateTurnout()['ballots_cast'], 'Both mixed and all-abstain ballots counted in turnout');
+
+        // Dry-run abstain works too
+        $dryAbstain = $eng->castBallot($demo->testVoterToken, [], false, null, [
+            'chairperson'       => '1',
+            'general_committee' => '1',
+        ]);
+        assert_true(!empty($dryAbstain['is_test']) && $dryAbstain['selections_count'] === 0, 'Dry-run abstain ballot succeeds');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

@@ -2704,6 +2704,32 @@ PHP;
         assert_true($freshLeft >= 1, 'Fresh visit row retained');
     });
 
+    // 32. Voter-only private selections summary returned in-memory for official, practice & dry-run receipts
+    test_case('Cast ballot receipts include voter-only selections_summary without DB voter-ballot linkage', function () {
+        $demo = TenantManager::loadDemo('');
+        $eng = new VoteEngine($demo);
+        $eng->resetElectionState(true);
+
+        // Official ballot returns ordered selections_summary
+        $official = $eng->castBallot('DEMO-VOTR-0005', [
+            'chairperson'       => ['Aaron Brady'],
+            'general_committee' => ['Bramwel Chan', 'Sophia Perez'],
+        ]);
+        assert_true(isset($official['selections_summary']) && is_array($official['selections_summary']), 'Official receipt carries selections_summary');
+        assert_eq(2, count($official['selections_summary']), 'Official summary covers both positions');
+        assert_eq(['Aaron Brady'], $official['selections_summary'][0]['candidates'], 'Chairperson selection recorded in summary');
+        assert_eq(['Bramwel Chan', 'Sophia Perez'], $official['selections_summary'][1]['candidates'], 'General committee selections recorded in summary');
+
+        // Dry-run / simulation ballot also returns selections_summary
+        $dryRun = $eng->castBallot($demo->testVoterToken, [
+            'chairperson'       => ['Halima Duchamps'],
+            'general_committee' => ['Diego Haaland'],
+        ]);
+        assert_true(!empty($dryRun['is_test']), 'Dry-run receipt flagged as simulation');
+        assert_eq(['Halima Duchamps'], $dryRun['selections_summary'][0]['candidates'], 'Dry-run summary includes Chairperson selection');
+        assert_eq(['Diego Haaland'], $dryRun['selections_summary'][1]['candidates'], 'Dry-run summary includes General Committee selection');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

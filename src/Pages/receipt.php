@@ -96,6 +96,58 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         </div>
 
+        <?php
+            $selectionsSummary = (isset($receipt['selections_summary']) && is_array($receipt['selections_summary']))
+                ? $receipt['selections_summary']
+                : [];
+        ?>
+        <?php if (!empty($selectionsSummary)): ?>
+            <div style="background: #ffffff; border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1.25rem 1.5rem; max-width: 480px; margin: 0 auto 1.5rem; text-align: left;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem; padding-bottom: 0.65rem; border-bottom: 1px solid var(--border-color);">
+                    <span style="font-size: 0.8rem; font-weight: 700; color: var(--brand-primary-dark); text-transform: uppercase; letter-spacing: 0.04em;">
+                        &#128274; Your Recorded Selections
+                    </span>
+                    <span style="font-size: 0.72rem; font-weight: 600; color: var(--brand-primary); background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: 999px; padding: 0.15rem 0.55rem;">
+                        Visible Only to You
+                    </span>
+                </div>
+                <div style="display: grid; gap: 0.85rem;">
+                    <?php foreach ($selectionsSummary as $sec): ?>
+                        <?php
+                            $secTitle = trim((string)($sec['position_title'] ?? ''));
+                            $secCands = (isset($sec['candidates']) && is_array($sec['candidates'])) ? $sec['candidates'] : [];
+                        ?>
+                        <div>
+                            <div style="font-size: 0.82rem; font-weight: 700; color: var(--text-primary); margin-bottom: 0.3rem;">
+                                <?= htmlspecialchars($secTitle !== '' ? $secTitle : 'Ballot Selection') ?>
+                            </div>
+                            <?php if (!empty($secCands)): ?>
+                                <ul style="list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem;">
+                                    <?php foreach ($secCands as $candName): ?>
+                                        <li style="font-size: 0.9rem; color: var(--brand-primary-dark); font-weight: 600; display: flex; align-items: center; gap: 0.45rem;">
+                                            <span style="color: var(--success); font-weight: 700;" aria-hidden="true">&#10003;</span>
+                                            <span><?= htmlspecialchars((string)$candName) ?></span>
+                                        </li>
+                                    <?php endforeach; ?>
+                                </ul>
+                            <?php else: ?>
+                                <div style="font-size: 0.84rem; color: var(--text-muted); font-style: italic;">
+                                    Abstained (no selection recorded)
+                                </div>
+                            <?php endif; ?>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+                <p style="font-size: 0.76rem; color: var(--text-muted); margin: 0.9rem 0 0; padding-top: 0.65rem; border-top: 1px dashed var(--border-color); line-height: 1.5;">
+                    Shown strictly in your private browser session. Neither the Returning Officer nor any administrator can view, look up, or link these selections to your identity.
+                </p>
+            </div>
+        <?php elseif ($hasReceiptProof): ?>
+            <div style="background: #f8fafc; border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 0.95rem 1.25rem; max-width: 480px; margin: 0 auto 1.5rem; text-align: left; font-size: 0.82rem; color: var(--text-secondary); line-height: 1.5;">
+                <strong>&#128274; Private Proxy Browser Mode:</strong> To protect your ballot secrecy, candidate selections are never placed in page URLs or proxy logs.
+            </div>
+        <?php endif; ?>
+
         <div style="font-size: 0.85rem; color: var(--text-muted); max-width: 520px; margin: 0 auto 1.75rem; line-height: 1.6; border-top: 1px solid var(--border-color); padding-top: 1.1rem;">
             <p><strong>Ballot Secrecy Guarantee:</strong> Under <?= htmlspecialchars($tenant->governingRule) ?>, cast ballots are physically isolated from the voter roll. Neither the Returning Officer nor any administrator can link your choices back to your identity.</p>
         </div>

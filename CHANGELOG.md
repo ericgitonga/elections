@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.4] - 2026-12-15
+
+### Added
+- **Voter-Only Recorded Selections Summary on Ballot Confirmation Receipt (`src/VoteEngine.php`, `src/Pages/receipt.php`, `src/Pages/guide.php`)**:
+  - Updated `VoteEngine::castBallot()` (both official and dry-run/practice ballots) and `VoteEngine::castRunoffBallot()` to return an in-memory, position-ordered `selections_summary` array without storing any voter-to-ballot linkage in the database.
+  - Added a private **Your Recorded Selections (Visible Only to You)** summary card on `src/Pages/receipt.php` displaying each position and the voter's chosen candidate(s) (or explicit abstention) strictly within the voting browser's ephemeral PHP session (which has already cleared voter identity tokens upon submission).
+  - Preserved strict ballot secrecy: Returning Officer, Super-Admin, and any other browser sessions remain blocked from viewing any voter's receipt (`Receipt Verification Required`), and stateless cookie-less proxy redirects (`&rp=`) never embed candidate names into URL query strings or server logs.
+  - Updated Voter Guide copy (`src/Pages/guide.php`) to reflect the private session-only confirmation summary, and added regression coverage in `tests/test_voting.php` (Test 32) and `tests/test_http_security.php` (HTTP 23).
+
 ## [0.10.3] - 2026-12-15
 
 ### Fixed

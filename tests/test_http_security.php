@@ -2349,6 +2349,66 @@ try {
         );
     });
 
+    // 23. Confirmation receipt shows recorded selections strictly to the voting browser session — never to RO or other sessions
+    http_test('Confirmation receipt displays voter selections privately and blocks Returning Officer / other sessions', function () use ($baseUrl) {
+        $voterC = [];
+        $r1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0006", [], $voterC);
+        $r2 = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => extract_input($r1['body'], 'csrf_token'),
+            'form_proof' => extract_input($r1['body'], 'form_proof'),
+            'token'      => 'DEMO-VOTR-0006',
+        ], $voterC);
+        assert_ok($r2['status'] === 200, 'Voter opened Demo ballot');
+
+        $sub = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'       => extract_input($r2['body'], 'csrf_token'),
+            'token'            => 'DEMO-VOTR-0006',
+            'ballot_type'      => 'primary',
+            'selections'       => [
+                'chairperson'       => ['Aaron Brady'],
+                'general_committee' => ['Bramwel Chan', 'Sophia Perez'],
+            ],
+            'ballot_form_tail' => '1',
+        ], $voterC);
+        assert_ok($sub['status'] === 303 && str_contains($sub['location'], '/receipt?id=DEMO-'), 'Voter redirected to receipt');
+        assert_ok(
+            !str_contains($sub['location'], 'Aaron') && !str_contains($sub['location'], 'Bramwel'),
+            'Redirect URL never leaks candidate names into query strings or server logs'
+        );
+
+        // Voter's own session sees their exact recorded selections (and NOT unchosen candidates)
+        $voterRec = http_req('GET', "{$baseUrl}{$sub['location']}", [], $voterC);
+        assert_ok(
+            $voterRec['status'] === 200
+            && str_contains($voterRec['body'], 'Your Recorded Selections')
+            && str_contains($voterRec['body'], 'Visible Only to You')
+            && str_contains($voterRec['body'], 'Aaron Brady')
+            && str_contains($voterRec['body'], 'Bramwel Chan')
+            && str_contains($voterRec['body'], 'Sophia Perez')
+            && !str_contains($voterRec['body'], 'Vanessa Navratilova'),
+            'Voter confirmation page displays exact chosen candidates privately to the voter'
+        );
+
+        // Returning Officer authenticated in a separate session MUST NOT be able to view the voter's receipt or choices
+        $roC = [];
+        $roLoginPage = http_req('GET', "{$baseUrl}/results", [], $roC);
+        $roAuth = http_req('POST', "{$baseUrl}/results", [
+            'login_csrf_token' => extract_input($roLoginPage['body'], 'login_csrf_token'),
+            'pin'              => '246810',
+        ], $roC);
+        assert_ok($roAuth['status'] === 200 && str_contains($roAuth['body'], 'Accredited Voters'), 'Returning Officer signed in');
+
+        $roSnooping = http_req('GET', "{$baseUrl}{$sub['location']}", [], $roC);
+        assert_ok(
+            $roSnooping['status'] === 200
+            && str_contains($roSnooping['body'], 'Receipt Verification Required')
+            && !str_contains($roSnooping['body'], 'Aaron Brady')
+            && !str_contains($roSnooping['body'], 'Bramwel Chan')
+            && !str_contains($roSnooping['body'], 'Your Recorded Selections'),
+            'Returning Officer session is blocked from viewing any voter receipt or selections'
+        );
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

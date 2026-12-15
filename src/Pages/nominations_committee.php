@@ -219,7 +219,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $targetPos = trim((string)($_POST['position_id'] ?? ''));
                 $targetNomId = (int)($_POST['nominee_voter_id'] ?? 0);
 
-                $sendProfilesFn = static function () use ($tenant, $nomEngine, $scope, $targetPos, $targetNomId): array {
+                // Acquire tenant lock strictly to validate mutable state and snapshot recipients;
+                // never hold exclusive flock across synchronous outbound SMTP/Resend network calls.
+                $snapshotTargetsFn = static function () use ($tenant, $nomEngine, $scope, $targetPos, $targetNomId): array {
                     $activeTenant = $tenant;
                     $activeNom = $nomEngine;
                     if (!$tenant->isDemo && is_file($tenant->tenantDir . '/config.json')) {
@@ -233,11 +235,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $activeNom->assertNominationsMutable('Nominee profile requests');
                     $reg = $activeNom->getCommitteeNominationsByPosition();
 
-                    $sent = 0;
-                    $failed = 0;
-                    $firstErr = '';
-                    $preview = null;
-
+                    $targets = [];
                     foreach ($reg['positions'] as $posBlock) {
                         foreach ($posBlock['nominees'] as $nom) {
                             if ($nom['status'] !== 'accepted') {
@@ -250,32 +248,67 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                             } elseif ($nom['photo_url'] !== '' && $nom['writeup_text'] !== '') {
                                 continue;
                             }
-                            $res = Mailer::sendNomineeProfileRequest($activeTenant, array_merge($nom, ['position_title' => $posBlock['position_title']]));
-                            $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
-                            if ($res['ok']) {
-                                $activeNom->markProfileRequestSent($posBlock['position_id'], (int)$nom['nominee_voter_id']);
-                                $sent++;
-                            } else {
-                                $failed++;
-                                if ($firstErr === '') {
-                                    $firstErr = $res['message'];
-                                }
-                                if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
-                                    break 2;
-                                }
-                            }
+                            $targets[] = [
+                                'position_id'    => $posBlock['position_id'],
+                                'position_title' => $posBlock['position_title'],
+                                'nom'            => $nom,
+                            ];
                         }
                     }
-                    return ['sent' => $sent, 'failed' => $failed, 'firstErr' => $firstErr, 'preview' => $preview];
+                    return [
+                        'tenant'  => $activeTenant,
+                        'nom'     => $activeNom,
+                        'targets' => $targets,
+                    ];
                 };
 
-                $sendOutcome = $tenant->isDemo
-                    ? $sendProfilesFn()
-                    : \ElectionEngine\TenantManager::withTenantLock($tenant->tenantId, $sendProfilesFn);
-                $sent = $sendOutcome['sent'];
-                $failed = $sendOutcome['failed'];
-                $firstErr = $sendOutcome['firstErr'];
-                $preview = $sendOutcome['preview'];
+                $snapshot = $tenant->isDemo
+                    ? $snapshotTargetsFn()
+                    : \ElectionEngine\TenantManager::withTenantLock($tenant->tenantId, $snapshotTargetsFn);
+                /** @var \ElectionEngine\TenantConfig $activeTenant */
+                $activeTenant = $snapshot['tenant'];
+                /** @var NominationEngine $activeNom */
+                $activeNom = $snapshot['nom'];
+                $expectedInstanceId = $activeTenant->instanceId;
+
+                $sent = 0;
+                $failed = 0;
+                $firstErr = '';
+                $preview = null;
+
+                foreach ($snapshot['targets'] as $item) {
+                    $nom = $item['nom'];
+                    $posId = (string)$item['position_id'];
+                    $res = Mailer::sendNomineeProfileRequest($activeTenant, array_merge($nom, ['position_title' => $item['position_title']]));
+                    $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
+                    if ($res['ok']) {
+                        $markSentFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nom): void {
+                            if (!$activeTenant->isDemo && is_file($activeTenant->tenantDir . '/config.json')) {
+                                $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                                if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                    return;
+                                }
+                                (new NominationEngine($fresh))->markProfileRequestSent($posId, (int)$nom['nominee_voter_id']);
+                                return;
+                            }
+                            $activeNom->markProfileRequestSent($posId, (int)$nom['nominee_voter_id']);
+                        };
+                        if ($activeTenant->isDemo) {
+                            $markSentFn();
+                        } else {
+                            \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $markSentFn);
+                        }
+                        $sent++;
+                    } else {
+                        $failed++;
+                        if ($firstErr === '') {
+                            $firstErr = $res['message'];
+                        }
+                        if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
+                            break;
+                        }
+                    }
+                }
 
                 if ($preview !== null) {
                     ee_session_set($sessKey, 'nomc_email_preview', $preview);

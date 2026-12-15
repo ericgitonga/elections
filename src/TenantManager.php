@@ -83,12 +83,8 @@ class TenantManager {
             $safeSlug = '_invalid';
         }
         if (isset(self::$tenantLocks[$safeSlug])) {
-            if ((self::$tenantLocks[$safeSlug]['mode'] ?? LOCK_EX) !== LOCK_EX) {
-                if (!flock(self::$tenantLocks[$safeSlug]['fp'], LOCK_EX)) {
-                    throw new RuntimeException("Unable to upgrade lock to exclusive for tenant '{$safeSlug}'.");
-                }
-                self::$tenantLocks[$safeSlug]['mode'] = LOCK_EX;
-            }
+            // Already holding LOCK_SH or LOCK_EX in this process — both satisfy a shared lock.
+            // Never upgrade LOCK_SH -> LOCK_EX here (concurrent upgrades deadlock flock).
             self::$tenantLocks[$safeSlug]['depth']++;
             try {
                 return $callback();

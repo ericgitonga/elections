@@ -450,6 +450,27 @@ class VoteEngine {
         return ['validated' => $validatedByPos, 'total_selections' => $totalSelections];
     }
 
+    /**
+     * Build an ephemeral, voter-only selection summary ordered by ballot position
+     * (returned strictly in-memory for the voter's own confirmation screen; never linked to voter identity in DB).
+     *
+     * @param array<string, array<int, string>> $validatedByPos
+     * @param array<int, array<string, mixed>>  $positions
+     * @return array<int, array{position_id: string, position_title: string, candidates: array<int, string>}>
+     */
+    private function buildSelectionsSummary(array $validatedByPos, array $positions): array {
+        $summary = [];
+        foreach ($positions as $pos) {
+            $posId = (string)$pos['id'];
+            $summary[] = [
+                'position_id'    => $posId,
+                'position_title' => (string)($pos['title'] ?? $posId),
+                'candidates'     => array_values($validatedByPos[$posId] ?? []),
+            ];
+        }
+        return $summary;
+    }
+
     public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null): array {
         $clean = self::cleanToken($token);
         if ($clean === '') {
@@ -482,11 +503,12 @@ class VoteEngine {
             }
 
             return [
-                'success'          => true,
-                'ballot_id'        => $ballotId,
-                'timestamp'        => date('Y-m-d H:i:s'),
-                'selections_count' => $totalSelections,
-                'is_test'          => true,
+                'success'            => true,
+                'ballot_id'          => $ballotId,
+                'timestamp'          => date('Y-m-d H:i:s'),
+                'selections_count'   => $totalSelections,
+                'selections_summary' => $this->buildSelectionsSummary($valRes['validated'], $positions),
+                'is_test'            => true,
             ];
         }
 
@@ -649,10 +671,11 @@ class VoteEngine {
                 $this->commitExclusiveLock($sqliteManual);
 
                 return [
-                    'success'          => true,
-                    'ballot_id'        => $ballotId,
-                    'timestamp'        => date('Y-m-d H:i:s', $nowTs),
-                    'selections_count' => $totalSelections,
+                    'success'            => true,
+                    'ballot_id'          => $ballotId,
+                    'timestamp'          => date('Y-m-d H:i:s', $nowTs),
+                    'selections_count'   => $totalSelections,
+                    'selections_summary' => $this->buildSelectionsSummary($validatedByPos, $effectiveTenant->positions),
                 ];
             } catch (\Throwable $e) {
                 $this->rollbackExclusiveLock($sqliteManual);
@@ -947,10 +970,15 @@ class VoteEngine {
                 ':user_agent'   => mb_substr($ua, 0, 255),
             ]);
 
-            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry
+            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry.
+            // Use an indexed read probe first so normal page loads avoid an unconditional DELETE write transaction.
             $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
-            $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
-            $delOld->execute([':cutoff' => $ageCutoff]);
+            $hasOldStmt = $this->db->prepare('SELECT 1 FROM page_visits WHERE visited_at < :cutoff LIMIT 1');
+            $hasOldStmt->execute([':cutoff' => $ageCutoff]);
+            if ($hasOldStmt->fetchColumn() !== false) {
+                $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
+                $delOld->execute([':cutoff' => $ageCutoff]);
+            }
 
             $count = (int)$this->db->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
             if ($count > self::MAX_PAGE_VISITS) {
@@ -2138,12 +2166,17 @@ class VoteEngine {
 
                 $this->commitExclusiveLock($sqliteManual);
                 return [
-                    'success'          => true,
-                    'ballot_id'        => $ballotId,
-                    'timestamp'        => date('Y-m-d H:i:s', $nowTs),
-                    'selections_count' => $count,
-                    'is_runoff'        => true,
-                    'runoff_round'     => $activeRound['round_number'],
+                    'success'            => true,
+                    'ballot_id'          => $ballotId,
+                    'timestamp'          => date('Y-m-d H:i:s', $nowTs),
+                    'selections_count'   => $count,
+                    'selections_summary' => [[
+                        'position_id'    => (string)($activeRound['position_id'] ?? 'default'),
+                        'position_title' => 'Tie-Break Run-Off Round ' . (int)$activeRound['round_number'] . ' — ' . (string)($activeRound['position_title'] ?? 'Run-Off'),
+                        'candidates'     => array_values($unique),
+                    ]],
+                    'is_runoff'          => true,
+                    'runoff_round'       => $activeRound['round_number'],
                 ];
             } catch (\Throwable $e) {
                 $this->rollbackExclusiveLock($sqliteManual);

@@ -2641,6 +2641,95 @@ PHP;
         assert_true($availAfter['available'] === true && $availAfter['reason'] === 'available', 'Released slug becomes available again');
     });
 
+    // 31. Gateway timeout / 504 hardening: zero-write SQLite reconnect, PRAGMA tuning, non-upgrading shared lock & visit retention
+    test_case('Zero-write SQLite read reconnect, WAL/NORMAL pragmas, non-upgrading shared lock & visit pruning', function () {
+        $demo = TenantManager::loadDemo('');
+        $pdo = Database::forTenant($demo);
+        assert_eq(2, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=2');
+        assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
+        assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
+        assert_eq(1, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=NORMAL (1)');
+
+        $platPdo = Database::forPlatform();
+        assert_eq(2, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=2');
+        assert_eq(5000, (int)$platPdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Platform DB sets busy_timeout=5000');
+        assert_eq(1, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=NORMAL (1)');
+
+        // Hold an active SQLite write lock on a separate connection; Database::forTenant() + health reads MUST NOT block or write
+        Database::resetConnections();
+        $writer = new PDO('sqlite:' . $demo->sqlitePath);
+        $writer->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $writer->exec('BEGIN IMMEDIATE');
+        try {
+            $t0 = microtime(true);
+            $reader = Database::forTenant($demo);
+            $cnt = (int)$reader->query('SELECT COUNT(*) FROM voters')->fetchColumn();
+            $elapsed = microtime(true) - $t0;
+            assert_true($cnt > 0, 'Read-only health check succeeded while writer held BEGIN IMMEDIATE');
+            assert_true($elapsed < 2.0, 'Zero-write reconnect completed immediately without waiting on writer lock');
+        } finally {
+            $writer->exec('ROLLBACK');
+            $writer = null;
+        }
+
+        // Nested TenantManager::withTenantSharedLock MUST stay LOCK_SH (never upgrade to LOCK_EX, which deadlocks concurrent voters)
+        $lockSlug = 'shared-lock-reentry';
+        $probeSucceeded = false;
+        TenantManager::withTenantSharedLock($lockSlug, static function () use ($lockSlug, &$probeSucceeded): void {
+            TenantManager::withTenantSharedLock($lockSlug, static function () use ($lockSlug, &$probeSucceeded): void {
+                $probeFp = fopen(EE_DATA_DIR . '/locks/' . $lockSlug . '.lock', 'c+');
+                assert_true($probeFp !== false, 'Opened probe handle on shared lock file');
+                try {
+                    $probeSucceeded = flock($probeFp, LOCK_SH | LOCK_NB);
+                    if ($probeSucceeded) {
+                        flock($probeFp, LOCK_UN);
+                    }
+                } finally {
+                    fclose($probeFp);
+                }
+            });
+        });
+        assert_true($probeSucceeded, 'Nested withTenantSharedLock remains LOCK_SH and allows concurrent readers without deadlock');
+
+        // recordVisit() prunes expired (>90 day) rows when present and keeps fresh visits
+        $eng = new VoteEngine($demo);
+        $db = Database::forTenant($demo);
+        $oldTs = date('Y-m-d H:i:s', time() - (120 * 86400));
+        $db->prepare("INSERT INTO page_visits (visited_at, route, token_label, ip_address, country, country_code, city, isp, device_type, user_agent) VALUES (:ts, '/stale', 'No Token', '127.0.***.***', 'Local', 'LOC', 'Not Tracked', 'Not Tracked', 'Desktop', 'Test')")
+            ->execute([':ts' => $oldTs]);
+        assert_true($eng->recordVisit('/fresh-check', ''), 'recordVisit succeeds and triggers indexed retention prune');
+        $staleLeft = (int)$db->query("SELECT COUNT(*) FROM page_visits WHERE route = '/stale'")->fetchColumn();
+        $freshLeft = (int)$db->query("SELECT COUNT(*) FROM page_visits WHERE route = '/fresh-check'")->fetchColumn();
+        assert_eq(0, $staleLeft, 'Expired >90-day visit row pruned');
+        assert_true($freshLeft >= 1, 'Fresh visit row retained');
+    });
+
+    // 32. Voter-only private selections summary returned in-memory for official, practice & dry-run receipts
+    test_case('Cast ballot receipts include voter-only selections_summary without DB voter-ballot linkage', function () {
+        $demo = TenantManager::loadDemo('');
+        $eng = new VoteEngine($demo);
+        $eng->resetElectionState(true);
+
+        // Official ballot returns ordered selections_summary
+        $official = $eng->castBallot('DEMO-VOTR-0005', [
+            'chairperson'       => ['Aaron Brady'],
+            'general_committee' => ['Bramwel Chan', 'Sophia Perez'],
+        ]);
+        assert_true(isset($official['selections_summary']) && is_array($official['selections_summary']), 'Official receipt carries selections_summary');
+        assert_eq(2, count($official['selections_summary']), 'Official summary covers both positions');
+        assert_eq(['Aaron Brady'], $official['selections_summary'][0]['candidates'], 'Chairperson selection recorded in summary');
+        assert_eq(['Bramwel Chan', 'Sophia Perez'], $official['selections_summary'][1]['candidates'], 'General committee selections recorded in summary');
+
+        // Dry-run / simulation ballot also returns selections_summary
+        $dryRun = $eng->castBallot($demo->testVoterToken, [
+            'chairperson'       => ['Halima Duchamps'],
+            'general_committee' => ['Diego Haaland'],
+        ]);
+        assert_true(!empty($dryRun['is_test']), 'Dry-run receipt flagged as simulation');
+        assert_eq(['Halima Duchamps'], $dryRun['selections_summary'][0]['candidates'], 'Dry-run summary includes Chairperson selection');
+        assert_eq(['Diego Haaland'], $dryRun['selections_summary'][1]['candidates'], 'Dry-run summary includes General Committee selection');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

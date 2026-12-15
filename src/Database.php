@@ -8,9 +8,28 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
+    private const TENANT_SCHEMA_VERSION = 2;
+    private const PLATFORM_SCHEMA_VERSION = 2;
+
     /** @var array<string, PDO> */
     private static array $instances = [];
     private static ?PDO $platformInstance = null;
+
+    /**
+     * Apply per-connection SQLite pragmas in safe order (busy_timeout first, then NORMAL sync for WAL).
+     */
+    private static function configureSqliteConnection(PDO $pdo, bool $ensureWalMode = false): void {
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $pdo->exec('PRAGMA busy_timeout = 5000;');
+        $pdo->exec('PRAGMA synchronous = NORMAL;');
+        if ($ensureWalMode) {
+            $mode = strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn());
+            if ($mode !== 'wal') {
+                $pdo->exec('PRAGMA journal_mode = WAL;');
+            }
+        }
+    }
 
     public static function forTenant(TenantConfig $tenant, bool $allowProvision = false): PDO {
         $key = $tenant->tenantId . '|' . $tenant->instanceId . '|' . $tenant->dbType . '|' . $tenant->sqlitePath;
@@ -29,11 +48,11 @@ class Database {
                 mkdir(EE_DATA_DIR, 0755, true);
             }
             $pdo = new PDO('sqlite:' . EE_DATA_DIR . '/platform.sqlite');
-            $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-            $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-            $pdo->exec('PRAGMA journal_mode = WAL;');
-            $pdo->exec('PRAGMA busy_timeout = 5000;');
-            $pdo->exec("
+            self::configureSqliteConnection($pdo, false);
+            $schemaVer = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
+            if ($schemaVer < self::PLATFORM_SCHEMA_VERSION) {
+                self::configureSqliteConnection($pdo, true);
+                $pdo->exec("
                 CREATE TABLE IF NOT EXISTS auth_attempts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scope TEXT NOT NULL,
@@ -82,27 +101,29 @@ class Database {
                 CREATE INDEX IF NOT EXISTS idx_payment_tenant ON payment_submissions(tenant_slug);
                 CREATE INDEX IF NOT EXISTS idx_payment_status ON payment_submissions(status);
             ");
-            // Serialized schema migrations for existing platform databases under exclusive write lock
-            $userCols = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-            $payCols = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-            if (!in_array('session_version', $userCols, true) || !in_array('tenant_instance_id', $payCols, true)) {
-                $pdo->exec('BEGIN IMMEDIATE');
-                try {
-                    $userColsLocked = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-                    if (!in_array('session_version', $userColsLocked, true)) {
-                        $pdo->exec('ALTER TABLE platform_users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1');
-                    }
-                    $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-                    if (!in_array('tenant_instance_id', $payColsLocked, true)) {
-                        $pdo->exec("ALTER TABLE payment_submissions ADD COLUMN tenant_instance_id TEXT NOT NULL DEFAULT ''");
-                    }
-                    $pdo->exec('COMMIT');
-                } catch (\Throwable $migErr) {
-                    @$pdo->exec('ROLLBACK');
-                    if (stripos($migErr->getMessage(), 'duplicate column') === false) {
-                        throw $migErr;
+                // Serialized schema migrations for existing platform databases under exclusive write lock
+                $userCols = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                $payCols = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                if (!in_array('session_version', $userCols, true) || !in_array('tenant_instance_id', $payCols, true)) {
+                    $pdo->exec('BEGIN IMMEDIATE');
+                    try {
+                        $userColsLocked = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                        if (!in_array('session_version', $userColsLocked, true)) {
+                            $pdo->exec('ALTER TABLE platform_users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1');
+                        }
+                        $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                        if (!in_array('tenant_instance_id', $payColsLocked, true)) {
+                            $pdo->exec("ALTER TABLE payment_submissions ADD COLUMN tenant_instance_id TEXT NOT NULL DEFAULT ''");
+                        }
+                        $pdo->exec('COMMIT');
+                    } catch (\Throwable $migErr) {
+                        @$pdo->exec('ROLLBACK');
+                        if (stripos($migErr->getMessage(), 'duplicate column') === false) {
+                            throw $migErr;
+                        }
                     }
                 }
+                $pdo->exec('PRAGMA user_version = ' . self::PLATFORM_SCHEMA_VERSION);
             }
             self::$platformInstance = $pdo;
         }
@@ -154,10 +175,7 @@ class Database {
                 }
             }
             $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
-            $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-            $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-            $pdo->exec('PRAGMA journal_mode = WAL;');
-            $pdo->exec('PRAGMA busy_timeout = 5000;');
+            self::configureSqliteConnection($pdo, false);
             return $pdo;
         };
 
@@ -171,6 +189,11 @@ class Database {
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
 
         if ($driver === 'sqlite') {
+            $schemaVer = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
+            if ($schemaVer >= self::TENANT_SCHEMA_VERSION) {
+                return;
+            }
+            self::configureSqliteConnection($pdo, true);
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS voters (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -414,6 +437,7 @@ class Database {
             }
             // Backfill ballots header table for any legacy cast ballots
             $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
+            $pdo->exec('PRAGMA user_version = ' . self::TENANT_SCHEMA_VERSION);
         } else {
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS voters (
@@ -555,6 +579,12 @@ class Database {
 
     private static function autoSeedTenant(PDO $pdo, TenantConfig $tenant): void {
         try {
+            // Fast read-only guard: skip seed file reads, HMAC hashing, and BEGIN IMMEDIATE write locks
+            // whenever the tenant electorate is already populated.
+            if ($pdo->query('SELECT 1 FROM voters LIMIT 1')->fetchColumn() !== false) {
+                return;
+            }
+
             $votersData = [];
             $seedFile = $tenant->tenantDir . '/seed_voters.json';
             if (is_file($seedFile) && is_readable($seedFile)) {

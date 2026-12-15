@@ -947,10 +947,15 @@ class VoteEngine {
                 ':user_agent'   => mb_substr($ua, 0, 255),
             ]);
 
-            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry
+            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry.
+            // Use an indexed read probe first so normal page loads avoid an unconditional DELETE write transaction.
             $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
-            $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
-            $delOld->execute([':cutoff' => $ageCutoff]);
+            $hasOldStmt = $this->db->prepare('SELECT 1 FROM page_visits WHERE visited_at < :cutoff LIMIT 1');
+            $hasOldStmt->execute([':cutoff' => $ageCutoff]);
+            if ($hasOldStmt->fetchColumn() !== false) {
+                $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
+                $delOld->execute([':cutoff' => $ageCutoff]);
+            }
 
             $count = (int)$this->db->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
             if ($count > self::MAX_PAGE_VISITS) {

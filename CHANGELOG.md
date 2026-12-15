@@ -2,6 +2,17 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.3] - 2026-12-15
+
+### Fixed
+- **Gateway Timeout (504) & SQLite Contention Hardening (`src/Database.php`, `src/VoteEngine.php`, `src/TenantManager.php`, `src/Pages/nominations_committee.php`)**:
+  - Eliminated per-request SQLite DDL, backfill, and `BEGIN IMMEDIATE` write-lock churn on normal read requests (`GET /`, `GET /api/health`) by gating `Database::initTenantSchema()` and `Database::forPlatform()` behind `PRAGMA user_version` (`v2`) and adding a fast read-only `SELECT 1 FROM voters LIMIT 1` guard in `Database::autoSeedTenant()`.
+  - Applied `PRAGMA busy_timeout = 5000` before any journal-mode check, set `PRAGMA synchronous = NORMAL` for WAL connections to avoid per-commit `fsync` stalls on shared-hosting I/O limits, and only execute `PRAGMA journal_mode = WAL` when the database is not already in WAL mode.
+  - Guarded `VoteEngine::recordVisit()` 90-day retention pruning with an indexed read probe (`SELECT 1 FROM page_visits WHERE visited_at < :cutoff LIMIT 1`) so normal page loads skip unconditional `DELETE` write transactions while preserving immediate retention pruning when expired rows exist.
+  - Fixed a copy-paste lock-upgrade bug in `TenantManager::withTenantSharedLock()` that upgraded re-entrant `LOCK_SH` calls to `LOCK_EX` (an AB-BA `flock` deadlock hazard under concurrent traffic on instantiated organization tenants).
+  - Refactored `request_nominee_profile` in `src/Pages/nominations_committee.php` so the exclusive per-tenant `flock` is only held while validating mutable state and snapshotting recipients — never across synchronous outbound SMTP/Resend network calls.
+  - Added regression coverage in `tests/test_voting.php` (Test 31).
+
 ## [0.10.2] - 2026-12-15
 
 ### Added

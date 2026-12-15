@@ -1912,6 +1912,93 @@ body {
     margin-bottom: 1rem;
     background: #f8fafc;
 }
+.standard-slate-picker {
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    padding: 0.9rem 1rem;
+    margin-bottom: 1rem;
+    background: #f8fafc;
+}
+.standard-slate-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+.standard-slate-title {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--brand-primary-dark);
+}
+.standard-slate-subtitle {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-top: 0.12rem;
+}
+.standard-slate-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+.standard-slate-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin-top: 0.7rem;
+}
+.slate-pill-option {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.42rem 0.75rem;
+    border-radius: 999px;
+    border: 1.5px solid var(--border-color);
+    background: #ffffff;
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.slate-pill-option:hover {
+    border-color: var(--brand-primary);
+}
+.slate-pill-option.is-selected {
+    background: var(--brand-accent-subtle, #ecfdf5);
+    border-color: var(--brand-primary);
+    color: var(--brand-primary-dark);
+}
+.slate-pill-option input[type="checkbox"] {
+    accent-color: var(--brand-primary);
+    width: 0.95rem;
+    height: 0.95rem;
+    margin: 0;
+    cursor: pointer;
+}
+.slate-pill-seats {
+    font-size: 0.72rem;
+    font-weight: 500;
+    opacity: 0.78;
+}
+.slate-preset-row {
+    margin-bottom: 0.65rem;
+}
+.slate-preset-row label {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+.positions-empty-hint {
+    border: 1.5px dashed var(--border-color);
+    border-radius: var(--radius-md);
+    padding: 1rem;
+    text-align: center;
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+    background: #ffffff;
+    margin-bottom: 1rem;
+}
 .builder-candidate-row {
     background: #ffffff;
     border: 1px solid var(--border-color);

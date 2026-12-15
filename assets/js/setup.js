@@ -51,10 +51,16 @@ document.addEventListener('DOMContentLoaded', function () {
     const csvTextarea = document.getElementById('voter-csv-text');
     const csvPreviewCount = document.getElementById('csv-preview-count');
     const positionsContainer = document.getElementById('positions-builder-container');
+    const positionsEmptyHint = document.getElementById('positions-empty-hint');
+    const standardSlatePicker = document.getElementById('standard-slate-picker');
+    const loadExecSlateBtn = document.getElementById('load-exec-slate-btn');
+    const clearExecSlateBtn = document.getElementById('clear-exec-slate-btn');
     const addPosBtn = document.getElementById('add-position-btn');
     const reviewSummary = document.getElementById('wizard-review-summary');
 
-    let nextPosIdx = 1;
+    let nextPosIdx = positionsContainer
+        ? positionsContainer.querySelectorAll('.builder-position-card').length
+        : 1;
     let slugTouched = false;
     let shortCodeTouched = false;
     let titleTouched = false;
@@ -407,6 +413,18 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         }
 
+        if (s === '3') {
+            const posCards = positionsContainer ? positionsContainer.querySelectorAll('.builder-position-card') : [];
+            if (posCards.length === 0) {
+                return {
+                    ok: false,
+                    step: '3',
+                    el: loadExecSlateBtn || addPosBtn,
+                    message: stepNames['3'] + ' — Positions Being Vied For: Select at least one office from the Standard Slate or click "+ Add Position".'
+                };
+            }
+        }
+
         return { ok: true };
     }
 
@@ -567,61 +585,304 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    function createPositionCard(posIdx) {
+    const STANDARD_SLATE = [
+        { key: 'chairperson', title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
+        { key: 'vice_chairperson', title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
+        { key: 'secretary', title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
+        { key: 'assistant_secretary', title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
+        { key: 'treasurer', title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
+        { key: 'assistant_treasurer', title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
+        { key: 'executive_committee', title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
+    ];
+    const STANDARD_SLATE_BY_KEY = {};
+    const STANDARD_SLATE_ORDER = {};
+    STANDARD_SLATE.forEach(function (spec, idx) {
+        STANDARD_SLATE_BY_KEY[spec.key] = spec;
+        STANDARD_SLATE_ORDER[spec.key] = idx;
+    });
+
+    function getActiveSlateKeys() {
+        const active = {};
+        if (!positionsContainer) return active;
+        positionsContainer.querySelectorAll('.builder-position-card[data-slate-key]').forEach(function (card) {
+            const k = card.getAttribute('data-slate-key');
+            if (k) active[k] = true;
+        });
+        return active;
+    }
+
+    function refreshPositionsUi() {
+        if (!positionsContainer) return;
+        const cards = Array.from(positionsContainer.querySelectorAll('.builder-position-card'));
+        cards.forEach(function (card, idx) {
+            const heading = card.querySelector('.position-card-heading') || card.querySelector('strong');
+            if (heading) heading.textContent = 'Position #' + (idx + 1);
+        });
+        if (positionsEmptyHint) {
+            positionsEmptyHint.hidden = cards.length > 0;
+        }
+        const activeKeys = getActiveSlateKeys();
+        if (standardSlatePicker) {
+            standardSlatePicker.querySelectorAll('.standard-slate-checkbox').forEach(function (cb) {
+                const key = cb.getAttribute('data-slate-key') || '';
+                const isSelected = !!activeKeys[key];
+                cb.checked = isSelected;
+                const pill = cb.closest('.slate-pill-option');
+                if (pill) pill.classList.toggle('is-selected', isSelected);
+            });
+        }
+        cards.forEach(function (card) {
+            const presetSel = card.querySelector('.slate-preset-select');
+            if (!presetSel) return;
+            const ownKey = card.getAttribute('data-slate-key') || '';
+            Array.from(presetSel.options).forEach(function (opt) {
+                const key = opt.value;
+                if (!key) return;
+                const spec = STANDARD_SLATE_BY_KEY[key];
+                if (!spec) return;
+                const takenElsewhere = !!activeKeys[key] && key !== ownKey;
+                opt.disabled = takenElsewhere;
+                opt.textContent = spec.title + ' — ' + spec.desc + (takenElsewhere ? ' (already selected)' : '');
+            });
+            presetSel.value = ownKey && STANDARD_SLATE_BY_KEY[ownKey] ? ownKey : '';
+        });
+    }
+
+    function createPositionCard(posIdx, opts) {
+        opts = opts || {};
+        const spec = opts.spec || null;
+        const showPresetPicker = !!opts.showPresetPicker;
+
         const card = document.createElement('div');
         card.className = 'builder-position-card';
         card.setAttribute('data-pos-idx', String(posIdx));
-        card.innerHTML =
-            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">' +
-                '<strong style="color:var(--brand-primary-dark);">Position #' + (posIdx + 1) + '</strong>' +
-                '<button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>' +
-            '</div>' +
-            '<div class="wizard-grid-2">' +
-                '<div class="form-field"><label>Position Title *</label><input name="positions[' + posIdx + '][title]" type="text" required placeholder="e.g. Secretary or Executive Committee"></div>' +
-                '<div class="form-field"><label>Description</label><input name="positions[' + posIdx + '][description]" type="text" placeholder="Optional role guidance"></div>' +
-            '</div>' +
-            '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">' +
-                '<div class="form-field"><label>Seats to Fill</label><input name="positions[' + posIdx + '][seats]" type="number" min="1" value="1"></div>' +
-                '<div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[' + posIdx + '][min]" type="number" min="0" value="1"></div>' +
-                '<div class="form-field"><label>Max Selections</label><input name="positions[' + posIdx + '][max]" type="number" min="1" value="1"></div>' +
-            '</div>';
+        if (spec && spec.key) {
+            card.setAttribute('data-slate-key', spec.key);
+        }
+
+        const header = document.createElement('div');
+        header.style.display = 'flex';
+        header.style.justifyContent = 'space-between';
+        header.style.alignItems = 'center';
+        header.style.marginBottom = '0.75rem';
+
+        const heading = document.createElement('strong');
+        heading.className = 'position-card-heading';
+        heading.style.color = 'var(--brand-primary-dark)';
+        heading.textContent = 'Position #' + (posIdx + 1);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn btn-secondary remove-position-btn';
+        removeBtn.style.padding = '0.2rem 0.55rem';
+        removeBtn.style.fontSize = '0.76rem';
+        removeBtn.textContent = 'Remove';
+
+        header.appendChild(heading);
+        header.appendChild(removeBtn);
+        card.appendChild(header);
+
+        let titleInput = null;
+        let descInput = null;
+        let seatsInput = null;
+        let maxInput = null;
+
+        if (showPresetPicker) {
+            const presetRow = document.createElement('div');
+            presetRow.className = 'form-field slate-preset-row';
+            const presetLabel = document.createElement('label');
+            presetLabel.textContent = 'Select from Standard Slate (optional)';
+            const presetSelect = document.createElement('select');
+            presetSelect.className = 'slate-preset-select';
+
+            const customOpt = document.createElement('option');
+            customOpt.value = '';
+            customOpt.textContent = '-- Custom position (type title below) --';
+            presetSelect.appendChild(customOpt);
+
+            STANDARD_SLATE.forEach(function (item) {
+                const opt = document.createElement('option');
+                opt.value = item.key;
+                opt.textContent = item.title + ' — ' + item.desc;
+                presetSelect.appendChild(opt);
+            });
+
+            presetSelect.addEventListener('change', function () {
+                const chosenKey = presetSelect.value;
+                if (chosenKey && STANDARD_SLATE_BY_KEY[chosenKey]) {
+                    const chosenSpec = STANDARD_SLATE_BY_KEY[chosenKey];
+                    card.setAttribute('data-slate-key', chosenSpec.key);
+                    if (titleInput) titleInput.value = chosenSpec.title;
+                    if (descInput) descInput.value = chosenSpec.desc;
+                    if (seatsInput) seatsInput.value = String(chosenSpec.seats);
+                    if (maxInput) maxInput.value = String(chosenSpec.seats);
+                } else {
+                    card.removeAttribute('data-slate-key');
+                }
+                refreshPositionsUi();
+                clearWizardValidationError();
+            });
+
+            presetRow.appendChild(presetLabel);
+            presetRow.appendChild(presetSelect);
+            card.appendChild(presetRow);
+        }
+
+        const grid2 = document.createElement('div');
+        grid2.className = 'wizard-grid-2';
+
+        const titleField = document.createElement('div');
+        titleField.className = 'form-field';
+        const titleLbl = document.createElement('label');
+        titleLbl.textContent = 'Position Title *';
+        titleInput = document.createElement('input');
+        titleInput.name = 'positions[' + posIdx + '][title]';
+        titleInput.type = 'text';
+        titleInput.required = true;
+        titleInput.placeholder = 'e.g. Secretary or Executive Committee';
+        if (spec) titleInput.value = spec.title;
+        titleField.appendChild(titleLbl);
+        titleField.appendChild(titleInput);
+
+        const descField = document.createElement('div');
+        descField.className = 'form-field';
+        const descLbl = document.createElement('label');
+        descLbl.textContent = 'Description';
+        descInput = document.createElement('input');
+        descInput.name = 'positions[' + posIdx + '][description]';
+        descInput.type = 'text';
+        descInput.placeholder = 'Optional role guidance';
+        if (spec) descInput.value = spec.desc;
+        descField.appendChild(descLbl);
+        descField.appendChild(descInput);
+
+        grid2.appendChild(titleField);
+        grid2.appendChild(descField);
+        card.appendChild(grid2);
+
+        const grid3 = document.createElement('div');
+        grid3.style.display = 'grid';
+        grid3.style.gridTemplateColumns = 'repeat(3,1fr)';
+        grid3.style.gap = '0.75rem';
+
+        const seatsField = document.createElement('div');
+        seatsField.className = 'form-field';
+        const seatsLbl = document.createElement('label');
+        seatsLbl.textContent = 'Seats to Fill';
+        seatsInput = document.createElement('input');
+        seatsInput.name = 'positions[' + posIdx + '][seats]';
+        seatsInput.type = 'number';
+        seatsInput.min = '1';
+        seatsInput.value = spec ? String(spec.seats) : '1';
+        seatsField.appendChild(seatsLbl);
+        seatsField.appendChild(seatsInput);
+
+        const minField = document.createElement('div');
+        minField.className = 'form-field';
+        const minLbl = document.createElement('label');
+        minLbl.textContent = 'Min Selections (0 = abstain)';
+        const minInput = document.createElement('input');
+        minInput.name = 'positions[' + posIdx + '][min]';
+        minInput.type = 'number';
+        minInput.min = '0';
+        minInput.value = '1';
+        minField.appendChild(minLbl);
+        minField.appendChild(minInput);
+
+        const maxField = document.createElement('div');
+        maxField.className = 'form-field';
+        const maxLbl = document.createElement('label');
+        maxLbl.textContent = 'Max Selections';
+        maxInput = document.createElement('input');
+        maxInput.name = 'positions[' + posIdx + '][max]';
+        maxInput.type = 'number';
+        maxInput.min = '1';
+        maxInput.value = spec ? String(spec.seats) : '1';
+        maxField.appendChild(maxLbl);
+        maxField.appendChild(maxInput);
+
+        grid3.appendChild(seatsField);
+        grid3.appendChild(minField);
+        grid3.appendChild(maxField);
+        card.appendChild(grid3);
+
         return card;
+    }
+
+    function insertStandardSlateCard(spec) {
+        if (!positionsContainer || !spec) return;
+        const existing = positionsContainer.querySelector('.builder-position-card[data-slate-key="' + spec.key + '"]');
+        if (existing) return;
+
+        const card = createPositionCard(nextPosIdx, { spec: spec, showPresetPicker: false });
+        nextPosIdx++;
+
+        const targetOrder = STANDARD_SLATE_ORDER[spec.key];
+        const currentCards = Array.from(positionsContainer.querySelectorAll('.builder-position-card'));
+        let insertBeforeEl = null;
+        for (let i = 0; i < currentCards.length; i++) {
+            const cKey = currentCards[i].getAttribute('data-slate-key');
+            if (!cKey || typeof STANDARD_SLATE_ORDER[cKey] !== 'number' || STANDARD_SLATE_ORDER[cKey] > targetOrder) {
+                insertBeforeEl = currentCards[i];
+                break;
+            }
+        }
+        if (insertBeforeEl) {
+            positionsContainer.insertBefore(card, insertBeforeEl);
+        } else {
+            positionsContainer.appendChild(card);
+        }
+        refreshPositionsUi();
     }
 
     if (addPosBtn && positionsContainer) {
         addPosBtn.addEventListener('click', function () {
-            positionsContainer.appendChild(createPositionCard(nextPosIdx));
+            const card = createPositionCard(nextPosIdx, { showPresetPicker: true });
             nextPosIdx++;
+            positionsContainer.appendChild(card);
+            refreshPositionsUi();
+            clearWizardValidationError();
+            const presetSel = card.querySelector('.slate-preset-select');
+            if (presetSel) presetSel.focus();
         });
     }
 
-    const loadExecSlateBtn = document.getElementById('load-exec-slate-btn');
+    if (standardSlatePicker && positionsContainer) {
+        standardSlatePicker.addEventListener('change', function (e) {
+            const target = e.target;
+            if (!target || !target.classList.contains('standard-slate-checkbox')) return;
+            const key = target.getAttribute('data-slate-key') || '';
+            const spec = STANDARD_SLATE_BY_KEY[key];
+            if (!spec) return;
+            if (target.checked) {
+                insertStandardSlateCard(spec);
+            } else {
+                positionsContainer.querySelectorAll('.builder-position-card[data-slate-key="' + key + '"]').forEach(function (c) {
+                    c.remove();
+                });
+                refreshPositionsUi();
+            }
+            clearWizardValidationError();
+        });
+    }
+
     if (loadExecSlateBtn && positionsContainer) {
         loadExecSlateBtn.addEventListener('click', function () {
-            const preset = [
-                { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
-                { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
-                { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
-                { title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
-                { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
-                { title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
-                { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
-            ];
-            positionsContainer.innerHTML = '';
-            nextPosIdx = 0;
-            preset.forEach(function (spec) {
-                const card = createPositionCard(nextPosIdx);
-                const titleInput = card.querySelector('input[name$="[title]"]');
-                const descInput = card.querySelector('input[name$="[description]"]');
-                const seatsInput = card.querySelector('input[name$="[seats]"]');
-                const maxInput = card.querySelector('input[name$="[max]"]');
-                if (titleInput) titleInput.value = spec.title;
-                if (descInput) descInput.value = spec.desc;
-                if (seatsInput) seatsInput.value = String(spec.seats);
-                if (maxInput) maxInput.value = String(spec.seats);
-                positionsContainer.appendChild(card);
-                nextPosIdx++;
+            STANDARD_SLATE.forEach(function (spec) {
+                insertStandardSlateCard(spec);
             });
+            refreshPositionsUi();
+            clearWizardValidationError();
+        });
+    }
+
+    if (clearExecSlateBtn && positionsContainer) {
+        clearExecSlateBtn.addEventListener('click', function () {
+            positionsContainer.querySelectorAll('.builder-position-card[data-slate-key]').forEach(function (c) {
+                c.remove();
+            });
+            refreshPositionsUi();
+            clearWizardValidationError();
         });
     }
 
@@ -638,14 +899,15 @@ document.addEventListener('DOMContentLoaded', function () {
                     list.appendChild(createCandidateRow(posIdx, count));
                 }
             } else if (target.classList.contains('remove-position-btn')) {
-                const cards = positionsContainer.querySelectorAll('.builder-position-card');
-                if (cards.length > 1) {
-                    target.closest('.builder-position-card').remove();
-                } else {
-                    window.alert('At least one election position is required.');
+                const card = target.closest('.builder-position-card');
+                if (card) {
+                    card.remove();
+                    refreshPositionsUi();
+                    clearWizardValidationError();
                 }
             }
         });
+        refreshPositionsUi();
     }
 
     function renderReviewSummary() {
@@ -728,8 +990,10 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         appendLine(
             'Positions Configured:',
-            String(posCards.length),
-            { emText: '(Candidates will be auto-populated via the Nominations Process)' }
+            posCards.length > 0 ? String(posCards.length) : '0 — Select at least one position in Step 3',
+            posCards.length > 0
+                ? { emText: '(Candidates will be auto-populated via the Nominations Process)' }
+                : { warn: true }
         );
         posCards.forEach(function (card, idx) {
             const titleEl = card.querySelector('input[name$="[title]"]');

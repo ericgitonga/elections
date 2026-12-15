@@ -1375,14 +1375,24 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
             </div>
 
             <!-- STEP 3 -->
+            <?php
+                $standardSlatePreset = [
+                    ['key' => 'chairperson', 'title' => 'Chairperson', 'desc' => 'Presides over all society and committee meetings', 'seats' => 1],
+                    ['key' => 'vice_chairperson', 'title' => 'Vice Chairperson', 'desc' => 'Deputizes for the Chairperson', 'seats' => 1],
+                    ['key' => 'secretary', 'title' => 'Secretary', 'desc' => 'Maintains society records, minutes, and correspondence', 'seats' => 1],
+                    ['key' => 'assistant_secretary', 'title' => 'Assistant Secretary', 'desc' => 'Deputizes for the Secretary', 'seats' => 1],
+                    ['key' => 'treasurer', 'title' => 'Treasurer', 'desc' => 'Oversees financial stewardship and audited accounts', 'seats' => 1],
+                    ['key' => 'assistant_treasurer', 'title' => 'Assistant Treasurer', 'desc' => 'Deputizes for the Treasurer', 'seats' => 1],
+                    ['key' => 'executive_committee', 'title' => 'Executive Committee', 'desc' => 'General Executive Committee members', 'seats' => 3],
+                ];
+            ?>
             <div class="wizard-panel" data-panel="3">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
                     <div>
                         <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);">Positions Being Vied For</h3>
-                        <p style="font-size:0.84rem;color:var(--text-secondary);">List all contested offices in order from Chairperson down to Executive Committee.</p>
+                        <p style="font-size:0.84rem;color:var(--text-secondary);">All Standard Slate offices are pre-selected &mdash; click any office below to unselect those you don&rsquo;t need, or add custom positions.</p>
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
-                        <button type="button" id="load-exec-slate-btn" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.82rem;">Load Standard Slate (Chair &rarr; Exec Comm)</button>
                         <button type="button" id="add-position-btn" class="btn btn-secondary" style="padding:0.45rem 0.9rem;font-size:0.85rem;">+ Add Position</button>
                     </div>
                 </div>
@@ -1391,22 +1401,51 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                     <strong>Nominees Populated After Setup:</strong> You do not need to enter candidates manually here. Once this portal is created, members nominate eligible candidates in good standing via the online Nomination Form, the Electoral Committee checks <strong>Accept / Decline</strong> and uploads the nominees&rsquo; passport photos &amp; write-ups folder, and pressing <strong>Submit</strong> auto-populates the official candidates list and ballot.
                 </div>
 
-                <div id="positions-builder-container">
-                    <div class="builder-position-card" data-pos-idx="0">
-                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
-                            <strong style="color:var(--brand-primary-dark);">Position #1</strong>
-                            <button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>
+                <div id="standard-slate-picker" class="standard-slate-picker">
+                    <div class="standard-slate-header">
+                        <div>
+                            <div class="standard-slate-title">Standard Slate (Chair &rarr; Exec Comm)</div>
+                            <div class="standard-slate-subtitle">All offices start selected. Click any office to unselect or re-add it in ballot order.</div>
                         </div>
-                        <div class="wizard-grid-2">
-                            <div class="form-field"><label>Position Title *</label><input name="positions[0][title]" type="text" required value="Chairperson"></div>
-                            <div class="form-field"><label>Description</label><input name="positions[0][description]" type="text" placeholder="Optional role guidance"></div>
-                        </div>
-                        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">
-                            <div class="form-field"><label>Seats to Fill</label><input name="positions[0][seats]" type="number" min="1" value="1"></div>
-                            <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[0][min]" type="number" min="0" value="1"></div>
-                            <div class="form-field"><label>Max Selections</label><input name="positions[0][max]" type="number" min="1" value="1"></div>
+                        <div class="standard-slate-actions">
+                            <button type="button" id="load-exec-slate-btn" class="btn btn-secondary" style="padding:0.32rem 0.7rem;font-size:0.78rem;">Select All (7)</button>
+                            <button type="button" id="clear-exec-slate-btn" class="btn btn-secondary" style="padding:0.32rem 0.7rem;font-size:0.78rem;">Clear Slate</button>
                         </div>
                     </div>
+                    <div class="standard-slate-pills" role="group" aria-label="Standard Slate Positions">
+                        <?php foreach ($standardSlatePreset as $slateItem): ?>
+                            <label class="slate-pill-option is-selected" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>">
+                                <input type="checkbox" class="standard-slate-checkbox" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>" checked>
+                                <span><?= htmlspecialchars($slateItem['title']) ?></span>
+                                <?php if ((int)$slateItem['seats'] > 1): ?>
+                                    <span class="slate-pill-seats">(<?= (int)$slateItem['seats'] ?> seats)</span>
+                                <?php endif; ?>
+                            </label>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+
+                <div id="positions-builder-container">
+                    <?php foreach ($standardSlatePreset as $idx => $slateItem): ?>
+                        <div class="builder-position-card" data-pos-idx="<?= (int)$idx ?>" data-slate-key="<?= htmlspecialchars($slateItem['key']) ?>">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
+                                <strong class="position-card-heading" style="color:var(--brand-primary-dark);">Position #<?= (int)$idx + 1 ?></strong>
+                                <button type="button" class="btn btn-secondary remove-position-btn" style="padding:0.2rem 0.55rem;font-size:0.76rem;">Remove</button>
+                            </div>
+                            <div class="wizard-grid-2">
+                                <div class="form-field"><label>Position Title *</label><input name="positions[<?= (int)$idx ?>][title]" type="text" required value="<?= htmlspecialchars($slateItem['title']) ?>"></div>
+                                <div class="form-field"><label>Description</label><input name="positions[<?= (int)$idx ?>][description]" type="text" value="<?= htmlspecialchars($slateItem['desc']) ?>" placeholder="Optional role guidance"></div>
+                            </div>
+                            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0.75rem;">
+                                <div class="form-field"><label>Seats to Fill</label><input name="positions[<?= (int)$idx ?>][seats]" type="number" min="1" value="<?= (int)$slateItem['seats'] ?>"></div>
+                                <div class="form-field"><label>Min Selections (0 = abstain)</label><input name="positions[<?= (int)$idx ?>][min]" type="number" min="0" value="1"></div>
+                                <div class="form-field"><label>Max Selections</label><input name="positions[<?= (int)$idx ?>][max]" type="number" min="1" value="<?= (int)$slateItem['seats'] ?>"></div>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+                <div id="positions-empty-hint" class="positions-empty-hint" hidden>
+                    No positions selected yet. Click any office in the Standard Slate above or press <strong>+ Add Position</strong>.
                 </div>
 
                 <div style="display:flex;justify-content:space-between;margin-top:1.25rem;">

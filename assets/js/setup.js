@@ -58,14 +58,16 @@ document.addEventListener('DOMContentLoaded', function () {
     const addPosBtn = document.getElementById('add-position-btn');
     const reviewSummary = document.getElementById('wizard-review-summary');
 
+    const setupWizardForm = document.getElementById('setup-wizard-form');
+    const hasSetupDraft = !!(setupWizardForm && setupWizardForm.getAttribute('data-has-draft') === '1');
     let nextPosIdx = positionsContainer
         ? positionsContainer.querySelectorAll('.builder-position-card').length
         : 1;
-    let slugTouched = false;
-    let shortCodeTouched = false;
-    let titleTouched = false;
-    let quorumTouched = false;
-    let earlyVoteTouched = false;
+    let slugTouched = !!(slugInput && slugInput.value.trim() !== '');
+    let shortCodeTouched = !!(shortCodeInput && shortCodeInput.value.trim() !== '');
+    let titleTouched = hasSetupDraft;
+    let quorumTouched = hasSetupDraft;
+    let earlyVoteTouched = hasSetupDraft;
 
     const SLUG_PATTERN_RE = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
     let slugCheckTimer = null;
@@ -289,11 +291,541 @@ document.addEventListener('DOMContentLoaded', function () {
     const editDeadlineInput = document.getElementById('edit-deadline-at');
     const pollsOverrideSelect = document.getElementById('polls-status-override');
     const editDeadlineErr = document.getElementById('edit-deadline-error');
-    const setupWizardForm = document.getElementById('setup-wizard-form');
     const wizardValAlert = document.getElementById('wizard-validation-alert');
     const registrarPinInput = document.getElementById('registrar-pin');
+    const orgLogoInput = document.getElementById('org-logo');
+    const governingDocInput = document.getElementById('governing-doc');
     const voterCsvFileInput = document.getElementById('voter-csv-file');
     const instantiateSubmitBtn = document.getElementById('instantiate-submit-btn');
+
+    // --- Pre-submit File Upload Validation (Step 1: #org-logo, #governing-doc; Step 2: #voter-csv-file) ---
+    const FILE_LIMITS = {
+        LOGO_MAX_BYTES: 5 * 1024 * 1024,
+        DOC_MAX_BYTES: 10 * 1024 * 1024,
+        CSV_MAX_BYTES: 5 * 1024 * 1024
+    };
+
+    const fileValidationMap = {
+        'org-logo': {
+            step: '1',
+            input: orgLogoInput,
+            statusEl: document.getElementById('org-logo-status'),
+            reattachEl: document.getElementById('org-logo-reattach-note'),
+            status: 'empty',
+            message: '',
+            seq: 0,
+            pendingPromise: null
+        },
+        'governing-doc': {
+            step: '1',
+            input: governingDocInput,
+            statusEl: document.getElementById('governing-doc-status'),
+            reattachEl: document.getElementById('governing-doc-reattach-note'),
+            status: 'empty',
+            message: '',
+            seq: 0,
+            pendingPromise: null
+        },
+        'voter-csv-file': {
+            step: '2',
+            input: voterCsvFileInput,
+            statusEl: document.getElementById('voter-csv-file-status'),
+            reattachEl: document.getElementById('voter-csv-file-reattach-note'),
+            status: 'empty',
+            message: '',
+            rowCount: 0,
+            fileName: '',
+            seq: 0,
+            pendingPromise: null
+        }
+    };
+
+    function getFileExtension(fileName) {
+        const clean = String(fileName || '').trim();
+        const dotIdx = clean.lastIndexOf('.');
+        if (dotIdx <= 0 || dotIdx === clean.length - 1) return '';
+        return clean.slice(dotIdx + 1).toLowerCase();
+    }
+
+    function formatFileSize(bytes) {
+        if (bytes < 1024) return bytes + ' B';
+        if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function readFileSliceAsBytes(file, start, end) {
+        return new Promise(function (resolve, reject) {
+            const reader = new window.FileReader();
+            reader.onload = function () {
+                resolve(new Uint8Array(reader.result || new ArrayBuffer(0)));
+            };
+            reader.onerror = function () {
+                reject(new Error('Unable to read the selected file.'));
+            };
+            const slice = typeof end === 'number' ? file.slice(start, end) : file.slice(start);
+            reader.readAsArrayBuffer(slice);
+        });
+    }
+
+    function bytesStartWith(bytes, sig) {
+        if (!bytes || bytes.length < sig.length) return false;
+        for (let i = 0; i < sig.length; i++) {
+            if (bytes[i] !== sig[i]) return false;
+        }
+        return true;
+    }
+
+    function detectImageMagic(bytes) {
+        if (bytesStartWith(bytes, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) return 'PNG';
+        if (bytesStartWith(bytes, [0xFF, 0xD8, 0xFF])) return 'JPEG';
+        if (
+            bytes && bytes.length >= 12
+            && bytesStartWith(bytes, [0x52, 0x49, 0x46, 0x46])
+            && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+        ) {
+            return 'WebP';
+        }
+        return '';
+    }
+
+    function hasBinaryControlBytes(bytes) {
+        for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            if (b === 0x00 || b === 0x7F || (b >= 0x01 && b <= 0x08) || b === 0x0B || b === 0x0C || (b >= 0x0E && b <= 0x1F)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function decodeStrictUtf8(bytes) {
+        try {
+            if (typeof window.TextDecoder === 'function') {
+                return new window.TextDecoder('utf-8', { fatal: true }).decode(bytes);
+            }
+        } catch (err) {
+            return null;
+        }
+        let out = '';
+        for (let i = 0; i < bytes.length; i++) {
+            out += String.fromCharCode(bytes[i]);
+        }
+        return out;
+    }
+
+    function parseAndValidateVoterCsvText(rawText) {
+        let text = String(rawText || '');
+        if (text.charCodeAt(0) === 0xFEFF) {
+            text = text.slice(1);
+        }
+        if (text.trim() === '') {
+            return { ok: false, message: 'Uploaded voter roster CSV is empty. Add at least one voter row with Name and Email or Phone.' };
+        }
+        if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(text)) {
+            return { ok: false, message: 'Voter roster CSV contains binary or unsupported control characters. Save/export as UTF-8 CSV first.' };
+        }
+
+        // RFC 4180 field-aware parser matching TenantManager::parseVoterCsvAndGenerateTokens()
+        const rows = [];
+        let curRow = [];
+        let curField = '';
+        let inQuote = false;
+        let atFieldStart = true;
+
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (inQuote) {
+                if (ch === '"') {
+                    if (i + 1 < text.length && text[i + 1] === '"') {
+                        curField += '"';
+                        i++;
+                    } else {
+                        inQuote = false;
+                        const nextCh = (i + 1 < text.length) ? text[i + 1] : '';
+                        if (nextCh !== '' && nextCh !== ',' && nextCh !== '\r' && nextCh !== '\n') {
+                            return { ok: false, message: 'Malformed CSV: unexpected character after closing quotation mark.' };
+                        }
+                    }
+                } else if (ch === '\r' || ch === '\n') {
+                    return { ok: false, message: 'Malformed CSV: embedded newline inside a cell (check for unclosed quotation marks).' };
+                } else {
+                    curField += ch;
+                }
+            } else {
+                if (atFieldStart && (ch === ' ' || ch === '\t')) {
+                    curField += ch;
+                } else if (atFieldStart && ch === '"') {
+                    curField = '';
+                    inQuote = true;
+                    atFieldStart = false;
+                } else if (ch === ',') {
+                    curRow.push(curField);
+                    curField = '';
+                    atFieldStart = true;
+                } else if (ch === '\r' || ch === '\n') {
+                    if (ch === '\r' && i + 1 < text.length && text[i + 1] === '\n') {
+                        i++;
+                    }
+                    curRow.push(curField);
+                    rows.push(curRow);
+                    curRow = [];
+                    curField = '';
+                    atFieldStart = true;
+                } else {
+                    curField += ch;
+                    atFieldStart = false;
+                }
+            }
+        }
+        if (inQuote) {
+            return { ok: false, message: 'Malformed CSV: an unterminated quoted field was detected. Check for stray quotation marks.' };
+        }
+        if (curField !== '' || curRow.length > 0) {
+            curRow.push(curField);
+            rows.push(curRow);
+        }
+
+        const nonEmptyRows = rows.filter(function (r) {
+            return r.some(function (cell) { return String(cell || '').trim() !== ''; });
+        });
+        if (nonEmptyRows.length === 0) {
+            return { ok: false, message: 'Uploaded voter roster CSV has no voter rows.' };
+        }
+
+        const headerTokens = [
+            'name', 'full name', 'member_name', 'member name',
+            'email', 'email address', 'e-mail',
+            'phone', 'telephone', 'mobile', 'whatsapp',
+            'group', 'member_group',
+            'eligible', 'voting_eligible', 'voting eligible'
+        ];
+        const firstLower = nonEmptyRows[0].map(function (c) { return String(c || '').trim().toLowerCase(); });
+        const hasHeader = firstLower.some(function (col) { return headerTokens.indexOf(col) !== -1; });
+
+        function findCol(lowerCols, aliases) {
+            for (let a = 0; a < aliases.length; a++) {
+                const idx = lowerCols.indexOf(aliases[a]);
+                if (idx !== -1) return idx;
+            }
+            return -1;
+        }
+
+        let idxName = 0;
+        let idxEmail = 1;
+        let idxPhone = 2;
+        let startRow = 0;
+        if (hasHeader) {
+            startRow = 1;
+            idxName = findCol(firstLower, ['member_name', 'member name', 'full name', 'name']);
+            idxEmail = findCol(firstLower, ['email', 'email address', 'e-mail']);
+            idxPhone = findCol(firstLower, ['telephone', 'phone', 'mobile', 'whatsapp']);
+            if (idxName < 0) {
+                return { ok: false, message: 'Voter CSV header is missing a Name column (expected e.g. Name,Email,Phone,Group,Eligible).' };
+            }
+            if (idxEmail < 0 && idxPhone < 0) {
+                return { ok: false, message: 'Voter CSV header must include an Email or Phone contact column.' };
+            }
+        }
+
+        const eligTokens = [
+            'y', 'yes', '1', 'true', 'eligible', 'voting', 'full', 'full member', 'active', 'good standing',
+            'n', 'no', '0', 'false', 'observer', 'non-voting', 'ineligible', 'inactive', 'suspended'
+        ];
+        let validCount = 0;
+        for (let rIdx = startRow; rIdx < nonEmptyRows.length; rIdx++) {
+            const row = nonEmptyRows[rIdx];
+            const dataRowNum = (rIdx - startRow) + 1;
+            const name = String(row[idxName] || '').trim();
+            const email = (idxEmail >= 0 && row[idxEmail] !== undefined) ? String(row[idxEmail]).trim() : '';
+            let phone = (idxPhone >= 0 && row[idxPhone] !== undefined) ? String(row[idxPhone]).trim() : '';
+            if (!hasHeader && row.length === 3 && phone !== '' && eligTokens.indexOf(phone.toLowerCase()) !== -1) {
+                phone = '';
+            }
+            if (!name) {
+                return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' is missing a member name.' };
+            }
+            if (!email && !phone) {
+                return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' ("' + name + '") is missing required contact info (Email or Phone).' };
+            }
+            validCount++;
+        }
+
+        if (validCount === 0) {
+            return { ok: false, message: 'No voter rows found in the uploaded CSV. Add at least one member row below the header.' };
+        }
+        return { ok: true, rowCount: validCount };
+    }
+
+    function applyFileUiState(entry, state, message) {
+        entry.status = state;
+        entry.message = message || '';
+        const input = entry.input;
+        const statusEl = entry.statusEl;
+        const isInvalid = (state === 'invalid');
+        const isValid = (state === 'valid');
+
+        if (entry.reattachEl && state !== 'empty') {
+            entry.reattachEl.hidden = true;
+        }
+        if (input) {
+            input.classList.toggle('file-input-invalid', isInvalid);
+            input.classList.toggle('file-input-valid', isValid);
+            if (isInvalid) {
+                input.setAttribute('aria-invalid', 'true');
+                input.setCustomValidity(entry.message || 'Please choose a valid file or clear this field.');
+            } else {
+                input.removeAttribute('aria-invalid');
+                input.setCustomValidity('');
+            }
+        }
+        if (statusEl) {
+            statusEl.classList.remove('is-invalid', 'is-valid', 'is-checking');
+            if (isInvalid && entry.message) {
+                statusEl.textContent = '\u2717 ' + entry.message;
+                statusEl.classList.add('is-invalid');
+                statusEl.hidden = false;
+            } else if (isValid && entry.message) {
+                statusEl.textContent = '\u2713 ' + entry.message;
+                statusEl.classList.add('is-valid');
+                statusEl.hidden = false;
+            } else if (state === 'validating') {
+                statusEl.textContent = 'Checking file\u2026';
+                statusEl.classList.add('is-checking');
+                statusEl.hidden = false;
+            } else {
+                statusEl.textContent = '';
+                statusEl.hidden = true;
+            }
+        }
+    }
+
+    function validateOrgLogoFile(file) {
+        const ext = getFileExtension(file.name);
+        const allowedExts = ['png', 'jpg', 'jpeg', 'webp'];
+        const allowedMimes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+        if (file.size === 0) {
+            return Promise.resolve({ ok: false, message: 'Selected logo file is empty. Please choose a valid PNG, JPEG, or WebP image.' });
+        }
+        if (file.size > FILE_LIMITS.LOGO_MAX_BYTES) {
+            return Promise.resolve({ ok: false, message: 'Logo exceeds the 5 MB upload limit (' + formatFileSize(file.size) + '). Please choose a smaller PNG, JPEG, or WebP image.' });
+        }
+        if (ext !== '' && allowedExts.indexOf(ext) === -1) {
+            return Promise.resolve({ ok: false, message: 'Unsupported logo format (.' + ext + '). Please upload a PNG, JPEG, or WebP image.' });
+        }
+        if (file.type && allowedMimes.indexOf(file.type.toLowerCase()) === -1) {
+            return Promise.resolve({ ok: false, message: 'Unsupported logo MIME type (' + file.type + '). Please upload a PNG, JPEG, or WebP image.' });
+        }
+        return readFileSliceAsBytes(file, 0, 12).then(function (bytes) {
+            const fmt = detectImageMagic(bytes);
+            if (!fmt) {
+                return { ok: false, message: 'File contents do not match a valid PNG, JPEG, or WebP image signature.' };
+            }
+            return { ok: true, message: 'Valid ' + fmt + ' logo (' + formatFileSize(file.size) + ').' };
+        }).catch(function () {
+            return { ok: false, message: 'Could not read the selected logo file. Please try choosing it again.' };
+        });
+    }
+
+    function validateGoverningDocFile(file) {
+        const ext = getFileExtension(file.name);
+        const allowedExts = ['pdf', 'docx', 'txt'];
+        if (file.size === 0) {
+            return Promise.resolve({ ok: false, message: 'Selected constitution / election rules file is empty.' });
+        }
+        if (file.size > FILE_LIMITS.DOC_MAX_BYTES) {
+            return Promise.resolve({ ok: false, message: 'Constitution / rules file exceeds the 10 MB upload limit (' + formatFileSize(file.size) + ').' });
+        }
+        if (allowedExts.indexOf(ext) === -1) {
+            return Promise.resolve({ ok: false, message: 'Unsupported rules file format' + (ext ? ' (.' + ext + ')' : '') + '. Please upload a PDF, Word (.docx), or plain-text (.txt) file.' });
+        }
+        if (ext === 'pdf') {
+            return readFileSliceAsBytes(file, 0, 8).then(function (bytes) {
+                if (!bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2D])) {
+                    return { ok: false, message: 'Invalid PDF file: missing %PDF- header signature.' };
+                }
+                return { ok: true, message: 'Valid PDF document (' + formatFileSize(file.size) + ').' };
+            }).catch(function () {
+                return { ok: false, message: 'Could not read the selected PDF file.' };
+            });
+        }
+        if (ext === 'docx') {
+            return readFileSliceAsBytes(file, 0, 8).then(function (bytes) {
+                if (!bytesStartWith(bytes, [0x50, 0x4B, 0x03, 0x04])) {
+                    return { ok: false, message: 'Invalid Word (.docx) file: missing ZIP/OOXML signature.' };
+                }
+                return { ok: true, message: 'Valid Word (.docx) document (' + formatFileSize(file.size) + ').' };
+            }).catch(function () {
+                return { ok: false, message: 'Could not read the selected .docx file.' };
+            });
+        }
+        // ext === 'txt'
+        const sampleLen = Math.min(file.size, 65536);
+        return readFileSliceAsBytes(file, 0, sampleLen).then(function (bytes) {
+            if (
+                bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2D])
+                || bytesStartWith(bytes, [0x50, 0x4B, 0x03, 0x04])
+                || detectImageMagic(bytes) !== ''
+                || hasBinaryControlBytes(bytes)
+            ) {
+                return { ok: false, message: 'Plain-text (.txt) rules file appears to contain binary data. Upload valid UTF-8 text.' };
+            }
+            const decoded = decodeStrictUtf8(bytes);
+            if (decoded === null) {
+                return { ok: false, message: 'Plain-text (.txt) rules file must be valid UTF-8 text.' };
+            }
+            if (decoded.trim() === '') {
+                return { ok: false, message: 'Selected plain-text (.txt) rules file is empty.' };
+            }
+            if (/<\?php|<\s*script\b|<!doctype\s+html|<\s*html\b/i.test(decoded)) {
+                return { ok: false, message: 'Executable or HTML markup is not allowed in a text rules file.' };
+            }
+            return { ok: true, message: 'Valid UTF-8 text document (' + formatFileSize(file.size) + ').' };
+        }).catch(function () {
+            return { ok: false, message: 'Could not read the selected .txt file.' };
+        });
+    }
+
+    function validateVoterCsvFile(file) {
+        const ext = getFileExtension(file.name);
+        if (ext !== 'csv') {
+            return Promise.resolve({
+                ok: false,
+                message: 'Unsupported voter roster file' + (ext ? ' (.' + ext + ')' : '') + '. Please upload a .csv file (if using Excel/Sheets, export as CSV UTF-8 first).'
+            });
+        }
+        if (file.size === 0) {
+            return Promise.resolve({ ok: false, message: 'Selected voter roster CSV file is empty.' });
+        }
+        if (file.size > FILE_LIMITS.CSV_MAX_BYTES) {
+            return Promise.resolve({ ok: false, message: 'Voter roster CSV exceeds the 5 MB upload limit (' + formatFileSize(file.size) + ').' });
+        }
+        return readFileSliceAsBytes(file, 0, file.size).then(function (bytes) {
+            if (
+                bytesStartWith(bytes, [0x50, 0x4B, 0x03, 0x04]) // ZIP / XLSX / DOCX
+                || bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2D]) // PDF
+                || bytesStartWith(bytes, [0xD0, 0xCF, 0x11, 0xE0]) // Legacy .xls/.doc
+                || detectImageMagic(bytes) !== ''
+                || hasBinaryControlBytes(bytes)
+            ) {
+                return { ok: false, message: 'Selected file appears to be binary rather than a plain-text CSV. Export your spreadsheet as CSV (UTF-8) and try again.' };
+            }
+            const decoded = decodeStrictUtf8(bytes);
+            if (decoded === null) {
+                return { ok: false, message: 'Voter roster CSV must be valid UTF-8 text.' };
+            }
+            const parsed = parseAndValidateVoterCsvText(decoded);
+            if (!parsed.ok) {
+                return parsed;
+            }
+            return {
+                ok: true,
+                rowCount: parsed.rowCount,
+                message: parsed.rowCount + ' voter row(s) detected in ' + file.name + '.'
+            };
+        }).catch(function () {
+            return { ok: false, message: 'Could not read the selected CSV file. Please try choosing it again.' };
+        });
+    }
+
+    function updateCsvPreviewCount() {
+        if (!csvPreviewCount) return;
+        const csvEntry = fileValidationMap['voter-csv-file'];
+        if (csvEntry && csvEntry.status === 'valid' && csvEntry.rowCount > 0) {
+            csvPreviewCount.textContent = csvEntry.rowCount + ' voter row(s) detected (from ' + csvEntry.fileName + ').';
+            return;
+        }
+        if (!csvTextarea) return;
+        const lines = csvTextarea.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+        const firstLower = lines.length ? lines[0].toLowerCase() : '';
+        const hasHeader = firstLower.indexOf('name') !== -1 || firstLower.indexOf('email') !== -1;
+        const dataRows = Math.max(0, lines.length - (hasHeader ? 1 : 0));
+        csvPreviewCount.textContent = dataRows + ' voter row(s) detected.';
+    }
+
+    function runFileValidation(fieldId) {
+        const entry = fileValidationMap[fieldId];
+        if (!entry || !entry.input) return Promise.resolve({ ok: true, status: 'empty' });
+        const seq = ++entry.seq;
+        const files = entry.input.files;
+        if (!files || files.length === 0) {
+            entry.pendingPromise = null;
+            if (fieldId === 'voter-csv-file') {
+                entry.rowCount = 0;
+                entry.fileName = '';
+            }
+            applyFileUiState(entry, 'empty', '');
+            if (fieldId === 'voter-csv-file') updateCsvPreviewCount();
+            return Promise.resolve({ ok: true, status: 'empty' });
+        }
+        const file = files[0];
+        applyFileUiState(entry, 'validating', '');
+        let checkPromise;
+        if (fieldId === 'org-logo') {
+            checkPromise = validateOrgLogoFile(file);
+        } else if (fieldId === 'governing-doc') {
+            checkPromise = validateGoverningDocFile(file);
+        } else {
+            checkPromise = validateVoterCsvFile(file);
+        }
+        const tracked = checkPromise.then(function (res) {
+            if (seq !== entry.seq) {
+                return { ok: true, status: 'stale' };
+            }
+            entry.pendingPromise = null;
+            if (res && res.ok) {
+                if (fieldId === 'voter-csv-file') {
+                    entry.rowCount = res.rowCount || 0;
+                    entry.fileName = file.name;
+                }
+                applyFileUiState(entry, 'valid', res.message || 'File ready.');
+                if (fieldId === 'voter-csv-file') updateCsvPreviewCount();
+                clearWizardValidationError();
+                return { ok: true, status: 'valid', message: res.message || '' };
+            }
+            if (fieldId === 'voter-csv-file') {
+                entry.rowCount = 0;
+                entry.fileName = '';
+            }
+            const errMsg = (res && res.message) ? res.message : 'Invalid file selected.';
+            applyFileUiState(entry, 'invalid', errMsg);
+            if (fieldId === 'voter-csv-file') updateCsvPreviewCount();
+            return { ok: false, status: 'invalid', message: errMsg };
+        });
+        entry.pendingPromise = tracked;
+        return tracked;
+    }
+
+    function waitForPendingFileChecks(stepFilter) {
+        const pending = [];
+        Object.keys(fileValidationMap).forEach(function (id) {
+            const entry = fileValidationMap[id];
+            if (!entry) return;
+            if (stepFilter && entry.step !== String(stepFilter)) return;
+            if (entry.pendingPromise) pending.push(entry.pendingPromise);
+        });
+        return pending.length ? Promise.all(pending) : Promise.resolve([]);
+    }
+
+    function getInvalidFileForStep(stepNum) {
+        const s = String(stepNum);
+        const ids = s === '1' ? ['org-logo', 'governing-doc'] : (s === '2' ? ['voter-csv-file'] : []);
+        for (let i = 0; i < ids.length; i++) {
+            const entry = fileValidationMap[ids[i]];
+            if (entry && entry.status === 'invalid' && entry.input) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    ['org-logo', 'governing-doc', 'voter-csv-file'].forEach(function (fieldId) {
+        const entry = fileValidationMap[fieldId];
+        if (entry && entry.input) {
+            entry.input.addEventListener('change', function () {
+                runFileValidation(fieldId);
+            });
+        }
+    });
 
     const stepNames = {
         '1': 'Step 1 (Organization Identity)',
@@ -371,6 +903,16 @@ document.addEventListener('DOMContentLoaded', function () {
         const panel = document.querySelector('.wizard-panel[data-panel="' + s + '"]');
         if (!panel) return { ok: true };
 
+        const invalidFile = getInvalidFileForStep(s);
+        if (invalidFile) {
+            return {
+                ok: false,
+                step: s,
+                el: invalidFile.input,
+                message: (stepNames[s] || ('Step ' + s)) + ' — ' + getFieldLabel(invalidFile.input) + ': ' + (invalidFile.message || 'Please choose a valid file or clear this field.')
+            };
+        }
+
         if (s === '2' && !validateStep2Deadline()) {
             return {
                 ok: false,
@@ -443,9 +985,15 @@ document.addEventListener('DOMContentLoaded', function () {
     if (setupWizardForm) {
         setupWizardForm.addEventListener('input', clearWizardValidationError);
         setupWizardForm.addEventListener('submit', function (e) {
-            if (needsSlugVerification()) {
+            const hasPendingFiles = Object.keys(fileValidationMap).some(function (id) {
+                return !!(fileValidationMap[id] && fileValidationMap[id].pendingPromise);
+            });
+            if (needsSlugVerification() || hasPendingFiles) {
                 e.preventDefault();
-                checkSlugAvailabilityNow().then(function () {
+                Promise.all([
+                    needsSlugVerification() ? checkSlugAvailabilityNow() : Promise.resolve(),
+                    waitForPendingFileChecks()
+                ]).then(function () {
                     const asyncResult = validateAllWizardSteps();
                     if (!asyncResult.ok) {
                         showWizardValidationError(asyncResult.step, asyncResult.message, asyncResult.el);
@@ -477,9 +1025,25 @@ document.addEventListener('DOMContentLoaded', function () {
 
     function goToStep(stepNum, skipValidation) {
         const target = String(stepNum);
-        if (!skipValidation && target !== '1' && target !== '2' && !validateStep2Deadline()) {
-            showWizardValidationError('2', stepNames['2'] + ' — ' + (editDeadlineErr ? editDeadlineErr.textContent : 'Invalid freeze deadline.'), editDeadlineInput);
-            return;
+        if (!skipValidation) {
+            if (target !== '1') {
+                const invalidStep1File = getInvalidFileForStep('1');
+                if (invalidStep1File) {
+                    showWizardValidationError('1', stepNames['1'] + ' — ' + getFieldLabel(invalidStep1File.input) + ': ' + invalidStep1File.message, invalidStep1File.input);
+                    return;
+                }
+            }
+            if (target !== '1' && target !== '2') {
+                const invalidStep2File = getInvalidFileForStep('2');
+                if (invalidStep2File) {
+                    showWizardValidationError('2', stepNames['2'] + ' — ' + getFieldLabel(invalidStep2File.input) + ': ' + invalidStep2File.message, invalidStep2File.input);
+                    return;
+                }
+                if (!validateStep2Deadline()) {
+                    showWizardValidationError('2', stepNames['2'] + ' — ' + (editDeadlineErr ? editDeadlineErr.textContent : 'Invalid freeze deadline.'), editDeadlineInput);
+                    return;
+                }
+            }
         }
         tabs.forEach(function (t) {
             t.classList.toggle('active', t.getAttribute('data-step') === target);
@@ -494,7 +1058,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
     tabs.forEach(function (tab) {
         tab.addEventListener('click', function () {
-            goToStep(tab.getAttribute('data-step'), false);
+            const targetStep = tab.getAttribute('data-step');
+            waitForPendingFileChecks().then(function () {
+                goToStep(targetStep, false);
+            });
         });
     });
 
@@ -514,11 +1081,11 @@ document.addEventListener('DOMContentLoaded', function () {
                 clearWizardValidationError();
                 goToStep(nextStep, false);
             };
+            const waiters = [waitForPendingFileChecks(curStep)];
             if (curStep === '1' && needsSlugVerification()) {
-                checkSlugAvailabilityNow().then(proceed);
-                return;
+                waiters.push(checkSlugAvailabilityNow());
             }
-            proceed();
+            Promise.all(waiters).then(proceed);
         });
     });
 
@@ -576,13 +1143,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (accentColorInput) accentColorInput.addEventListener('input', updateBrandPreview);
 
     if (csvTextarea && csvPreviewCount) {
-        csvTextarea.addEventListener('input', function () {
-            const lines = csvTextarea.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
-            const firstLower = lines.length ? lines[0].toLowerCase() : '';
-            const hasHeader = firstLower.indexOf('name') !== -1 || firstLower.indexOf('email') !== -1;
-            const dataRows = Math.max(0, lines.length - (hasHeader ? 1 : 0));
-            csvPreviewCount.textContent = dataRows + ' voter row(s) detected.';
-        });
+        csvTextarea.addEventListener('input', updateCsvPreviewCount);
     }
 
     const STANDARD_SLATE = [
@@ -660,6 +1221,13 @@ document.addEventListener('DOMContentLoaded', function () {
             card.setAttribute('data-slate-key', spec.key);
         }
 
+        const slateKeyInput = document.createElement('input');
+        slateKeyInput.type = 'hidden';
+        slateKeyInput.className = 'position-slate-key-input';
+        slateKeyInput.name = 'positions[' + posIdx + '][slate_key]';
+        slateKeyInput.value = (spec && spec.key) ? spec.key : '';
+        card.appendChild(slateKeyInput);
+
         const header = document.createElement('div');
         header.style.display = 'flex';
         header.style.justifyContent = 'space-between';
@@ -712,12 +1280,14 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (chosenKey && STANDARD_SLATE_BY_KEY[chosenKey]) {
                     const chosenSpec = STANDARD_SLATE_BY_KEY[chosenKey];
                     card.setAttribute('data-slate-key', chosenSpec.key);
+                    slateKeyInput.value = chosenSpec.key;
                     if (titleInput) titleInput.value = chosenSpec.title;
                     if (descInput) descInput.value = chosenSpec.desc;
                     if (seatsInput) seatsInput.value = String(chosenSpec.seats);
                     if (maxInput) maxInput.value = String(chosenSpec.seats);
                 } else {
                     card.removeAttribute('data-slate-key');
+                    slateKeyInput.value = '';
                 }
                 refreshPositionsUi();
                 clearWizardValidationError();
@@ -919,8 +1489,11 @@ document.addEventListener('DOMContentLoaded', function () {
         const modeLabel = mode === 'standalone'
             ? 'Standalone Election (No AGM / Attendance Register)'
             : 'Part of an AGM / General Meeting (Attendance, Proxies & Quorum)';
-        const govDocInput = document.getElementById('governing-doc');
-        const govDocName = (govDocInput && govDocInput.files && govDocInput.files[0]) ? govDocInput.files[0].name : '';
+        const logoEntry = fileValidationMap['org-logo'];
+        const govDocEntry = fileValidationMap['governing-doc'];
+        const csvFileEntry = fileValidationMap['voter-csv-file'];
+        const logoFileName = (orgLogoInput && orgLogoInput.files && orgLogoInput.files[0]) ? orgLogoInput.files[0].name : '';
+        const govDocName = (governingDocInput && governingDocInput.files && governingDocInput.files[0]) ? governingDocInput.files[0].name : '';
         const editDeadlineVal = editDeadlineInput ? editDeadlineInput.value.trim() : '';
         const editDeadlineNoteInput = document.getElementById('edit-deadline-note');
         const editDeadlineNoteVal = editDeadlineNoteInput ? editDeadlineNoteInput.value.trim() : '';
@@ -928,6 +1501,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const pinLen = registrarPinInput ? registrarPinInput.value.length : 0;
         const hasCsvFile = !!(voterCsvFileInput && voterCsvFileInput.files && voterCsvFileInput.files.length > 0);
         const csvFileName = hasCsvFile ? voterCsvFileInput.files[0].name : '';
+        const csvFileInvalid = !!(csvFileEntry && csvFileEntry.status === 'invalid');
         const csvRows = csvTextarea ? csvTextarea.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean) : [];
         const posCards = positionsContainer ? Array.from(positionsContainer.querySelectorAll('.builder-position-card')) : [];
 
@@ -967,6 +1541,14 @@ document.addEventListener('DOMContentLoaded', function () {
             '/' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')' + (slugBlocked ? ' — Not available, choose another slug in Step 1' : ''),
             { warn: !slug || slugBlocked }
         );
+        if (logoFileName) {
+            const logoInvalid = !!(logoEntry && logoEntry.status === 'invalid');
+            appendLine(
+                'Organization Logo:',
+                logoInvalid ? (logoFileName + ' — ' + logoEntry.message) : logoFileName,
+                { warn: logoInvalid }
+            );
+        }
         appendLine('Polls Opening:', pollsOpenVal ? pollsOpenVal.replace('T', ' ') : '(default)');
         appendLine(
             'Returning Officer PIN:',
@@ -975,8 +1557,12 @@ document.addEventListener('DOMContentLoaded', function () {
         );
         appendLine(
             'Voter Roster:',
-            hasCsvFile ? ('Uploaded file: ' + csvFileName) : (csvRows.length > 0 ? (csvRows.length + ' pasted line(s)') : 'Missing — upload or paste CSV in Step 2'),
-            { warn: !hasCsvFile && csvRows.length === 0 }
+            hasCsvFile
+                ? (csvFileInvalid
+                    ? ('Invalid file: ' + csvFileName + ' — ' + csvFileEntry.message)
+                    : ('Uploaded file: ' + csvFileName + (csvFileEntry && csvFileEntry.rowCount > 0 ? (' (' + csvFileEntry.rowCount + ' voter row(s))') : '')))
+                : (csvRows.length > 0 ? (csvRows.length + ' pasted line(s)') : 'Missing — upload or paste CSV in Step 2'),
+            { warn: csvFileInvalid || (!hasCsvFile && csvRows.length === 0) }
         );
         appendLine(
             'Initial Lifecycle State:',
@@ -986,7 +1572,12 @@ document.addEventListener('DOMContentLoaded', function () {
             appendLine('Freeze Rule Citation:', editDeadlineNoteVal);
         }
         if (govDocName) {
-            appendLine('Constitution / Rules File:', govDocName);
+            const govDocInvalid = !!(govDocEntry && govDocEntry.status === 'invalid');
+            appendLine(
+                'Constitution / Rules File:',
+                govDocInvalid ? (govDocName + ' — ' + govDocEntry.message) : govDocName,
+                { warn: govDocInvalid }
+            );
         }
         appendLine(
             'Positions Configured:',
@@ -1029,6 +1620,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     updateBrandPreview();
+    updateCsvPreviewCount();
     if (slugInput && slugInput.value.trim() !== '') {
         scheduleSlugAvailabilityCheck(true);
     }

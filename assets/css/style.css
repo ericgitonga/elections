@@ -1905,6 +1905,47 @@ body {
     color: var(--text-muted);
     font-weight: 500;
 }
+.form-field input[type="file"].file-input-invalid {
+    border-color: #dc2626;
+    background: var(--error-bg);
+    color: var(--error);
+    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+}
+.form-field input[type="file"].file-input-invalid:focus {
+    outline: none;
+    border-color: var(--error);
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
+}
+.form-field input[type="file"].file-input-valid {
+    border-color: #15803d;
+}
+.file-validation-status {
+    margin-top: 0.35rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    line-height: 1.4;
+}
+.file-validation-status.is-invalid {
+    color: var(--error);
+}
+.file-validation-status.is-valid {
+    color: #15803d;
+}
+.file-validation-status.is-checking {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+.file-reattach-note {
+    margin-top: 0.35rem;
+    padding: 0.4rem 0.6rem;
+    border-radius: var(--radius-sm);
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+    color: #92400e;
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
 .builder-position-card {
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);

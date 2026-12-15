@@ -708,6 +708,246 @@ def main() -> int:
             slug_ctx.close()
             print("PASSED")
 
+            # 4j. Pre-submit file validation and inline warnings on /setup Steps 1 & 2 (#177)
+            print("[E2E 4j] /setup pre-submit file validation rejects invalid logo/doc/CSV inline & blocks advancing... ", end="", flush=True)
+            fv_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            fv_page = fv_ctx.new_page()
+            fv_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            fv_page.fill("#platform-password", admin_pass)
+            fv_page.click("div[data-auth-panel='admin'] button[type='submit']")
+            fv_page.wait_for_url("**/admin", timeout=5000)
+            fv_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            fv_page.wait_for_selector("#setup-wizard-form", timeout=5000)
+
+            fv_page.fill("#org-name", "File Validation Society")
+            fv_page.fill("#tenant-slug", "file-val-2027")
+            fv_page.fill("#short-code", "FVS")
+            fv_page.wait_for_selector("#tenant-slug-status.is-available", timeout=5000)
+
+            # Step 1 Logo: reject spoofed .png (text bytes) immediately on change & block Next
+            fv_page.set_input_files("#org-logo", {
+                "name": "spoofed_logo.png",
+                "mimeType": "image/png",
+                "buffer": b"not actually a png image",
+            })
+            fv_page.wait_for_selector("#org-logo-status.is-invalid", timeout=5000)
+            assert fv_page.get_attribute("#org-logo", "aria-invalid") == "true"
+            assert "file-input-invalid" in (fv_page.get_attribute("#org-logo", "class") or "")
+            fv_page.click("button.wizard-next-btn[data-next='2']")
+            fv_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=5000)
+            assert "active" in (fv_page.get_attribute(".wizard-panel[data-panel='1']", "class") or "")
+
+            # Step 1 Logo: reject oversized > 5 MB file
+            fv_page.set_input_files("#org-logo", {
+                "name": "huge_logo.png",
+                "mimeType": "image/png",
+                "buffer": b"\x89PNG\r\n\x1a\n" + (b"\x00" * (5 * 1024 * 1024 + 64)),
+            })
+            fv_page.wait_for_selector("#org-logo-status.is-invalid", timeout=5000)
+            assert "5 mb" in fv_page.inner_text("#org-logo-status").lower()
+
+            # Replace logo with valid minimal 1x1 PNG -> valid status clears red state
+            minimal_png = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+                b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            fv_page.set_input_files("#org-logo", {
+                "name": "valid_logo.png",
+                "mimeType": "image/png",
+                "buffer": minimal_png,
+            })
+            fv_page.wait_for_selector("#org-logo-status.is-valid", timeout=5000)
+            assert fv_page.get_attribute("#org-logo", "aria-invalid") is None
+
+            # Step 1 Governing Doc: reject spoofed PDF (missing %PDF-) & block Next
+            fv_page.set_input_files("#governing-doc", {
+                "name": "fake_rules.pdf",
+                "mimeType": "application/pdf",
+                "buffer": b"<html>not a pdf</html>",
+            })
+            fv_page.wait_for_selector("#governing-doc-status.is-invalid", timeout=5000)
+            assert fv_page.get_attribute("#governing-doc", "aria-invalid") == "true"
+            fv_page.click("button.wizard-next-btn[data-next='2']")
+            fv_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=5000)
+            assert "active" in (fv_page.get_attribute(".wizard-panel[data-panel='1']", "class") or "")
+
+            # Replace Governing Doc with valid PDF -> advances cleanly to Step 2
+            fv_page.set_input_files("#governing-doc", {
+                "name": "constitution.pdf",
+                "mimeType": "application/pdf",
+                "buffer": b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n",
+            })
+            fv_page.wait_for_selector("#governing-doc-status.is-valid", timeout=5000)
+            fv_page.click("button.wizard-next-btn[data-next='2']")
+            fv_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
+
+            # Step 2 Voter CSV: reject .xlsx binary, empty CSV, header-only CSV, and missing-contact CSV
+            fv_page.fill("#registrar-pin", "FVS-PIN-2027")
+            fv_page.set_input_files("#voter-csv-file", {
+                "name": "roster.xlsx",
+                "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "buffer": b"PK\x03\x04fake-xlsx-content",
+            })
+            fv_page.wait_for_selector("#voter-csv-file-status.is-invalid", timeout=5000)
+            fv_page.click("button.wizard-next-btn[data-next='3']")
+            fv_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=5000)
+            assert "active" in (fv_page.get_attribute(".wizard-panel[data-panel='2']", "class") or "")
+
+            fv_page.set_input_files("#voter-csv-file", {
+                "name": "header_only.csv",
+                "mimeType": "text/csv",
+                "buffer": b"Name,Email,Phone,Group,Eligible\n",
+            })
+            fv_page.wait_for_selector("#voter-csv-file-status.is-invalid", timeout=5000)
+
+            fv_page.set_input_files("#voter-csv-file", {
+                "name": "missing_contact.csv",
+                "mimeType": "text/csv",
+                "buffer": b"Name,Email,Phone,Group,Eligible\nJane Wanjiku,,,Member,Y\n",
+            })
+            fv_page.wait_for_selector("#voter-csv-file-status.is-invalid", timeout=5000)
+            assert "contact" in fv_page.inner_text("#voter-csv-file-status").lower()
+
+            # Valid CSV updates status + #csv-preview-count and allows advancing cleanly to Step 3 & Step 4
+            fv_page.set_input_files("#voter-csv-file", {
+                "name": "accredited.csv",
+                "mimeType": "text/csv",
+                "buffer": b"Name,Email,Phone,Group,Eligible\nJane Wanjiku,jane@fvs.org,+254700001,Member,Y\nPeter Otieno,peter@fvs.org,+254700002,Member,Y\n",
+            })
+            fv_page.wait_for_selector("#voter-csv-file-status.is-valid", timeout=5000)
+            assert "2 voter row(s)" in fv_page.inner_text("#csv-preview-count")
+            fv_page.click("button.wizard-next-btn[data-next='3']")
+            fv_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=5000)
+            fv_page.click("button.wizard-next-btn[data-next='4']")
+            fv_page.wait_for_selector(".wizard-panel[data-panel='4'].active", timeout=5000)
+            assert "accredited.csv" in fv_page.inner_text("#wizard-review-summary")
+            fv_ctx.close()
+            print("PASSED")
+
+            # 4k. Server-side POST error on /setup preserves all Step 1-3 entries & syncs UI (#178)
+            print("[E2E 4k] /setup preserves Step 1-3 entries, brand preview, CSV count & slate pills on POST error... ", end="", flush=True)
+            dp_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            dp_page = dp_ctx.new_page()
+            dp_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            dp_page.fill("#platform-password", admin_pass)
+            dp_page.click("div[data-auth-panel='admin'] button[type='submit']")
+            dp_page.wait_for_url("**/admin", timeout=5000)
+            dp_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            dp_page.wait_for_selector("#setup-wizard-form", timeout=5000)
+
+            # Fill Step 1 completely (Standalone mode + custom colors + valid-header-only corrupt PNG to trigger real server-side POST error)
+            dp_page.click("label.election-mode-option[data-mode='standalone']")
+            dp_page.fill("#org-name", "Meru Coffee Growers")
+            dp_page.fill("#tenant-slug", "meru-coffee-2027")
+            dp_page.fill("#short-code", "MCG")
+            dp_page.fill("#election-title", "2027 Board Elections")
+            dp_page.fill("#tagline", "Member Voting Portal")
+            dp_page.select_option("#timezone", "UTC")
+            dp_page.fill("#primary-color", "#123456")
+            dp_page.fill("#accent-color", "#abcdef")
+            dp_page.fill("#governing-rule", "Bylaw 4.1")
+            dp_page.fill("#contact-label", "Board Secretary")
+            dp_page.fill("#privacy-law", "Kenya DPA 2019")
+            # PNG magic header with truncated/corrupt body: passes browser header check, fails server GD decode cleanly
+            dp_page.set_input_files("#org-logo", {
+                "name": "truncated_logo.png",
+                "mimeType": "image/png",
+                "buffer": b"\x89PNG\r\n\x1a\n" + (b"\x00" * 24),
+            })
+            dp_page.wait_for_selector("#org-logo-status.is-valid", timeout=5000)
+            dp_page.wait_for_selector("#tenant-slug-status.is-available", timeout=5000)
+
+            # Fill Step 2
+            dp_page.click("button.wizard-next-btn[data-next='2']")
+            dp_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
+            dp_page.fill("#voting-window-hours", "36")
+            dp_page.fill("#tally-delay", "15")
+            dp_page.select_option("#public-report-mode", "winners_only")
+            dp_page.select_option("#quorum-preset", "1/2")
+            dp_page.select_option("#polls-status-override", "open")
+            dp_page.fill("#edit-deadline-note", "Freeze 48h prior")
+            dp_page.check("input[name='mod_register']")
+            dp_page.uncheck("input[name='enable_runoffs']")
+            dp_page.fill("#guide-nominations-window", "June 1 - June 15, 2027")
+            dp_page.fill("#guide-support-contact", "board@merucoffee.org")
+            dp_page.fill("#guide-custom-notices", "Bring member ID to verify eligibility.")
+            dp_page.fill("#registrar-pin", "MERU-PIN-999")
+            dp_page.fill("#voter-csv-text", "Name,Email,Phone,Group,Eligible\nWanjiru M,w@mcg.org,+254711001,Member,Y\nMwangi K,m@mcg.org,+254711002,Member,Y")
+
+            # Customize Step 3: uncheck 2 standard offices, edit Chairperson description, add custom Chaplain position
+            dp_page.click("button.wizard-next-btn[data-next='3']")
+            dp_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=5000)
+            dp_page.click("label.slate-pill-option[data-slate-key='assistant_secretary']")
+            dp_page.click("label.slate-pill-option[data-slate-key='assistant_treasurer']")
+            dp_page.locator(".builder-position-card[data-slate-key='chairperson'] input[name$='[description]']").fill("Leads the Board")
+            dp_page.click("#add-position-btn")
+            custom_card = dp_page.locator("#positions-builder-container .builder-position-card").last
+            custom_card.locator("input[name$='[title]']").fill("Chaplain")
+            custom_card.locator("input[name$='[description]']").fill("Member pastoral care")
+            custom_card.locator("input[name$='[seats]']").fill("2")
+            custom_card.locator("input[name$='[min]']").fill("0")
+            custom_card.locator("input[name$='[max]']").fill("2")
+
+            # Submit Step 4 -> server rejects truncated PNG and redirects back to /setup with full draft preserved
+            dp_page.click("button.wizard-next-btn[data-next='4']")
+            dp_page.wait_for_selector(".wizard-panel[data-panel='4'].active", timeout=5000)
+            dp_page.click("#instantiate-submit-btn")
+            dp_page.wait_for_selector("#setup-flash-error", timeout=8000)
+
+            # Verify Step 1 values, mode card, brand preview, slug check, and logo re-attach reminder
+            assert dp_page.is_checked("#election-mode-standalone")
+            assert "selected" in (dp_page.get_attribute("label.election-mode-option[data-mode='standalone']", "class") or "")
+            assert dp_page.input_value("#org-name") == "Meru Coffee Growers"
+            assert dp_page.input_value("#tenant-slug") == "meru-coffee-2027"
+            assert dp_page.input_value("#short-code") == "MCG"
+            assert dp_page.input_value("#election-title") == "2027 Board Elections"
+            assert dp_page.input_value("#tagline") == "Member Voting Portal"
+            assert dp_page.input_value("#timezone") == "UTC"
+            assert dp_page.input_value("#primary-color").lower() == "#123456"
+            assert dp_page.input_value("#accent-color").lower() == "#abcdef"
+            assert dp_page.input_value("#governing-rule") == "Bylaw 4.1"
+            assert dp_page.input_value("#contact-label") == "Board Secretary"
+            assert dp_page.input_value("#privacy-law") == "Kenya DPA 2019"
+            assert (dp_page.text_content("#preview-org-title") or "").strip() == "Meru Coffee Growers"
+            assert (dp_page.text_content("#preview-org-tagline") or "").strip() == "Member Voting Portal"
+            assert dp_page.evaluate("getComputedStyle(document.getElementById('brand-preview')).backgroundColor") == "rgb(18, 52, 86)"
+            assert dp_page.is_visible("#org-logo-reattach-note")
+            assert "truncated_logo.png" in dp_page.inner_text("#org-logo-reattach-note")
+
+            # Verify Step 2 values, checkboxes, CSV row count preview, and PIN security reminder
+            dp_page.click("button.wizard-step-tab[data-step='2']")
+            dp_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
+            assert dp_page.input_value("#voting-window-hours") == "36"
+            assert dp_page.input_value("#tally-delay") == "15"
+            assert dp_page.input_value("#public-report-mode") == "winners_only"
+            assert dp_page.input_value("#quorum-preset") == "1/2"
+            assert dp_page.input_value("#polls-status-override") == "open"
+            assert dp_page.input_value("#edit-deadline-note") == "Freeze 48h prior"
+            assert dp_page.is_checked("input[name='mod_register']")
+            assert not dp_page.is_checked("input[name='enable_runoffs']")
+            assert dp_page.input_value("#guide-nominations-window") == "June 1 - June 15, 2027"
+            assert dp_page.input_value("#guide-support-contact") == "board@merucoffee.org"
+            assert dp_page.input_value("#guide-custom-notices") == "Bring member ID to verify eligibility."
+            assert "Wanjiru M,w@mcg.org" in dp_page.input_value("#voter-csv-text")
+            assert "2 voter row(s)" in dp_page.inner_text("#csv-preview-count")
+            assert dp_page.input_value("#registrar-pin") == ""
+            assert dp_page.is_visible("#registrar-pin-reenter-note")
+
+            # Verify Step 3 positions & synced Standard Slate toggle pills
+            dp_page.click("button.wizard-step-tab[data-step='3']")
+            dp_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=5000)
+            assert dp_page.is_checked("input.standard-slate-checkbox[data-slate-key='chairperson']")
+            assert not dp_page.is_checked("input.standard-slate-checkbox[data-slate-key='assistant_secretary']")
+            assert not dp_page.is_checked("input.standard-slate-checkbox[data-slate-key='assistant_treasurer']")
+            restored_rows = read_slate_rows(dp_page)
+            assert len(restored_rows) == 6, f"Expected 6 restored positions, got {restored_rows}"
+            assert restored_rows[0]["title"] == "Chairperson" and restored_rows[0]["desc"] == "Leads the Board"
+            assert restored_rows[-1] == {"title": "Chaplain", "desc": "Member pastoral care", "seats": "2", "max": "2"}
+
+            dp_ctx.close()
+            print("PASSED")
+
             browser.close()
 
             # 5. Firefox Desktop (optional when browser binary is available)

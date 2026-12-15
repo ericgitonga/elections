@@ -1758,6 +1758,69 @@ body {
     color: var(--text-muted);
     margin-top: 0.25rem;
 }
+.slug-input-group {
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    border-radius: var(--radius-sm);
+    background: #ffffff;
+}
+.slug-url-prefix {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.6rem 0.65rem;
+    background: #f1f5f9;
+    border: 1px solid var(--border-color);
+    border-right: none;
+    border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+    color: var(--text-muted);
+    font-size: 0.84rem;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.form-field .slug-input-group input[type="text"] {
+    flex: 1 1 110px;
+    min-width: 110px;
+    width: auto;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.form-field .slug-input-group.is-slug-unavailable input[type="text"],
+.form-field input.slug-input-unavailable {
+    border-color: #dc2626;
+    background: var(--error-bg);
+    color: var(--error);
+    font-weight: 600;
+    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+}
+.form-field .slug-input-group.is-slug-unavailable input[type="text"]:focus,
+.form-field input.slug-input-unavailable:focus {
+    outline: none;
+    border-color: var(--error);
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
+}
+.form-field .slug-input-group.is-slug-available input[type="text"] {
+    border-color: #15803d;
+}
+.slug-status {
+    margin-top: 0.35rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
+.slug-status.is-unavailable {
+    color: var(--error);
+}
+.slug-status.is-available {
+    color: #15803d;
+}
+.slug-status.is-checking {
+    color: var(--text-muted);
+    font-weight: 500;
+}
 .builder-position-card {
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);

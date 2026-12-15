@@ -560,6 +560,53 @@ def main() -> int:
             val_ctx.close()
             print("PASSED")
 
+            # 4i. Setup Wizard Live Slug Availability Check (existing slug turns red & blocks advancing until changed)
+            print("[E2E 4i] /setup live slug availability flags existing slug in red & blocks Next until changed... ", end="", flush=True)
+            slug_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            slug_page = slug_ctx.new_page()
+            slug_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            slug_page.fill("#platform-password", admin_pass)
+            slug_page.click("div[data-auth-panel='admin'] button[type='submit']")
+            slug_page.wait_for_url("**/admin", timeout=5000)
+            slug_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            slug_page.wait_for_selector("#setup-wizard-form", timeout=5000)
+
+            # Typing an org name that auto-generates an already-existing slug ("nairobi-books" from E2E 4) turns the slug portion red
+            slug_page.fill("#org-name", "Nairobi Books")
+            assert slug_page.input_value("#tenant-slug") == "nairobi-books"
+            slug_page.wait_for_selector("#tenant-slug-group.is-slug-unavailable", timeout=5000)
+            slug_page.wait_for_selector("#tenant-slug-status.is-unavailable", timeout=5000)
+            status_text = slug_page.inner_text("#tenant-slug-status").lower()
+            assert "not available" in status_text and "choose another" in status_text, f"Unexpected slug status text: {status_text}"
+            assert slug_page.get_attribute("#tenant-slug", "aria-invalid") == "true"
+            slug_page.wait_for_function("""() => {
+                const el = document.getElementById('tenant-slug');
+                const cs = window.getComputedStyle(el);
+                return cs.color === 'rgb(185, 28, 28)'
+                    && (cs.borderTopColor === 'rgb(220, 38, 38)' || cs.borderTopColor === 'rgb(185, 28, 28)');
+            }""", timeout=5000)
+
+            # Clicking Next Step while slug is taken must stay on Step 1 and display validation alert
+            slug_page.click("button.wizard-next-btn[data-next='2']")
+            slug_page.wait_for_selector("#wizard-validation-alert:not([hidden])", timeout=5000)
+            assert "active" in (slug_page.get_attribute(".wizard-panel[data-panel='1']", "class") or "")
+
+            # Reserved slug ("demo") is also flagged red
+            slug_page.fill("#tenant-slug", "demo")
+            slug_page.wait_for_selector("#tenant-slug-group.is-slug-unavailable", timeout=5000)
+            assert "not available" in slug_page.inner_text("#tenant-slug-status").lower()
+
+            # Changing to an unused slug clears red state, shows available, and permits advancing to Step 2
+            slug_page.fill("#tenant-slug", "nairobi-books-2027")
+            slug_page.wait_for_selector("#tenant-slug-group.is-slug-available", timeout=5000)
+            slug_page.wait_for_selector("#tenant-slug-status.is-available", timeout=5000)
+            assert slug_page.get_attribute("#tenant-slug", "aria-invalid") is None
+            slug_page.click("button.wizard-next-btn[data-next='2']")
+            slug_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
+
+            slug_ctx.close()
+            print("PASSED")
+
             browser.close()
 
             # 5. Firefox Desktop (optional when browser binary is available)

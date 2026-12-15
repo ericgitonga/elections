@@ -31,6 +31,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const panels = Array.from(document.querySelectorAll('.wizard-panel'));
     const orgNameInput = document.getElementById('org-name');
     const slugInput = document.getElementById('tenant-slug');
+    const slugGroup = document.getElementById('tenant-slug-group');
+    const slugStatusEl = document.getElementById('tenant-slug-status');
     const shortCodeInput = document.getElementById('short-code');
     const electionTitleInput = document.getElementById('election-title');
     const taglineInput = document.getElementById('tagline');
@@ -58,6 +60,170 @@ document.addEventListener('DOMContentLoaded', function () {
     let titleTouched = false;
     let quorumTouched = false;
     let earlyVoteTouched = false;
+
+    const SLUG_PATTERN_RE = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
+    let slugCheckTimer = null;
+    let slugCheckSeq = 0;
+    let slugCheckedValue = '';
+    let slugCheckState = 'idle';
+    let slugCheckMessage = '';
+    let slugInFlightPromise = null;
+    let slugInFlightValue = '';
+
+    function applySlugUiState(state, message) {
+        slugCheckState = state;
+        slugCheckMessage = message || '';
+        const isUnavailable = (state === 'taken' || state === 'reserved');
+        const isAvailable = (state === 'available');
+        if (slugGroup) {
+            slugGroup.classList.toggle('is-slug-unavailable', isUnavailable);
+            slugGroup.classList.toggle('is-slug-available', isAvailable);
+        }
+        if (slugInput) {
+            slugInput.classList.toggle('slug-input-unavailable', isUnavailable);
+            if (isUnavailable) {
+                slugInput.setAttribute('aria-invalid', 'true');
+                slugInput.setCustomValidity(slugCheckMessage || 'This URL slug is not available. Please choose another.');
+            } else {
+                slugInput.removeAttribute('aria-invalid');
+                slugInput.setCustomValidity('');
+            }
+        }
+        if (slugStatusEl) {
+            slugStatusEl.classList.remove('is-unavailable', 'is-available', 'is-checking');
+            if (isUnavailable && slugCheckMessage) {
+                slugStatusEl.textContent = '\u2717 ' + slugCheckMessage;
+                slugStatusEl.classList.add('is-unavailable');
+                slugStatusEl.hidden = false;
+            } else if (isAvailable && slugCheckMessage) {
+                slugStatusEl.textContent = '\u2713 ' + slugCheckMessage;
+                slugStatusEl.classList.add('is-available');
+                slugStatusEl.hidden = false;
+            } else if (state === 'checking') {
+                slugStatusEl.textContent = 'Checking slug availability\u2026';
+                slugStatusEl.classList.add('is-checking');
+                slugStatusEl.hidden = false;
+            } else {
+                slugStatusEl.textContent = '';
+                slugStatusEl.hidden = true;
+            }
+        }
+    }
+
+    function needsSlugVerification() {
+        if (!slugInput) return false;
+        const normalized = slugInput.value.trim().toLowerCase();
+        if (!normalized || !SLUG_PATTERN_RE.test(normalized)) return false;
+        if (slugCheckedValue === normalized && (slugCheckState === 'available' || slugCheckState === 'taken' || slugCheckState === 'reserved')) {
+            return false;
+        }
+        return true;
+    }
+
+    function checkSlugAvailabilityNow() {
+        if (!slugInput) return Promise.resolve({ available: true, state: 'idle' });
+        if (slugCheckTimer) {
+            window.clearTimeout(slugCheckTimer);
+            slugCheckTimer = null;
+        }
+        const raw = slugInput.value.trim();
+        const normalized = raw.toLowerCase();
+        if (!normalized || !SLUG_PATTERN_RE.test(normalized)) {
+            slugCheckedValue = normalized;
+            slugInFlightPromise = null;
+            slugInFlightValue = '';
+            applySlugUiState('idle', '');
+            return Promise.resolve({ available: true, state: 'idle' });
+        }
+        if (slugCheckedValue === normalized && (slugCheckState === 'available' || slugCheckState === 'taken' || slugCheckState === 'reserved')) {
+            return Promise.resolve({
+                available: slugCheckState === 'available',
+                state: slugCheckState,
+                message: slugCheckMessage
+            });
+        }
+        if (slugInFlightPromise && slugInFlightValue === normalized) {
+            return slugInFlightPromise;
+        }
+        const seq = ++slugCheckSeq;
+        slugInFlightValue = normalized;
+        applySlugUiState('checking', '');
+
+        const req = window.fetch('/setup?check_slug=' + encodeURIComponent(normalized), {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: {
+                'X-Requested-With': 'XMLHttpRequest',
+                'Accept': 'application/json'
+            }
+        }).then(function (resp) {
+            if (!resp.ok) {
+                throw new Error('HTTP ' + resp.status);
+            }
+            return resp.json();
+        }).then(function (data) {
+            const currentNorm = slugInput.value.trim().toLowerCase();
+            if (seq !== slugCheckSeq || currentNorm !== normalized) {
+                return { available: true, state: 'stale' };
+            }
+            slugInFlightPromise = null;
+            slugInFlightValue = '';
+            slugCheckedValue = normalized;
+            if (data && data.available === true) {
+                if (SLUG_PATTERN_RE.test(slugInput.value.trim())) {
+                    applySlugUiState('available', data.message || ("'" + normalized + "' is available."));
+                } else {
+                    applySlugUiState('idle', '');
+                }
+                return { available: true, state: 'available', message: slugCheckMessage };
+            }
+            const reason = (data && data.reason) ? String(data.reason) : 'taken';
+            const msg = (data && data.message) ? String(data.message) : ("'" + normalized + "' is not available. Please choose another.");
+            if (reason === 'taken' || reason === 'reserved') {
+                applySlugUiState(reason, msg);
+                return { available: false, state: reason, message: msg };
+            }
+            applySlugUiState('idle', '');
+            return { available: true, state: reason, message: msg };
+        }).catch(function () {
+            if (seq === slugCheckSeq) {
+                slugInFlightPromise = null;
+                slugInFlightValue = '';
+                applySlugUiState('error', '');
+            }
+            return { available: true, state: 'error' };
+        });
+
+        slugInFlightPromise = req;
+        return req;
+    }
+
+    function scheduleSlugAvailabilityCheck(immediate) {
+        if (!slugInput) return;
+        if (slugCheckTimer) {
+            window.clearTimeout(slugCheckTimer);
+            slugCheckTimer = null;
+        }
+        const raw = slugInput.value.trim();
+        const normalized = raw.toLowerCase();
+        if (normalized !== slugCheckedValue) {
+            if (slugCheckState !== 'idle') {
+                applySlugUiState('idle', '');
+            }
+            slugCheckedValue = '';
+        }
+        if (!normalized || !SLUG_PATTERN_RE.test(normalized)) {
+            return;
+        }
+        if (immediate) {
+            checkSlugAvailabilityNow();
+            return;
+        }
+        slugCheckTimer = window.setTimeout(function () {
+            slugCheckTimer = null;
+            checkSlugAvailabilityNow();
+        }, 200);
+    }
 
     function getSelectedElectionMode() {
         const checked = electionModeRadios.find(function (r) { return r.checked; });
@@ -259,6 +425,23 @@ document.addEventListener('DOMContentLoaded', function () {
     if (setupWizardForm) {
         setupWizardForm.addEventListener('input', clearWizardValidationError);
         setupWizardForm.addEventListener('submit', function (e) {
+            if (needsSlugVerification()) {
+                e.preventDefault();
+                checkSlugAvailabilityNow().then(function () {
+                    const asyncResult = validateAllWizardSteps();
+                    if (!asyncResult.ok) {
+                        showWizardValidationError(asyncResult.step, asyncResult.message, asyncResult.el);
+                        return;
+                    }
+                    clearWizardValidationError();
+                    if (instantiateSubmitBtn) {
+                        instantiateSubmitBtn.disabled = true;
+                        instantiateSubmitBtn.textContent = 'Creating Election Portal...';
+                    }
+                    setupWizardForm.submit();
+                });
+                return;
+            }
             const result = validateAllWizardSteps();
             if (!result.ok) {
                 e.preventDefault();
@@ -301,15 +484,23 @@ document.addEventListener('DOMContentLoaded', function () {
         btn.addEventListener('click', function () {
             const currentPanel = btn.closest('.wizard-panel');
             const curStep = currentPanel ? currentPanel.getAttribute('data-panel') : '';
-            if (curStep) {
-                const res = validatePanel(curStep);
-                if (!res.ok) {
-                    showWizardValidationError(res.step, res.message, res.el);
-                    return;
+            const nextStep = btn.getAttribute('data-next');
+            const proceed = function () {
+                if (curStep) {
+                    const res = validatePanel(curStep);
+                    if (!res.ok) {
+                        showWizardValidationError(res.step, res.message, res.el);
+                        return;
+                    }
                 }
+                clearWizardValidationError();
+                goToStep(nextStep, false);
+            };
+            if (curStep === '1' && needsSlugVerification()) {
+                checkSlugAvailabilityNow().then(proceed);
+                return;
             }
-            clearWizardValidationError();
-            goToStep(btn.getAttribute('data-next'), false);
+            proceed();
         });
     });
 
@@ -334,7 +525,13 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (slugInput) {
-        slugInput.addEventListener('input', function () { slugTouched = true; });
+        slugInput.addEventListener('input', function () {
+            slugTouched = true;
+            scheduleSlugAvailabilityCheck(false);
+        });
+        slugInput.addEventListener('blur', function () {
+            scheduleSlugAvailabilityCheck(true);
+        });
     }
     if (shortCodeInput) {
         shortCodeInput.addEventListener('input', function () { shortCodeTouched = true; });
@@ -344,6 +541,7 @@ document.addEventListener('DOMContentLoaded', function () {
             const val = orgNameInput.value.trim();
             if (!slugTouched && slugInput) {
                 slugInput.value = val.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+                scheduleSlugAvailabilityCheck(false);
             }
             if (!shortCodeTouched && shortCodeInput) {
                 const words = val.split(/\s+/).filter(Boolean);
@@ -497,9 +695,14 @@ document.addEventListener('DOMContentLoaded', function () {
             reviewSummary.appendChild(row);
         }
 
+        const slugBlocked = (slugCheckState === 'taken' || slugCheckState === 'reserved');
         appendLine('Organization:', org || 'Missing (Step 1)', { warn: !org });
         appendLine('Election Format:', modeLabel);
-        appendLine('Portal URL:', '/' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')');
+        appendLine(
+            'Portal URL:',
+            '/' + (slug || '(not set)') + '/ (Short Code: ' + (sc || 'VOTE') + ')' + (slugBlocked ? ' — Not available, choose another slug in Step 1' : ''),
+            { warn: !slug || slugBlocked }
+        );
         appendLine('Polls Opening:', pollsOpenVal ? pollsOpenVal.replace('T', ' ') : '(default)');
         appendLine(
             'Returning Officer PIN:',
@@ -560,4 +763,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     updateBrandPreview();
+    if (slugInput && slugInput.value.trim() !== '') {
+        scheduleSlugAvailabilityCheck(true);
+    }
 });

@@ -2299,6 +2299,56 @@ try {
         assert_ok($afterMaint['status'] === 200, 'R6-C1: Portal recovers to 200 immediately after maintenance marker is cleared');
     });
 
+    // 22. Authenticated /setup?check_slug=<slug> JSON availability endpoint & unauthenticated 401 gate
+    http_test('Setup slug availability endpoint enforces auth and flags taken/reserved/available slugs', function () use ($baseUrl, $adminPass) {
+        $unauth = [];
+        $unauthResp = http_req('GET', "{$baseUrl}/setup?check_slug=agaa-v010-http", [], $unauth);
+        $unauthJson = json_decode($unauthResp['body'], true);
+        assert_ok(
+            $unauthResp['status'] === 401 && is_array($unauthJson) && !empty($unauthJson['error']) && !array_key_exists('available', $unauthJson),
+            'Unauthenticated /setup?check_slug is rejected with 401 JSON (no tenant enumeration)'
+        );
+
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        $sLogin = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        assert_ok($sLogin['status'] === 303 && $sLogin['location'] === '/admin', 'Super-Admin signed in for slug check');
+
+        // Existing tenant from HTTP 16 (agaa-v010-http) must be flagged as taken
+        $takenResp = http_req('GET', "{$baseUrl}/setup?check_slug=agaa-v010-http", [], $adminC);
+        $takenJson = json_decode($takenResp['body'], true);
+        assert_ok(
+            $takenResp['status'] === 200
+            && is_array($takenJson)
+            && $takenJson['available'] === false
+            && ($takenJson['reason'] ?? '') === 'taken'
+            && stripos((string)($takenJson['message'] ?? ''), 'not available') !== false
+            && stripos((string)($takenJson['message'] ?? ''), 'choose another') !== false,
+            'Existing tenant slug returns available=false, reason=taken with choose-another guidance'
+        );
+
+        // Reserved slug must be flagged as reserved
+        $resResp = http_req('GET', "{$baseUrl}/setup?check_slug=demo", [], $adminC);
+        $resJson = json_decode($resResp['body'], true);
+        assert_ok(
+            $resResp['status'] === 200 && is_array($resJson) && $resJson['available'] === false && ($resJson['reason'] ?? '') === 'reserved',
+            'Reserved slug demo returns available=false, reason=reserved'
+        );
+
+        // Fresh unused slug must be available
+        $availResp = http_req('GET', "{$baseUrl}/setup?check_slug=agaa-brand-new-2027", [], $adminC);
+        $availJson = json_decode($availResp['body'], true);
+        assert_ok(
+            $availResp['status'] === 200 && is_array($availJson) && $availJson['available'] === true && ($availJson['reason'] ?? '') === 'available',
+            'Unused slug returns available=true, reason=available'
+        );
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

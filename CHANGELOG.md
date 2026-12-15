@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.2] - 2026-12-15
+
+### Added
+- **Live Organization URL Slug Availability Check in `/setup`** (#171):
+  - Added `TenantManager::checkSlugAvailability()` (`src/TenantManager.php`) and authenticated `GET /setup?check_slug=<slug>` JSON endpoint (`src/Pages/setup.php`, returning HTTP `401` when unauthenticated to prevent tenant enumeration) that validates format, reserved system slugs, and existing/in-progress tenant directories.
+  - Upgraded the Step 1 URL Slug control in `/setup` to a composite host-prefix + slug input group (`assets/css/style.css`, `src/Pages/setup.php`) that highlights the slug portion in red (`#dc2626` border, `#fef2f2` fill, `#b91c1c` text) with an inline unavailability notice (`not available — please choose another`) whenever a chosen or auto-generated slug already exists or is reserved.
+  - Wired real-time debounced and pre-navigation/pre-submit availability checks in `assets/js/setup.js` so unavailable slugs block advancing from Step 1 and form submission until changed, and flag in red on the Step 4 review summary.
+  - Added regression coverage in `tests/test_voting.php` (Test 30), `tests/test_http_security.php` (HTTP 22), and `tests/test_browsers.py` (`E2E 4i`).
+
 ## [0.10.1] - 2026-12-11
 
 ### Security & Integrity Hardening (Codex 7-Round Adversarial Verification — #72, #73–#168)

@@ -172,7 +172,7 @@ class TenantManager {
         return self::withTenantLock($slug, static function () use ($slug): string {
             $dir = self::tenantDir($slug);
             if (is_file($dir . '/config.json') || is_dir($dir)) {
-                throw new InvalidArgumentException("An election instance with slug '{$slug}' already exists.");
+                throw new InvalidArgumentException("An election instance with slug '{$slug}' already exists and is not available. Please choose another slug.");
             }
             if (!is_dir(EE_TENANTS_DIR)) {
                 @mkdir(EE_TENANTS_DIR, 0755, true);
@@ -222,6 +222,54 @@ class TenantManager {
             return false;
         }
         return is_file(self::tenantDir($slug) . '/config.json');
+    }
+
+    /**
+     * Evaluate whether a candidate organization URL slug is valid and available for creation.
+     *
+     * @return array{slug: string, available: bool, reason: string, message: string}
+     */
+    public static function checkSlugAvailability(string $rawSlug): array {
+        $slug = strtolower(trim($rawSlug));
+        if ($slug === '') {
+            return [
+                'slug'      => '',
+                'available' => false,
+                'reason'    => 'empty',
+                'message'   => 'Enter a URL slug (3–50 lowercase letters, numbers, or hyphens).',
+            ];
+        }
+        if (in_array($slug, TenantConfig::RESERVED_SLUGS, true)) {
+            return [
+                'slug'      => $slug,
+                'available' => false,
+                'reason'    => 'reserved',
+                'message'   => "'{$slug}' is a reserved system path and is not available. Please choose another.",
+            ];
+        }
+        if (!TenantConfig::isValidSlug($slug, false)) {
+            return [
+                'slug'      => $slug,
+                'available' => false,
+                'reason'    => 'invalid_format',
+                'message'   => 'Use 3–50 lowercase letters, numbers, or hyphens (e.g. agaa-2027).',
+            ];
+        }
+        $dir = self::tenantDir($slug);
+        if (is_file($dir . '/config.json') || is_dir($dir)) {
+            return [
+                'slug'      => $slug,
+                'available' => false,
+                'reason'    => 'taken',
+                'message'   => "'{$slug}' already exists and is not available. Please choose another.",
+            ];
+        }
+        return [
+            'slug'      => $slug,
+            'available' => true,
+            'reason'    => 'available',
+            'message'   => "'{$slug}' is available.",
+        ];
     }
 
     public static function loadDemo(string $baseUrlPath = ''): TenantConfig {

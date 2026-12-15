@@ -2607,6 +2607,40 @@ PHP;
         assert_true(!is_dir($purgedDirPath), 'R6-A4: Purged tenant directory is NOT recreated by stale DB connection attempt');
     });
 
+    // 30. Organization setup slug availability check (empty, reserved, invalid, taken, case-insensitive, released)
+    test_case('Slug availability check flags existing and reserved slugs cleanly', function () {
+        $empty = TenantManager::checkSlugAvailability('   ');
+        assert_true($empty['available'] === false && $empty['reason'] === 'empty', 'Empty slug rejected');
+
+        $reserved = TenantManager::checkSlugAvailability('demo');
+        assert_true($reserved['available'] === false && $reserved['reason'] === 'reserved', 'Reserved slug demo rejected');
+        assert_true(stripos($reserved['message'], 'not available') !== false, 'Reserved slug message flags unavailability');
+
+        $badFmt = TenantManager::checkSlugAvailability('../etc');
+        assert_true($badFmt['available'] === false && $badFmt['reason'] === 'invalid_format', 'Path traversal rejected as invalid format');
+
+        $avail = TenantManager::checkSlugAvailability('agaa');
+        assert_true($avail['available'] === true && $avail['reason'] === 'available', 'Unused slug agaa reported available');
+
+        TenantManager::reserveNewTenantSlug('agaa');
+        try {
+            $taken = TenantManager::checkSlugAvailability('agaa');
+            assert_true($taken['available'] === false && $taken['reason'] === 'taken', 'Reserved/existing slug agaa reported taken');
+            assert_true(
+                stripos($taken['message'], 'not available') !== false && stripos($taken['message'], 'choose another') !== false,
+                'Taken slug message instructs user to choose another'
+            );
+
+            $takenUpper = TenantManager::checkSlugAvailability('  AGAA  ');
+            assert_true($takenUpper['available'] === false && $takenUpper['reason'] === 'taken' && $takenUpper['slug'] === 'agaa', 'Case-insensitive taken check catches AGAA');
+        } finally {
+            TenantManager::releaseFailedTenantReservation('agaa');
+        }
+
+        $availAfter = TenantManager::checkSlugAvailability('agaa');
+        assert_true($availAfter['available'] === true && $availAfter['reason'] === 'available', 'Released slug becomes available again');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

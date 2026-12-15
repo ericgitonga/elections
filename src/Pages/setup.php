@@ -204,6 +204,25 @@ if ($isAuthenticated && !$isSuperAdmin && $currentUserId !== null) {
 }
 
 $setupCsrf = ee_csrf_token('__platform__', 'setup_csrf');
+
+// Authenticated JSON Slug Availability Endpoint (GET /setup?check_slug=<slug>)
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && array_key_exists('check_slug', $_GET)) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    if (!$isAuthenticated) {
+        http_response_code(401);
+        echo json_encode(['error' => 'Authentication required.'], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+    $rawCheckSlug = is_string($_GET['check_slug']) ? $_GET['check_slug'] : '';
+    if (strlen($rawCheckSlug) > 120) {
+        $rawCheckSlug = substr($rawCheckSlug, 0, 120);
+    }
+    http_response_code(200);
+    echo json_encode(TenantManager::checkSlugAvailability($rawCheckSlug), JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
 ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err');
@@ -1156,8 +1175,13 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <input id="org-name" name="org_name" type="text" required placeholder="e.g. Alliance Girls Alumni Association">
                     </div>
                     <div class="form-field">
-                        <label for="tenant-slug">URL Slug * (elections.ericgitonga.com/&lt;slug&gt;)</label>
-                        <input id="tenant-slug" name="tenant_slug" type="text" required pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]" placeholder="e.g. agaa-2027">
+                        <?php $slugPreviewHost = preg_replace('#^https?://#i', '', rtrim($portalOrigin, '/')) ?: 'elections.ericgitonga.com'; ?>
+                        <label for="tenant-slug">URL Slug *</label>
+                        <div class="slug-input-group" id="tenant-slug-group">
+                            <span class="slug-url-prefix" aria-hidden="true"><?= htmlspecialchars($slugPreviewHost) ?>/</span>
+                            <input id="tenant-slug" name="tenant_slug" type="text" required pattern="[a-z0-9][a-z0-9-]{1,48}[a-z0-9]" placeholder="e.g. agaa-2027" autocomplete="off" spellcheck="false" aria-describedby="tenant-slug-status">
+                        </div>
+                        <div id="tenant-slug-status" class="form-help slug-status" role="status" aria-live="polite" hidden></div>
                     </div>
                     <div class="form-field">
                         <label for="short-code">Token / Receipt Short Code *</label>

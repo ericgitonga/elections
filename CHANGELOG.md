@@ -2,6 +2,16 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.5] - 2026-12-15
+
+### Added
+- **Per-Position Abstain Checkbox with Mutual-Exclusion Grey-Out & Incomplete Ballot Submit Warning (`src/Pages/voter_portal.php`, `assets/js/vote.js`, `assets/css/style.css`, `src/VoteEngine.php`, `src/Pages/submit_ballot.php`)**:
+  - Added an explicit **Abstain** checkbox card below every contested position on the voting portal (official primary, practice/simulation, and tie-break run-off ballots).
+  - Enforced two-way mutual exclusion in `assets/js/vote.js` and `assets/css/style.css`: checking **Abstain** greys out and disables all candidate cards for that position; selecting any candidate greys out and disables the **Abstain** box for that position; unchecking re-enables the alternate choice cleanly.
+  - Kept the submit button (`#cast-vote-btn`) clickable at all times and added a clear inline warning banner (`#ballot-validation-warning`) plus red highlighting on incomplete position sections whenever a voter tries to submit with required boxes still unclicked, smoothly scrolling to the first incomplete position.
+  - Added backend per-position `abstain[<position_id>]` and `runoff_abstain` support in `VoteEngine` and `submit_ballot.php`, rejecting any conflicting candidate+abstain payload for the same position while recording explicit abstentions cleanly in turnout and on the voter's private confirmation receipt.
+  - Added regression coverage in `tests/test_voting.php` (Test 33), `tests/test_http_security.php` (HTTP 24), and `tests/test_browsers.py` (`E2E 1b`).
+
 ## [0.10.4] - 2026-12-15
 
 ### Added

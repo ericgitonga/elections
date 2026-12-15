@@ -155,13 +155,14 @@ try {
             $redirectWithError('Your run-off ballot form is missing a valid round reference. Please refresh the portal and try again.', $usedStatelessFallback);
         }
         $expectedRoundId = $postedRoundId;
-        $rawRunoff = $_POST['runoff_candidates'] ?? ($_POST['candidates'] ?? null);
+        $runoffAbstain = !empty($_POST['runoff_abstain']);
+        $rawRunoff = $_POST['runoff_candidates'] ?? ($_POST['candidates'] ?? ($runoffAbstain ? [] : null));
         if (!is_array($rawRunoff)) {
             $redirectWithError('Invalid run-off ballot submission format.', $usedStatelessFallback);
         }
         $receipt = $tokenHashOnly !== ''
-            ? $engine->castRunoffBallotForHash($tokenHashOnly, $rawRunoff, $expectedRoundId)
-            : $engine->castRunoffBallot($token, $rawRunoff, $expectedRoundId);
+            ? $engine->castRunoffBallotForHash($tokenHashOnly, $rawRunoff, $expectedRoundId, $runoffAbstain)
+            : $engine->castRunoffBallot($token, $rawRunoff, $expectedRoundId, $runoffAbstain);
     } else {
         if ($activeRunoff !== null) {
             $redirectWithError('A tie-break run-off round is currently open; your primary ballot form is no longer active. Please refresh the portal.', $usedStatelessFallback);
@@ -180,10 +181,11 @@ try {
             // Allow empty array (all-abstention ballot) when form legitimately submitted with zero boxes checked
             $selectionsInput = [];
         }
+        $abstainInput = (isset($_POST['abstain']) && is_array($_POST['abstain'])) ? $_POST['abstain'] : [];
         // Practice portal strictly routes through castBallot(..., true) — NEVER castBallotForHash()
         $receipt = (!$isPractice && $tokenHashOnly !== '')
-            ? $engine->castBallotForHash($tokenHashOnly, $selectionsInput)
-            : $engine->castBallot($token, $selectionsInput, $isPractice);
+            ? $engine->castBallotForHash($tokenHashOnly, $selectionsInput, null, $abstainInput)
+            : $engine->castBallot($token, $selectionsInput, $isPractice, null, $abstainInput);
     }
 
     // Isolate practice vs official receipt session authorization keys

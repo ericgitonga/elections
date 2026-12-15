@@ -1674,6 +1674,90 @@ body {
     border-color: #86efac;
     color: var(--success);
 }
+.position-counter-badge.is-incomplete {
+    background: #fef2f2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+}
+.position-section.position-incomplete {
+    border: 2px solid #dc2626;
+    border-radius: var(--radius-md);
+    padding: 1rem;
+    background: #fffafa;
+}
+
+/* Per-Position Abstain Option & Mutual Exclusion Grey-Out */
+.abstain-option-wrap {
+    margin-top: 0.75rem;
+}
+.abstain-card {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    padding: 0.72rem 1.1rem;
+    background: #f8fafc;
+    border: 1.5px dashed #94a3b8;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: all 0.2s ease;
+    user-select: none;
+}
+.abstain-card:hover:not(.disabled) {
+    border-color: var(--brand-primary);
+    background: #f1f5f9;
+}
+.abstain-card.selected {
+    border-style: solid;
+    border-color: #475569;
+    background: #f1f5f9;
+    box-shadow: 0 0 0 1px #475569;
+}
+.abstain-card.selected .selection-indicator {
+    background: #475569;
+    border-color: #475569;
+    color: #ffffff;
+}
+.abstain-card.disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    background: #f8fafc;
+    filter: grayscale(0.75);
+}
+.candidate-card.disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    background: #f8fafc;
+    filter: grayscale(0.75);
+}
+.abstain-checkbox {
+    width: 22px;
+    height: 22px;
+    accent-color: #475569;
+    cursor: pointer;
+    margin: 0;
+    flex-shrink: 0;
+}
+.abstain-card.disabled .abstain-checkbox {
+    cursor: not-allowed;
+}
+.abstain-card-body {
+    flex: 1;
+}
+.abstain-card-title {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: #334155;
+}
+.abstain-card-desc {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    margin-top: 0.1rem;
+}
+.ballot-validation-warning {
+    margin-top: 1.25rem;
+    text-align: left;
+    line-height: 1.55;
+}
 
 /* Setup Wizard Layout */
 .wizard-steps-nav {

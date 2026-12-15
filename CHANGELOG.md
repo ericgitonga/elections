@@ -2,6 +2,13 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.6] - 2026-12-15
+
+### Added
+- **Assistant Secretary & Assistant Treasurer in Standard Slate Preset (`assets/js/setup.js`)**:
+  - Expanded the `/setup` Step 3 **Load Standard Slate (Chair -> Exec Comm)** preset to include **Assistant Secretary** (`Deputizes for the Secretary`, 1 seat) immediately after Secretary and **Assistant Treasurer** (`Deputizes for the Treasurer`, 1 seat) immediately after Treasurer.
+  - Added Playwright E2E regression coverage in `tests/test_browsers.py` verifying all 7 positions, descriptions, and seat counts in ballot order.
+
 ## [0.10.5] - 2026-12-15
 
 ### Added

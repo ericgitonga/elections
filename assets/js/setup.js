@@ -602,7 +602,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
                 { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
                 { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
+                { title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
                 { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
+                { title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
                 { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
             ];
             positionsContainer.innerHTML = '';

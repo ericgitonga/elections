@@ -647,6 +647,29 @@ def main() -> int:
             slug_page.click("button.wizard-next-btn[data-next='2']")
             slug_page.wait_for_selector(".wizard-panel[data-panel='2'].active", timeout=5000)
 
+            # Verify Step 3 Load Standard Slate preset populates all 7 offices in order
+            slug_page.click("button.wizard-step-tab[data-step='3']")
+            slug_page.wait_for_selector(".wizard-panel[data-panel='3'].active", timeout=5000)
+            slug_page.click("#load-exec-slate-btn")
+            slate_rows = slug_page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('#positions-builder-container .builder-position-card')).map(card => ({
+                    title: card.querySelector('input[name$="[title]"]')?.value || '',
+                    desc: card.querySelector('input[name$="[description]"]')?.value || '',
+                    seats: card.querySelector('input[name$="[seats]"]')?.value || '',
+                    max: card.querySelector('input[name$="[max]"]')?.value || ''
+                }));
+            }""")
+            expected_slate = [
+                {"title": "Chairperson", "desc": "Presides over all society and committee meetings", "seats": "1", "max": "1"},
+                {"title": "Vice Chairperson", "desc": "Deputizes for the Chairperson", "seats": "1", "max": "1"},
+                {"title": "Secretary", "desc": "Maintains society records, minutes, and correspondence", "seats": "1", "max": "1"},
+                {"title": "Assistant Secretary", "desc": "Deputizes for the Secretary", "seats": "1", "max": "1"},
+                {"title": "Treasurer", "desc": "Oversees financial stewardship and audited accounts", "seats": "1", "max": "1"},
+                {"title": "Assistant Treasurer", "desc": "Deputizes for the Treasurer", "seats": "1", "max": "1"},
+                {"title": "Executive Committee", "desc": "General Executive Committee members", "seats": "3", "max": "3"},
+            ]
+            assert slate_rows == expected_slate, f"Unexpected Standard Slate preset: {slate_rows}"
+
             slug_ctx.close()
             print("PASSED")
 

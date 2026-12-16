@@ -40,14 +40,121 @@ class VoteEngine {
     }
 
     /**
-     * Resolve client IP strictly from server-authenticated REMOTE_ADDR.
+     * Normalize an IP address and unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:104.21.66.51 -> 104.21.66.51).
+     */
+    public static function normalizeIp(string $ip): string {
+        $ip = trim($ip);
+        if ($ip === '') {
+            return '';
+        }
+        $bin = @inet_pton($ip);
+        if ($bin === false) {
+            return '';
+        }
+        if (strlen($bin) === 16 && substr($bin, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff") {
+            $v4 = @inet_ntop(substr($bin, 12));
+            return $v4 !== false ? $v4 : '';
+        }
+        $norm = @inet_ntop($bin);
+        return $norm !== false ? $norm : '';
+    }
+
+    /**
+     * Check whether an IP falls within an IPv4 or IPv6 CIDR range.
+     */
+    public static function ipInCidr(string $ip, string $cidr): bool {
+        $normIp = self::normalizeIp($ip);
+        if ($normIp === '' || !str_contains($cidr, '/')) {
+            return false;
+        }
+        [$subnet, $prefixStr] = explode('/', trim($cidr), 2);
+        if ($prefixStr === '' || !ctype_digit($prefixStr)) {
+            return false;
+        }
+        $normSubnet = self::normalizeIp($subnet);
+        if ($normSubnet === '') {
+            return false;
+        }
+        $ipBin = @inet_pton($normIp);
+        $subnetBin = @inet_pton($normSubnet);
+        if ($ipBin === false || $subnetBin === false || strlen($ipBin) !== strlen($subnetBin)) {
+            return false;
+        }
+        $maxBits = strlen($ipBin) * 8;
+        $prefix = (int)$prefixStr;
+        if ($prefix < 0 || $prefix > $maxBits) {
+            return false;
+        }
+        $fullBytes = intdiv($prefix, 8);
+        $remBits = $prefix % 8;
+        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($subnetBin, 0, $fullBytes)) {
+            return false;
+        }
+        if ($remBits > 0) {
+            $mask = (0xFF << (8 - $remBits)) & 0xFF;
+            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($subnetBin[$fullBytes]) & $mask)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Check whether the direct peer IP belongs to Cloudflare's published proxy CIDRs
+     * (https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6, #180).
+     */
+    public static function isTrustedCloudflareProxy(string $ip): bool {
+        static $cfCidrs = [
+            // Cloudflare IPv4
+            '173.245.48.0/20',
+            '103.21.244.0/22',
+            '103.22.200.0/22',
+            '103.31.4.0/22',
+            '141.101.64.0/18',
+            '108.162.192.0/18',
+            '190.93.240.0/20',
+            '188.114.96.0/20',
+            '197.234.240.0/22',
+            '198.41.128.0/17',
+            '162.158.0.0/15',
+            '104.16.0.0/13',
+            '104.24.0.0/14',
+            '172.64.0.0/13',
+            '131.0.72.0/22',
+            // Cloudflare IPv6
+            '2400:cb00::/32',
+            '2606:4700::/32',
+            '2803:f800::/32',
+            '2405:b500::/32',
+            '2405:8100::/32',
+            '2a06:98c0::/29',
+            '2c0f:f248::/32',
+        ];
+        foreach ($cfCidrs as $cidr) {
+            if (self::ipInCidr($ip, $cidr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolve client IP from server-authenticated REMOTE_ADDR, trusting HTTP_CF_CONNECTING_IP
+     * strictly when REMOTE_ADDR belongs to Cloudflare's published proxy CIDRs (#180).
      */
     public static function getTrustedClientIp(): string {
-        $remote = $_SERVER['REMOTE_ADDR'] ?? '';
-        if (is_string($remote) && filter_var($remote, FILTER_VALIDATE_IP)) {
-            return $remote;
+        $remoteRaw = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        $remote = self::normalizeIp($remoteRaw);
+        if ($remote === '' || filter_var($remote, FILTER_VALIDATE_IP) === false) {
+            return '127.0.0.1';
         }
-        return '127.0.0.1';
+        if (self::isTrustedCloudflareProxy($remote)) {
+            $cfIp = self::normalizeIp((string)($_SERVER['HTTP_CF_CONNECTING_IP'] ?? ''));
+            if ($cfIp !== '' && filter_var($cfIp, FILTER_VALIDATE_IP) !== false) {
+                return $cfIp;
+            }
+        }
+        return $remote;
     }
 
     /**

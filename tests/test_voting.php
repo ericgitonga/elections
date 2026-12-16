@@ -2775,6 +2775,57 @@ PHP;
         assert_true(!empty($dryAbstain['is_test']) && $dryAbstain['selections_count'] === 0, 'Dry-run abstain ballot succeeds');
     });
 
+    // 34. Spoof-proof Cloudflare real-IP resolution (#180)
+    test_case('VoteEngine::getTrustedClientIp trusts CF-Connecting-IP strictly from published Cloudflare CIDRs (#180)', function () {
+        $origRemote = $_SERVER['REMOTE_ADDR'] ?? null;
+        $origCf = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? null;
+        try {
+            // 1. Direct untrusted peer attempting to spoof CF-Connecting-IP -> header ignored
+            $_SERVER['REMOTE_ADDR'] = '41.90.42.10';
+            $_SERVER['HTTP_CF_CONNECTING_IP'] = '198.51.100.99';
+            assert_true(!VoteEngine::isTrustedCloudflareProxy('41.90.42.10'), 'Ordinary ISP IP is not a Cloudflare proxy');
+            assert_eq('41.90.42.10', VoteEngine::getTrustedClientIp(), 'Spoofed CF-Connecting-IP from untrusted peer is ignored');
+
+            // 2. Trusted Cloudflare IPv4 proxy -> returns real visitor IP
+            $_SERVER['REMOTE_ADDR'] = '104.21.66.51';
+            $_SERVER['HTTP_CF_CONNECTING_IP'] = '102.215.32.7';
+            assert_true(VoteEngine::isTrustedCloudflareProxy('104.21.66.51'), 'Cloudflare IPv4 CIDR is trusted');
+            assert_eq('102.215.32.7', VoteEngine::getTrustedClientIp(), 'Trusted Cloudflare IPv4 proxy resolves CF-Connecting-IP');
+
+            // 3. Trusted Cloudflare IPv6 proxy -> returns real visitor IPv6
+            $_SERVER['REMOTE_ADDR'] = '2606:4700:3030::6815:4233';
+            $_SERVER['HTTP_CF_CONNECTING_IP'] = '2c0f:fe38:2201::42';
+            assert_true(VoteEngine::isTrustedCloudflareProxy('2606:4700:3030::6815:4233'), 'Cloudflare IPv6 CIDR is trusted');
+            assert_eq('2c0f:fe38:2201::42', VoteEngine::getTrustedClientIp(), 'Trusted Cloudflare IPv6 proxy resolves CF-Connecting-IP');
+
+            // 4. Dual-stack IPv4-mapped IPv6 Cloudflare peer -> unwraps and resolves real IP
+            $_SERVER['REMOTE_ADDR'] = '::ffff:172.67.156.250';
+            $_SERVER['HTTP_CF_CONNECTING_IP'] = '::ffff:197.232.10.22';
+            assert_true(VoteEngine::isTrustedCloudflareProxy('::ffff:172.67.156.250'), 'IPv4-mapped IPv6 Cloudflare peer is trusted');
+            assert_eq('197.232.10.22', VoteEngine::getTrustedClientIp(), 'IPv4-mapped IPv6 peer and header unwrap cleanly');
+
+            // 5. Trusted Cloudflare proxy with invalid/empty CF-Connecting-IP -> falls back safely to normalized peer IP
+            $_SERVER['REMOTE_ADDR'] = '172.67.156.250';
+            $_SERVER['HTTP_CF_CONNECTING_IP'] = 'not-an-ip; DROP TABLE votes';
+            assert_eq('172.67.156.250', VoteEngine::getTrustedClientIp(), 'Malformed CF-Connecting-IP falls back to REMOTE_ADDR');
+
+            // 6. Missing REMOTE_ADDR -> defaults to 127.0.0.1
+            unset($_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_CF_CONNECTING_IP']);
+            assert_eq('127.0.0.1', VoteEngine::getTrustedClientIp(), 'Missing REMOTE_ADDR defaults to 127.0.0.1');
+        } finally {
+            if ($origRemote === null) {
+                unset($_SERVER['REMOTE_ADDR']);
+            } else {
+                $_SERVER['REMOTE_ADDR'] = $origRemote;
+            }
+            if ($origCf === null) {
+                unset($_SERVER['HTTP_CF_CONNECTING_IP']);
+            } else {
+                $_SERVER['HTTP_CF_CONNECTING_IP'] = $origCf;
+            }
+        }
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

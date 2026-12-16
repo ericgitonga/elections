@@ -37,7 +37,7 @@ if (ee_session_get('__platform__', 'setup_authenticated', false)) {
     $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
     $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
     if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
-        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        ee_clear_platform_session();
         $authError = 'Your session expired due to inactivity. Please sign in again.';
     } else {
         ee_session_set('__platform__', 'setup_last_activity', $now);
@@ -70,6 +70,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
                 $authError = sprintf('Too many failed sign-in attempts. Locked for %d minute(s).', max(1, (int)ceil($remainingLockout / 60)));
             } elseif (ee_verify_platform_admin((string)$_POST['platform_password'])) {
                 VoteEngine::clearPlatformAuthFailures('setup_login', $clientIp);
+                ee_clear_platform_session();
                 if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                     session_regenerate_id(true);
                 }
@@ -407,7 +408,7 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
     $redirectHash = '';
     try {
         if ($act === 'logout') {
-            ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf', 'last_dispatch_rows', 'last_dispatch_slug', 'last_created_tenant');
+            ee_clear_platform_session();
             if (php_sapi_name() !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
                 session_regenerate_id(true);
             }
@@ -416,8 +417,12 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
         } elseif ($act === 'purge_tenant') {
             $redirectHash = '#organizations';
             $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
-            if (!TenantManager::purgeTenant($slug)) {
-                throw new \RuntimeException("Organization '{$slug}' could not be found or purged.");
+            $expectedInstanceId = trim((string)($_POST['expected_instance_id'] ?? ''));
+            if ($expectedInstanceId === '') {
+                throw new \RuntimeException("Missing instance verification token for '{$slug}'. Please refresh the dashboard and try again.");
+            }
+            if (!TenantManager::purgeTenant($slug, $expectedInstanceId)) {
+                throw new \RuntimeException("Organization '{$slug}' could not be found, has changed, or could not be purged.");
             }
             $cachedCreated = ee_session_get('__platform__', 'last_created_tenant', null);
             if (is_array($cachedCreated) && strtolower((string)($cachedCreated['slug'] ?? '')) === $slug) {
@@ -999,6 +1004,7 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
                                             <input type="hidden" name="admin_action" value="purge_tenant">
                                             <input type="hidden" name="slug" value="<?= htmlspecialchars($slugSafe) ?>">
+                                            <input type="hidden" name="expected_instance_id" value="<?= htmlspecialchars((string)($t['instanceId'] ?? '')) ?>">
                                             <button type="submit" class="btn btn-secondary admin-btn-xs" style="color:#b91c1c;border-color:#fca5a5;">Purge</button>
                                         </form>
                                     </div>

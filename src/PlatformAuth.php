@@ -338,10 +338,11 @@ class PlatformAuth {
         while ($offset < $len && ($foundStream = self::findNextPdfStreamKeyword($bytes, $offset)) !== null) {
             [$streamKeywordPos, $streamStart] = $foundStream;
 
-            // Locate the enclosing indirect object header `N M obj` preceding `stream` and lex its top-level dictionary
+            // Locate the enclosing indirect object header `N M obj` preceding `stream` (stripping `%` comments)
             $winStart = max(0, $streamKeywordPos - 65536);
             $window = substr($bytes, $winStart, $streamKeywordPos - $winStart);
-            if (!preg_match_all('/(?<![0-9A-Za-z_])\d+\s+\d+\s+obj(?![0-9A-Za-z_])/s', $window, $objMatches, PREG_OFFSET_CAPTURE) || empty($objMatches[0])) {
+            $windowNoComments = self::stripPdfCommentsPreservingOffsets($window);
+            if (!preg_match_all('/(?<![0-9A-Za-z_])\d+\s+\d+\s+obj(?![0-9A-Za-z_])/s', $windowNoComments, $objMatches, PREG_OFFSET_CAPTURE) || empty($objMatches[0])) {
                 throw new InvalidArgumentException('PDF contains a stream outside a valid indirect object.');
             }
             $lastObj = end($objMatches[0]);
@@ -617,7 +618,7 @@ class PlatformAuth {
                 $prevOk = ($i === 0);
                 if (!$prevOk) {
                     $pb = $bytes[$i - 1];
-                    $prevOk = !ctype_alnum($pb) && $pb !== '_';
+                    $prevOk = !ctype_alnum($pb) && $pb !== '_' && $pb !== '/';
                 }
                 if ($prevOk) {
                     $after = $bytes[$i + 6];
@@ -632,6 +633,56 @@ class PlatformAuth {
             $i++;
         }
         return null;
+    }
+
+    /**
+     * Replace PDF `%...` comments (outside literal/hex strings) with spaces of identical byte length
+     * so regex offsets remain exact while commented `N M obj` tokens cannot spoof indirect object headers.
+     */
+    private static function stripPdfCommentsPreservingOffsets(string $chunk): string {
+        $len = strlen($chunk);
+        $out = $chunk;
+        $i = 0;
+        while ($i < $len) {
+            $ch = $chunk[$i];
+            if ($ch === '%') {
+                $nl = strcspn($chunk, "\r\n", $i);
+                for ($k = 0; $k < $nl; $k++) {
+                    $out[$i + $k] = ' ';
+                }
+                $i += $nl;
+                continue;
+            }
+            if ($ch === '(') {
+                $depth = 1;
+                $i++;
+                while ($i < $len && $depth > 0) {
+                    $c = $chunk[$i];
+                    if ($c === '\\') {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($c === '(') {
+                        $depth++;
+                    } elseif ($c === ')') {
+                        $depth--;
+                    }
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '<') {
+                if (($i + 1) < $len && $chunk[$i + 1] === '<') {
+                    $i += 2;
+                } else {
+                    $close = strpos($chunk, '>', $i + 1);
+                    $i = ($close === false) ? ($i + 1) : ($close + 1);
+                }
+                continue;
+            }
+            $i++;
+        }
+        return $out;
     }
 
     // ---- Proof-of-Payment Submission & Verification ----

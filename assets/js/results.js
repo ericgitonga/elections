@@ -82,14 +82,27 @@ document.addEventListener('DOMContentLoaded', function () {
 
         var earlyForm = rowEl.querySelector('.roster-early-form');
         if (earlyForm && typeof voter.early_vote_allowed === 'boolean') {
-            var allowInput = earlyForm.querySelector('input[name="allow"]');
-            var earlyBtn = earlyForm.querySelector('.roster-early-btn');
-            if (allowInput) {
-                allowInput.value = voter.early_vote_allowed ? '0' : '1';
-            }
-            if (earlyBtn) {
-                earlyBtn.textContent = voter.early_vote_allowed ? 'Revoke Early' : 'Allow Early';
-                earlyBtn.classList.toggle('is-early-allowed', voter.early_vote_allowed);
+            var earlyVotingEnabled = earlyForm.getAttribute('data-allow-early-voting') !== '0';
+            if (!voter.early_vote_allowed && !earlyVotingEnabled) {
+                // Early voting is disabled for this org: remove the grant button once revoked (#169 R7-B7)
+                var cell = earlyForm.parentNode;
+                if (cell) {
+                    earlyForm.remove();
+                    var naSpan = document.createElement('span');
+                    naSpan.className = 'roster-early-na';
+                    naSpan.textContent = '\u2014';
+                    cell.appendChild(naSpan);
+                }
+            } else {
+                var allowInput = earlyForm.querySelector('input[name="allow"]');
+                var earlyBtn = earlyForm.querySelector('.roster-early-btn');
+                if (allowInput) {
+                    allowInput.value = voter.early_vote_allowed ? '0' : '1';
+                }
+                if (earlyBtn) {
+                    earlyBtn.textContent = voter.early_vote_allowed ? 'Revoke Early' : 'Allow Early';
+                    earlyBtn.classList.toggle('is-early-allowed', voter.early_vote_allowed);
+                }
             }
         }
     }
@@ -351,7 +364,46 @@ document.addEventListener('DOMContentLoaded', function () {
         return row;
     }
 
+    var roStandardSlate = [
+        { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
+        { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
+        { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
+        { title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
+        { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
+        { title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
+        { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
+    ];
+
+    function refreshRoPresetSelects() {
+        if (!posContainer) return;
+        var usedTitles = {};
+        posContainer.querySelectorAll('input[name$="[title]"]').forEach(function (inp) {
+            var val = String(inp.value || '').trim().toLowerCase();
+            if (val) usedTitles[val] = (usedTitles[val] || 0) + 1;
+        });
+        posContainer.querySelectorAll('.slate-preset-select').forEach(function (sel) {
+            var ownCard = sel.closest('.ro-pos-card');
+            var ownTitleInp = ownCard ? ownCard.querySelector('input[name$="[title]"]') : null;
+            var ownTitle = ownTitleInp ? String(ownTitleInp.value || '').trim().toLowerCase() : '';
+            Array.from(sel.options).forEach(function (opt) {
+                if (!opt.value) return;
+                var idx = parseInt(opt.value, 10);
+                var spec = roStandardSlate[idx];
+                if (!spec) return;
+                var norm = spec.title.toLowerCase();
+                var takenElsewhere = !!usedTitles[norm] && (norm !== ownTitle || usedTitles[norm] > 1);
+                opt.disabled = takenElsewhere;
+                opt.textContent = spec.title + ' — ' + spec.desc + (takenElsewhere ? ' (already added)' : '');
+            });
+        });
+    }
+
     if (posContainer) {
+        posContainer.addEventListener('input', function (e) {
+            if (e.target && e.target.name && e.target.name.endsWith('[title]')) {
+                refreshRoPresetSelects();
+            }
+        });
         posContainer.addEventListener('click', function (e) {
             var addCandBtn = e.target.closest('.ro-add-cand-btn');
             if (addCandBtn) {
@@ -384,6 +436,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 var card = remPosBtn.closest('.ro-pos-card');
                 if (card && posContainer.querySelectorAll('.ro-pos-card').length > 1) {
                     card.remove();
+                    refreshRoPresetSelects();
                 } else {
                     showToast('The election must retain at least one position.', true);
                 }
@@ -392,16 +445,6 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (addPosBtn && posContainer) {
-        var roStandardSlate = [
-            { title: 'Chairperson', desc: 'Presides over all society and committee meetings', seats: 1 },
-            { title: 'Vice Chairperson', desc: 'Deputizes for the Chairperson', seats: 1 },
-            { title: 'Secretary', desc: 'Maintains society records, minutes, and correspondence', seats: 1 },
-            { title: 'Assistant Secretary', desc: 'Deputizes for the Secretary', seats: 1 },
-            { title: 'Treasurer', desc: 'Oversees financial stewardship and audited accounts', seats: 1 },
-            { title: 'Assistant Treasurer', desc: 'Deputizes for the Treasurer', seats: 1 },
-            { title: 'Executive Committee', desc: 'General Executive Committee members', seats: 3 }
-        ];
-
         addPosBtn.addEventListener('click', function () {
             var nextPosIdx = 0;
             posContainer.querySelectorAll('.ro-pos-card').forEach(function (c) {
@@ -511,7 +554,16 @@ document.addEventListener('DOMContentLoaded', function () {
                     if (seatInputs.seats) seatInputs.seats.value = String(chosen.seats);
                     if (seatInputs.max) seatInputs.max.value = String(chosen.seats);
                 }
+                refreshRoPresetSelects();
             });
+            iTitle.addEventListener('input', function () {
+                var idx = parseInt(presetSel.value, 10);
+                if (!isNaN(idx) && roStandardSlate[idx] && iTitle.value.trim().toLowerCase() !== roStandardSlate[idx].title.toLowerCase()) {
+                    presetSel.value = '';
+                }
+                refreshRoPresetSelects();
+            });
+            window.setTimeout(refreshRoPresetSelects, 0);
             card.appendChild(gSeats);
 
             var candList = document.createElement('div');

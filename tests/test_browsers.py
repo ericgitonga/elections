@@ -72,8 +72,18 @@ def cast_demo_ballot(page, base_url: str, token: str, chair_name: str, comm_name
     page.wait_for_selector("#confirm-modal.active", timeout=5000)
     page.click("#modal-confirm-btn")
     page.wait_for_url("**/receipt?id=DEMO-*", timeout=8000)
-    body = page.inner_text("body")
-    assert "Official Secret Ballot Receipt" in body, "Receipt heading missing"
+    # Scope receipt assertions to stable data-testid containers (#197 D-24 / R1-04)
+    receipt_card = page.locator("[data-testid='receipt-card']")
+    assert receipt_card.is_visible(), "Receipt card missing"
+    assert "Official Secret Ballot Receipt" in receipt_card.inner_text(), "Receipt heading missing"
+    ballot_id_text = page.locator("[data-testid='receipt-ballot-id']").inner_text().strip()
+    assert ballot_id_text.startswith("DEMO-"), f"Unexpected ballot ID: {ballot_id_text}"
+    summary = page.locator("[data-testid='receipt-selections-summary']")
+    assert summary.is_visible(), "On-screen selections summary must be visible on first render"
+    summary_text = summary.inner_text()
+    assert chair_name in summary_text, f"Chosen chair '{chair_name}' missing from selections summary"
+    for cname in comm_names:
+        assert cname in summary_text, f"Chosen committee candidate '{cname}' missing from selections summary"
     return page.url
 
 
@@ -138,7 +148,10 @@ def main() -> int:
 
             # Clicking a candidate on General Committee MUST grey out & disable General Committee Abstain box
             comm_sec = page.locator(".position-section[data-position-id='general_committee']")
-            comm_sec.locator("label.candidate-card:has-text('Diego Haaland')").click()
+            first_comm_card = comm_sec.locator("label.candidate-card").first
+            chosen_comm_name = first_comm_card.locator("input.candidate-checkbox").get_attribute("value") or ""
+            assert chosen_comm_name != "", "First committee candidate value missing"
+            first_comm_card.click()
             assert comm_sec.locator("input.abstain-checkbox").is_disabled(), "Abstain checkbox must be disabled when a candidate is selected"
             assert "disabled" in (comm_sec.locator("label.abstain-card").get_attribute("class") or ""), "Abstain card must be greyed out when a candidate is selected"
 
@@ -146,12 +159,28 @@ def main() -> int:
             assert page.locator("#ballot-validation-warning").is_hidden(), "Warning should clear once all sections are complete"
             page.click("#cast-vote-btn")
             page.wait_for_selector("#confirm-modal.active", timeout=5000)
-            modal_text = page.inner_text("#modal-candidate-list")
-            assert "Abstain (no candidate selected)" in modal_text and "Diego Haaland" in modal_text, f"Unexpected modal text: {modal_text}"
+            # Verify background form is inert while modal is open and Escape closes cleanly (#192 D-17)
+            assert page.evaluate("() => Boolean(document.getElementById('ballot-form').inert)"), "Ballot form must be inert while confirmation modal is open"
+            page.keyboard.press("Escape")
+            assert not page.locator("#confirm-modal.active").is_visible(), "Escape key must close confirmation modal"
+            assert not page.evaluate("() => Boolean(document.getElementById('ballot-form').inert)"), "Ballot form must become interactive again after closing modal"
+
+            page.click("#cast-vote-btn")
+            page.wait_for_selector("#confirm-modal.active", timeout=5000)
+            modal_text = page.locator("[data-testid='confirm-modal-selections']").inner_text()
+            assert "Abstain (no candidate selected)" in modal_text and chosen_comm_name in modal_text, f"Unexpected modal text: {modal_text}"
             page.click("#modal-confirm-btn")
             page.wait_for_url("**/receipt?id=DEMO-*", timeout=8000)
-            rec_body = page.inner_text("body")
-            assert "Abstained (no selection recorded)" in rec_body and "Diego Haaland" in rec_body, "Receipt must reflect Abstain + chosen candidate"
+            summary_el = page.locator("[data-testid='receipt-selections-summary']")
+            assert summary_el.is_visible(), "Selections summary must be visible on screen"
+            summary_text = summary_el.inner_text()
+            assert "Abstained (no selection recorded)" in summary_text and chosen_comm_name in summary_text, "Receipt summary must reflect Abstain + chosen candidate"
+
+            # Emulate print media: candidate selections MUST be hidden while participation confirmation remains printable (#183 D-02)
+            page.emulate_media(media="print")
+            assert not summary_el.is_visible(), "Recorded selections summary MUST be hidden in print/PDF media"
+            assert page.locator("[data-testid='receipt-ballot-id']").is_visible(), "Ballot reference code must remain visible in print media"
+            page.emulate_media(media="screen")
             ctx.close()
             print("PASSED")
 
@@ -950,33 +979,52 @@ def main() -> int:
 
             browser.close()
 
-            # 5. Firefox Desktop (optional when browser binary is available)
+            # 5. Firefox Desktop (skip ONLY if browser binary is not installed; never swallow assertion failures, #193 R1-02)
+            skipped_browsers = 0
+            print("[E2E 5] Firefox Desktop — Demo multi-position vote... ", end="", flush=True)
+            fb = None
             try:
-                print("[E2E 5] Firefox Desktop — Demo multi-position vote... ", end="", flush=True)
                 fb = p.firefox.launch(timeout=10000)
-                fctx = fb.new_context(viewport={"width": 1280, "height": 800})
-                fpage = fctx.new_page()
-                cast_demo_ballot(fpage, base_url, "DEMO-VOTR-0004", "Aaron Brady", ["Vanessa Navratilova"])
-                fctx.close()
-                fb.close()
-                print("PASSED")
-            except Exception as exc:
-                print(f"SKIPPED ({exc})")
+            except Exception as launch_exc:
+                err_txt = str(launch_exc)
+                if "Executable doesn't exist" in err_txt or "Please run the following command to download new browsers" in err_txt:
+                    skipped_browsers += 1
+                    print(f"SKIPPED (browser binary not installed)")
+                else:
+                    raise
+            if fb is not None:
+                try:
+                    fctx = fb.new_context(viewport={"width": 1280, "height": 800})
+                    fpage = fctx.new_page()
+                    cast_demo_ballot(fpage, base_url, "DEMO-VOTR-0004", "Aaron Brady", ["Vanessa Navratilova"])
+                    fctx.close()
+                    print("PASSED")
+                finally:
+                    fb.close()
 
-            # 6. WebKit Mobile (optional when browser binary is available)
+            # 6. WebKit Mobile (skip ONLY if browser binary is not installed; never swallow assertion failures, #193 R1-02)
+            print("[E2E 6] WebKit Mobile — Demo multi-position vote... ", end="", flush=True)
+            wb = None
             try:
-                print("[E2E 6] WebKit Mobile — Demo multi-position vote... ", end="", flush=True)
                 wb = p.webkit.launch(timeout=10000)
-                wctx = wb.new_context(viewport={"width": 390, "height": 844})
-                wpage = wctx.new_page()
-                cast_demo_ballot(wpage, base_url, "DEMO-VOTR-0005", "Halima Duchamps", ["Bramwel Chan"])
-                wctx.close()
-                wb.close()
-                print("PASSED")
-            except Exception as exc:
-                print(f"SKIPPED ({exc})")
+            except Exception as launch_exc:
+                err_txt = str(launch_exc)
+                if "Executable doesn't exist" in err_txt or "Please run the following command to download new browsers" in err_txt:
+                    skipped_browsers += 1
+                    print(f"SKIPPED (browser binary not installed)")
+                else:
+                    raise
+            if wb is not None:
+                try:
+                    wctx = wb.new_context(viewport={"width": 390, "height": 844})
+                    wpage = wctx.new_page()
+                    cast_demo_ballot(wpage, base_url, "DEMO-VOTR-0005", "Halima Duchamps", ["Bramwel Chan"])
+                    wctx.close()
+                    print("PASSED")
+                finally:
+                    wb.close()
 
-        print("\n>>> ALL CROSS-BROWSER E2E TESTS PASSED SUCCESSFULLY! <<<")
+        print(f"\n>>> ALL CROSS-BROWSER E2E TESTS PASSED SUCCESSFULLY! (optional skipped={skipped_browsers}) <<<")
         return 0
     finally:
         proc.terminate()

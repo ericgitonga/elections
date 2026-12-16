@@ -2641,19 +2641,20 @@ PHP;
         assert_true($availAfter['available'] === true && $availAfter['reason'] === 'available', 'Released slug becomes available again');
     });
 
-    // 31. Gateway timeout / 504 hardening: zero-write SQLite reconnect, PRAGMA tuning, non-upgrading shared lock & visit retention
-    test_case('Zero-write SQLite read reconnect, WAL/NORMAL pragmas, non-upgrading shared lock & visit pruning', function () {
+    // 31. Gateway timeout / 504 hardening + crash-proof FULL durability: zero-write SQLite reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit retention
+    test_case('Zero-write SQLite read reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit pruning', function () {
         $demo = TenantManager::loadDemo('');
         $pdo = Database::forTenant($demo);
-        assert_eq(2, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=2');
+        assert_eq(3, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=3');
         assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
         assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
-        assert_eq(1, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=NORMAL (1)');
+        assert_eq(2, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=FULL (2) for acknowledged ballot durability');
 
         $platPdo = Database::forPlatform();
         assert_eq(2, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=2');
+        assert_eq('wal', strtolower((string)$platPdo->query('PRAGMA journal_mode')->fetchColumn()), 'Platform DB uses WAL mode');
         assert_eq(5000, (int)$platPdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Platform DB sets busy_timeout=5000');
-        assert_eq(1, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=NORMAL (1)');
+        assert_eq(2, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=FULL (2)');
 
         // Hold an active SQLite write lock on a separate connection; Database::forTenant() + health reads MUST NOT block or write
         Database::resetConnections();
@@ -2824,6 +2825,247 @@ PHP;
                 $_SERVER['HTTP_CF_CONNECTING_IP'] = $origCf;
             }
         }
+    });
+
+    // 35. Codex Pairing Audit Regressions (#184, #185, #188, #190): runoff all-abstain voiding + runoff_ballots header,
+    // strict boolean parser, requireExplicitDecision, and telemetry read/export 90-day pruning
+    test_case('Codex Pairing Regressions: all-abstain runoff preserves tie + runoff_ballots, strict bool flags, explicit decision & telemetry read pruning', function () {
+        $demo = TenantManager::loadDemo('');
+        $eng = new VoteEngine($demo);
+        $eng->resetElectionState(true);
+
+        // Strict boolean flag parser (#188 D-09)
+        assert_true(VoteEngine::parseStrictBoolFlag('1') === true && VoteEngine::parseStrictBoolFlag('on') === true, 'parseStrictBoolFlag accepts true/1/on');
+        assert_true(VoteEngine::parseStrictBoolFlag('0') === false && VoteEngine::parseStrictBoolFlag(null) === false, 'parseStrictBoolFlag accepts false/0/null');
+        $badFlagRejected = false;
+        try {
+            VoteEngine::parseStrictBoolFlag(['evil'], 'run-off abstention');
+        } catch (ElectionRuleException $e) {
+            $badFlagRejected = true;
+        }
+        assert_true($badFlagRejected, 'parseStrictBoolFlag rejects array payloads');
+        $badStrRejected = false;
+        try {
+            VoteEngine::parseStrictBoolFlag('maybe', 'run-off abstention');
+        } catch (ElectionRuleException $e) {
+            $badStrRejected = true;
+        }
+        assert_true($badStrRejected, 'parseStrictBoolFlag rejects unsupported non-boolean strings');
+
+        // requireExplicitDecision=true rejects untouched minSelections=0 position unless explicit abstain (#188 D-08)
+        $minZeroSlug = 'explicit-dec-' . bin2hex(random_bytes(3));
+        $minZeroCsv = "Name,Email,Phone,Group,Voting Eligible\n"
+            . "Voter One,v1@exp.org,+254700001,Member,Y\n"
+            . "Voter Two,v2@exp.org,+254700002,Member,Y\n"
+            . "Observer One,obs@exp.org,,Observer,No\n";
+        $mzRes = TenantManager::instantiateTenant([
+            'tenantId'     => $minZeroSlug,
+            'organization' => ['name' => 'Explicit Decision Org', 'shortCode' => 'EDO', 'tagline' => 'AGM', 'electionTitle' => 'Board'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() - 3600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'governance'   => ['electionMode' => 'agm', 'quorumEnabled' => false, 'enableRunoffs' => true],
+            'positions'    => [[
+                'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 0, 'maxSelections' => 1,
+                'candidates' => [['name' => 'Alpha'], ['name' => 'Beta']],
+            ]],
+        ], 'Pin123456', $minZeroCsv, 'https://elections.ericgitonga.com', false, 'active');
+
+        // Verify R7-A4: 'Voting Eligible' (with space!) excluded Observer One from voting roll & dispatch credentials
+        $mzTenant = $mzRes['tenant'];
+        $mzPdo = Database::forTenant($mzTenant);
+        $obsRow = $mzPdo->query("SELECT voting_eligible FROM voters WHERE member_name = 'Observer One'")->fetch(PDO::FETCH_ASSOC);
+        assert_true($obsRow === false, 'R7-A4: Voting Eligible spaced header excludes Observer One from eligible voters table');
+        $issuedTokens = array_values(array_filter($mzRes['dispatch_rows'], static fn($r) => !empty($r['access_code'])));
+        assert_eq(2, count($issuedTokens), 'R7-A4: Only the 2 voting-eligible members receive access tokens');
+
+        $v1Code = $mzRes['dispatch_rows'][0]['access_code'];
+        $v2Code = $mzRes['dispatch_rows'][1]['access_code'];
+        $mzEng = new VoteEngine($mzTenant, $mzPdo);
+
+        $untouchedRejected = false;
+        try {
+            $mzEng->castBallot($v1Code, [], false, null, [], true);
+        } catch (ElectionRuleException $e) {
+            $untouchedRejected = stripos($e->getMessage(), 'Abstain') !== false;
+        }
+        assert_true($untouchedRejected, 'D-08: requireExplicitDecision=true rejects untouched minSelections=0 position without explicit abstain');
+
+        // Create 1-1 tie on Chair, close polls, test R7-B2 (recordCheckIn blocked) and R7-B3 (idempotent setPollsClosed)
+        $mzEng->castBallot($v1Code, ['chair' => ['Alpha']], false, null, [], true);
+        $mzEng->castBallot($v2Code, ['chair' => ['Beta']], false, null, [], true);
+        assert_true($mzEng->setPollsClosed(true, true, true), 'Primary polls closed cleanly');
+        $snap1 = (string)$mzPdo->query("SELECT setting_value FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'")->fetchColumn();
+        $auditCount1 = (int)$mzPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'POLLS_CLOSED'")->fetchColumn();
+
+        // Second setPollsClosed(true) MUST be idempotent (#169 R7-B3)
+        assert_true($mzEng->setPollsClosed(true, true, true), 'Second setPollsClosed(true) returns true idempotently');
+        $snap2 = (string)$mzPdo->query("SELECT setting_value FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'")->fetchColumn();
+        $auditCount2 = (int)$mzPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'POLLS_CLOSED'")->fetchColumn();
+        assert_eq($snap1, $snap2, 'R7-B3: certified_quorum_snapshot preserved unchanged on repeated close');
+        assert_eq($auditCount1, $auditCount2, 'R7-B3: no duplicate POLLS_CLOSED audit entry written');
+
+        // recordCheckIn MUST NOT mutate attendance after primary polls closed (#169 R7-B2)
+        $v1Id = (int)$mzPdo->query("SELECT id FROM voters WHERE member_name = 'Voter One'")->fetchColumn();
+        assert_true($mzEng->recordCheckIn($v1Id) === false, 'R7-B2: recordCheckIn returns false once primary polls are closed');
+        $v1Att = (string)$mzPdo->query("SELECT attendance_status FROM voters WHERE id = {$v1Id}")->fetchColumn();
+        assert_eq('Pending', $v1Att, 'R7-B2: Voter One attendance status remains unchanged after poll closure');
+
+        // Launch run-off, cast ONLY an Abstain ballot, close run-off -> MUST become 'void', persist runoff_ballots header, and keep pending tie! (#185 D-04 + D-10)
+        $tiesBefore = $mzEng->getPendingCutoffTies();
+        assert_true(isset($tiesBefore['chair']), 'Pending tie detected for Chair before run-off');
+        $round = $mzEng->launchRunoffFromTie('chair');
+        $roRec = $mzEng->castRunoffBallot($v1Code, [], (int)$round['id'], true);
+        assert_true($roRec['success'] && $roRec['selections_count'] === 0, 'All-abstention run-off ballot accepted');
+        $hdrCnt = (int)$mzPdo->query('SELECT COUNT(*) FROM runoff_ballots WHERE round_id = ' . (int)$round['id'])->fetchColumn();
+        assert_eq(1, $hdrCnt, 'D-10: runoff_ballots header row persisted for abstaining run-off voter');
+
+        assert_true($mzEng->closeRunoffRound((int)$round['id']), 'All-abstention run-off closed');
+        $roundStatus = (string)$mzPdo->query('SELECT status FROM runoff_rounds WHERE id = ' . (int)$round['id'])->fetchColumn();
+        assert_eq('void', $roundStatus, 'D-04: All-abstention run-off marked void so tie is not lost');
+        $tiesAfter = $mzEng->getPendingCutoffTies();
+        assert_true(isset($tiesAfter['chair']), 'D-04: Pending cutoff tie preserved for relaunch after all-abstention run-off');
+
+        // Legacy status='closed' zero-vote run-off row MUST ALSO preserve pending tie (#169 R7-B6)
+        $mzPdo->exec("UPDATE runoff_rounds SET status = 'closed' WHERE id = " . (int)$round['id']);
+        $tiesLegacy = $mzEng->getPendingCutoffTies();
+        assert_true(isset($tiesLegacy['chair']), 'R7-B6: Legacy zero-vote closed run-off row still preserves pending tie');
+
+        // Telemetry read/export pruning for inactive tenants (#190 D-15 + R1-03 + #169 R7-C3)
+        $veryOld = date('Y-m-d H:i:s', time() - (120 * 86400));
+        $mzPdo->prepare("INSERT INTO page_visits (visited_at, route, token_label, ip_address, country, country_code, city, isp, device_type, user_agent) VALUES (:ts, '/ancient', 'No Token', '127.0.***.***', 'Local', 'LOC', 'Not Tracked', 'Not Tracked', 'Desktop', 'Test')")
+            ->execute([':ts' => $veryOld]);
+        $tStats = $mzEng->getTrafficStats();
+        assert_eq(0, (int)$tStats['total_visits'], 'R7-C3: getTrafficStats() prunes and excludes >90-day rows without requiring a new visit');
+        assert_eq(0, count($mzEng->getAllVisitsForExport()), 'R7-C3: getAllVisitsForExport() never exposes expired telemetry');
+
+        // purgeTenant rejects mismatched expectedInstanceId (#169 R7-A5)
+        assert_true(TenantManager::purgeTenant($minZeroSlug, 'wrong-instance-id') === false, 'R7-A5: purgeTenant refuses mismatched expectedInstanceId');
+        assert_true(TenantManager::tenantExists($minZeroSlug), 'R7-A5: Tenant untouched after mismatched purge attempt');
+        assert_true(TenantManager::purgeTenant($minZeroSlug, $mzTenant->instanceId) === true, 'R7-A5: purgeTenant succeeds with matching expectedInstanceId');
+    });
+
+    // 36. Remaining #169 Hardening Regressions (R7-A6 case-variant dedup, R7-A7 PDF /stream & comment obj, R7-B4 sole nomination withdrawal, R7-C4 Resend from header)
+    test_case('Issue #169 Regressions: exact-case cand dedup, PDF /stream & comment obj, sole online nomination clear & Mailer Resend header', function () {
+        // R7-A6: Explicit ID collision with case-variant display names MUST NOT merge into 1 candidate
+        $cfgCase = TenantConfig::fromArray([
+            'tenantId' => 'case-dedup-test',
+            'organization' => ['name' => 'Case Dedup', 'shortCode' => 'CDT', 'tagline' => 'AGM', 'electionTitle' => 'Board'],
+            'positions' => [[
+                'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                'candidates' => [
+                    ['id' => 'cand_1', 'name' => 'Jane Doe'],
+                    ['id' => 'CAND_1', 'name' => 'jane doe'],
+                ],
+            ]],
+        ], ['app_secret' => str_repeat('a', 32), 'registrar_pin_hash' => ''], EE_TENANTS_DIR . '/case-dedup-test', '/case-dedup-test', false);
+        assert_eq(2, count($cfgCase->positions[0]['candidates']), 'R7-A6: Case-variant legacy candidate pair with colliding explicit IDs is preserved');
+
+        // R7-A7: PDF containing `/stream\n` name token and commented `% 99 0 obj` before valid stream passes safely
+        $pdfTmp = tempnam(sys_get_temp_dir(), 'ee_pdf_r7a7_');
+        $streamBody = 'BT /F1 12 Tf (Hello Bylaws) Tj ET';
+        $validPdf = "%PDF-1.4\n"
+            . "1 0 obj << /Type /Catalog /Key /stream\n /Next 2 0 R >> endobj\n"
+            . "2 0 obj << /Length " . strlen($streamBody) . " >>\n% 99 0 obj fake commented header\nstream\n{$streamBody}\nendstream\nendobj\n"
+            . "xref\n0 3\ntrailer << /Size 3 /Root 1 0 R >>\n%%EOF\n";
+        file_put_contents($pdfTmp, $validPdf);
+        try {
+            PlatformAuth::validateSafePdfFile($pdfTmp);
+        } finally {
+            @unlink($pdfTmp);
+        }
+
+        // R7-B4: Member can cleanly clear/withdraw their sole online nomination
+        $nomSlug = 'nom-clear-' . bin2hex(random_bytes(3));
+        $nomCsv = "Name,Email,Phone,Group,Eligible\n"
+            . "Alice N,a@nom.org,+254700011,Member,Y\n"
+            . "Bob N,b@nom.org,+254700012,Member,Y\n";
+        $nRes = TenantManager::instantiateTenant([
+            'tenantId' => $nomSlug,
+            'organization' => ['name' => 'Nom Clear Org', 'shortCode' => 'NCO', 'tagline' => 'AGM', 'electionTitle' => 'Board'],
+            'schedule' => ['pollsOpenAt' => date('c', time() + 86400), 'tallyRevealDelaySeconds' => 0],
+            'governance' => ['quorumEnabled' => false, 'allowSelfNomination' => true],
+            'modules' => ['nominations' => true, 'nominees' => true],
+            'positions' => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+        ], 'Pin123456', $nomCsv, 'https://elections.ericgitonga.com', false, 'active');
+        $nTenant = $nRes['tenant'];
+        $nPdo = Database::forTenant($nTenant);
+        $nEng = new NominationEngine($nTenant, $nPdo);
+        $aliceId = (int)$nPdo->query("SELECT id FROM voters WHERE member_name = 'Alice N'")->fetchColumn();
+        $bobId = (int)$nPdo->query("SELECT id FROM voters WHERE member_name = 'Bob N'")->fetchColumn();
+
+        // Empty submission when user has NO existing nominations still throws
+        $emptyFirstFailed = false;
+        try {
+            $nEng->submitNominationForm($aliceId, [], 'online');
+        } catch (InvalidArgumentException $e) {
+            $emptyFirstFailed = true;
+        }
+        assert_true($emptyFirstFailed, 'Empty initial online nomination still rejected');
+
+        // Submit 1 nomination, then clear it with empty selections -> succeeds and removes row
+        $nEng->submitNominationForm($aliceId, ['chair' => [$bobId]], 'online');
+        assert_eq(1, count($nEng->getNominatorSelections($aliceId)['chair'] ?? []), 'Initial online nomination saved');
+        $cleared = $nEng->submitNominationForm($aliceId, ['chair' => []], 'online');
+        assert_eq(0, (int)$cleared['submitted_count'], 'R7-B4: Sole online nomination cleared cleanly');
+        assert_eq(0, count($nEng->getNominatorSelections($aliceId)), 'R7-B4: Zero nominations remain for Alice');
+        TenantManager::purgeTenant($nomSlug, $nTenant->instanceId);
+
+        // R7-C4: formatAddressHeader preserves printable punctuation for display names
+        $formatted = \ElectionEngine\Mailer::formatAddressHeader("St. Jude's (Kenya) Elections", 'elections@example.org');
+        assert_true(str_contains($formatted, "St. Jude's") && str_contains($formatted, '<elections@example.org>'), 'R7-C4: Mailer::formatAddressHeader preserves apostrophes & punctuation');
+
+        // R2-10: Every internal directory including 'scripts' is reserved as a tenant slug
+        foreach (['tenants', 'data', 'src', 'fixtures', 'tests', 'scripts', 'api', 'assets', 'setup', 'admin'] as $resSlug) {
+            assert_true(!TenantConfig::isValidSlug($resSlug), "R2-10: Reserved directory '{$resSlug}' is rejected as a tenant slug");
+        }
+
+        // R2-08: Server-side CSV importer enforces contact info (Email or Phone) for voting-eligible members
+        // while allowing contactless non-voting observers (matching setup.js contract 100%)
+        $contactlessEligRejected = false;
+        try {
+            TenantManager::parseVoterCsvAndGenerateTokens(
+                "Name,Email,Phone,Group,Voting Eligible\nNo Contact Voter,\xC2\xA0,\xC2\xA0,Full,Y\n",
+                'CTR',
+                str_repeat('b', 32),
+                'https://elections.ericgitonga.com'
+            );
+        } catch (InvalidArgumentException $e) {
+            $contactlessEligRejected = stripos($e->getMessage(), 'contact info') !== false;
+        }
+        assert_true($contactlessEligRejected, 'R2-08: Eligible voter with empty or NBSP-only contact info is rejected by PHP CSV importer');
+
+        $contactlessObsParsed = TenantManager::parseVoterCsvAndGenerateTokens(
+            "Name,Email,Phone,Group,Voting Eligible\nEligible Ok,ok@ctr.org,,Full,Y\nSilent Observer,,,Observer,No\n",
+            'CTR',
+            str_repeat('b', 32),
+            'https://elections.ericgitonga.com'
+        );
+        assert_eq(1, count($contactlessObsParsed['seed_rows']), 'R2-08: Contactless observer accepted alongside eligible member');
+
+        // R2-01 + R2-05: CLI scripts/prune_telemetry.php sweeps non-demo inactive tenants (reading 'slug') and prunes >90-day rows
+        $sweepSlug = 'inactive-sweep-' . bin2hex(random_bytes(3));
+        $swRes = TenantManager::instantiateTenant([
+            'tenantId'     => $sweepSlug,
+            'organization' => ['name' => 'Inactive Sweep Org', 'shortCode' => 'ISO', 'tagline' => 'AGM', 'electionTitle' => 'Board'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() + 86400), 'tallyRevealDelaySeconds' => 0],
+            'governance'   => ['quorumEnabled' => false],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A'], ['name' => 'B']]]],
+        ], 'Pin123456', "Name,Email\nSweep Voter,s@iso.org", 'https://elections.ericgitonga.com', false, 'active');
+        $swTenant = $swRes['tenant'];
+        $swPdo = Database::forTenant($swTenant);
+        $oldVisitTs = date('Y-m-d H:i:s', time() - (130 * 86400));
+        $swPdo->prepare("INSERT INTO page_visits (visited_at, route, token_label, ip_address, country, country_code, city, isp, device_type, user_agent) VALUES (:ts, '/old-inactive', 'No Token', '127.0.***.***', 'Local', 'LOC', 'Not Tracked', 'Not Tracked', 'Desktop', 'Test')")
+            ->execute([':ts' => $oldVisitTs]);
+        $cmdOut = [];
+        $cmdExit = 0;
+        exec(
+            'EE_TENANTS_DIR=' . escapeshellarg(EE_TENANTS_DIR) . ' EE_DATA_DIR=' . escapeshellarg(EE_DATA_DIR) . ' php ' . escapeshellarg(EE_ROOT . '/scripts/prune_telemetry.php'),
+            $cmdOut,
+            $cmdExit
+        );
+        assert_eq(0, $cmdExit, 'R2-01: scripts/prune_telemetry.php exits 0 on healthy sweep');
+        $oldRemaining = (int)$swPdo->query("SELECT COUNT(*) FROM page_visits WHERE route = '/old-inactive'")->fetchColumn();
+        assert_eq(0, $oldRemaining, 'R2-01: CLI sweep actually pruned >90-day telemetry from non-demo inactive organization');
+        TenantManager::purgeTenant($sweepSlug, $swTenant->instanceId);
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

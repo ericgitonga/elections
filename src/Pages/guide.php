@@ -154,7 +154,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </li>
         <li>
             <strong>Cast Your Secret 30-Second Ballot:</strong>
-            When voting opens, tap your unique single-use link sent by email (or enter <?= $tenant->isDemo ? 'your 8-character demo code' : ('your personal access code (<code>' . htmlspecialchars($tenant->shortCode) . '-XXXXXX-XXXXXX</code>)') ?> on the <a href="<?= htmlspecialchars($tenant->url()) ?>" style="color:var(--brand-primary);font-weight:600;">Ballot Portal</a>). No app downloads or passwords are required. Review your selections in the confirmation dialog, seal your ballot, and view your private confirmation receipt.
+            <?php if ($tenant->isSandbox()): ?>
+                This portal is currently in <strong>Unpaid Sandbox / Preview Mode</strong>. Test the full ballot flow on the <a href="<?= htmlspecialchars($tenant->url()) ?>" style="color:var(--brand-primary);font-weight:600;">Ballot Portal</a> using the sandbox preview code (<code><?= htmlspecialchars($tenant->testVoterToken) ?></code>). Once activated for live voting, accredited members receive unique single-use email links and personal 12-character codes.
+            <?php else: ?>
+                When voting opens, tap your unique single-use link sent by email (or enter <?= $tenant->isDemo ? 'your 8-character demo code' : ('your personal access code (<code>' . htmlspecialchars($tenant->shortCode) . '-XXXXXX-XXXXXX</code>)') ?> on the <a href="<?= htmlspecialchars($tenant->url()) ?>" style="color:var(--brand-primary);font-weight:600;">Ballot Portal</a>). No app downloads or passwords are required. Review your selections in the confirmation dialog, seal your ballot, and view your private confirmation receipt.
+            <?php endif; ?>
         </li>
     </ol>
 </section>
@@ -192,7 +196,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <div style="display:grid;gap:0.85rem;font-size:0.88rem;line-height:1.6;">
         <div>
             <strong style="color:var(--brand-primary-dark);">Can the Electoral Committee or Returning Officer see how I voted?</strong>
-            <p style="margin:0.2rem 0 0;color:var(--text-secondary);">No. Your voter accreditation record is physically separated from your anonymous ballot selections. Your recorded selections are displayed strictly on your own private confirmation screen for your browser session only&mdash;never stored against your identity or viewable by the Returning Officer or any administrator.<?php if (!empty($tenant->modules['safeguards'])): ?> Read full technical details on our <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" style="color:var(--brand-primary);font-weight:600;">Election Safeguards &amp; Privacy Assurance</a> page.<?php endif; ?></p>
+            <p style="margin:0.2rem 0 0;color:var(--text-secondary);">No. Your voter accreditation record is physically separated from your anonymous ballot selections. Your recorded selections are displayed once on-screen immediately after submission for your private verification and are automatically excluded from printed or saved PDF receipts&mdash;never stored against your identity or viewable by the Returning Officer or any administrator.<?php if (!empty($tenant->modules['safeguards'])): ?> Read full technical details on our <a href="<?= htmlspecialchars($tenant->url('safeguards')) ?>" style="color:var(--brand-primary);font-weight:600;">Election Safeguards &amp; Privacy Assurance</a> page.<?php endif; ?></p>
         </div>
         <div>
             <strong style="color:var(--brand-primary-dark);">What if I am travelling or living in a different time zone?</strong>

@@ -12,6 +12,7 @@ on:
       - 'src/**'
       - 'assets/**'
       - 'api/**'
+      - 'scripts/**'
       - 'fixtures/**'
       - 'tenants/.htaccess'
       - 'data/.htaccess'
@@ -83,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           : > /tmp/deleted_files.txt
-          TRACKED=".htaccess index.php bootstrap.php router.php src assets api fixtures tenants/.htaccess data/.htaccess VERSION"
+          TRACKED=".htaccess index.php bootstrap.php router.php src assets api scripts fixtures tenants/.htaccess data/.htaccess VERSION"
           # Resolve the last verified deployed commit from live /api/health instead of assuming prior push succeeded
           LIVE_SHA="$(python3 - << 'PYEOF'
           import json, urllib.request

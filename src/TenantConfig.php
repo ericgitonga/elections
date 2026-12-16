@@ -11,7 +11,7 @@ use DateTimeZone;
 class TenantConfig {
     public const RESERVED_SLUGS = [
         'demo', 'demo-reset', 'setup', 'admin', 'api', 'assets', 'src', 'data',
-        'tenants', 'fixtures', 'tests', 'practice', 'test_poll',
+        'tenants', 'fixtures', 'tests', 'scripts', 'practice', 'test_poll',
         'index', 'submit', 'receipt', 'results', 'report', 'telemetry',
         'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'guide', 'info', 'media', 'health',
     ];
@@ -564,7 +564,7 @@ class TenantConfig {
                 } elseif ($voterHash !== '') {
                     $dedupKey = 'vh:' . strtolower($voterHash);
                 } elseif ($explicitId !== '') {
-                    $dedupKey = 'idname:' . strtolower($explicitId) . '|' . mb_strtolower($cName, 'UTF-8');
+                    $dedupKey = 'idname:' . strtolower($explicitId) . '|' . $cName;
                 } else {
                     $dedupKey = 'name:' . $cName;
                 }

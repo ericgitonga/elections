@@ -577,10 +577,28 @@ body {
     background: #ffffff;
     max-width: 500px;
     width: 100%;
+    max-height: 90dvh;
+    overflow-y: auto;
     border-radius: var(--radius-lg);
     padding: 2rem;
     box-shadow: var(--shadow-lg);
     border-top: 4px solid var(--gold-primary);
+}
+
+.modal-content-ballot {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.modal-selections-list {
+    overflow-y: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.modal-actions-bar {
+    flex-shrink: 0;
 }
 
 .modal-title {
@@ -3134,6 +3152,10 @@ body {
     margin-bottom: 0;
 }
 @media print {
+    .no-print,
+    .receipt-selections-summary {
+        display: none !important;
+    }
     .winners-dashboard-card,
     .winner-card,
     .report-pos-block {

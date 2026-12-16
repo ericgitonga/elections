@@ -1301,7 +1301,15 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.75rem;">
                         <strong>Round <?= (int)$ro['round_number'] ?>: <?= htmlspecialchars($ro['position_title']) ?> (<?= (int)$ro['seats_to_fill'] ?> seat<?= (int)$ro['seats_to_fill'] === 1 ? '' : 's' ?>)</strong>
                         <div style="display:flex;gap:0.5rem;align-items:center;">
-                            <span class="status-pill" style="font-size:0.78rem;"><?= $ro['status'] === 'open' ? 'Open (' . (int)$roData['ballots_cast'] . ' cast)' : 'Closed (' . (int)$roData['ballots_cast'] . ' cast)' ?></span>
+                            <?php
+                                $roCast = (int)$roData['ballots_cast'];
+                                $roPillText = $ro['status'] === 'open'
+                                    ? 'Open (' . $roCast . ' cast)'
+                                    : ($ro['status'] === 'void'
+                                        ? ($roCast > 0 ? 'Void — All Abstentions (' . $roCast . ' cast)' : 'Void (0 cast)')
+                                        : 'Closed (' . $roCast . ' cast)');
+                            ?>
+                            <span class="status-pill" style="font-size:0.78rem;"><?= htmlspecialchars($roPillText) ?></span>
                             <?php if ($ro['status'] === 'open'): ?>
                                 <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" style="display:inline;">
                                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
@@ -1309,7 +1317,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                     <input type="hidden" name="round_id" value="<?= (int)$ro['id'] ?>">
                                     <button type="submit" class="btn btn-primary" style="padding:0.35rem 0.75rem;font-size:0.8rem;background:#b91c1c;border-color:#b91c1c;">Close Run-Off</button>
                                 </form>
-                            <?php else: ?>
+                            <?php elseif ($ro['status'] === 'closed'): ?>
                                 <a href="<?= htmlspecialchars($resultsUrl . '?export=runoff_csv&round=' . (int)$ro['round_number']) ?>" class="btn btn-secondary" style="padding:0.35rem 0.75rem;font-size:0.8rem;">&#11015; Export CSV</a>
                             <?php endif; ?>
                         </div>
@@ -1325,7 +1333,11 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <?php endforeach; ?>
                         </table>
                     <?php elseif ($ro['status'] === 'void'): ?>
-                        <p style="font-size:0.86rem;color:#92400e;"><strong>Void Round (0 Ballots Cast):</strong> Closed without ballots; the prior cutoff tie remains open and a new run-off can be launched above.</p>
+                        <?php if ($roCast > 0): ?>
+                            <p style="font-size:0.86rem;color:#92400e;"><strong>Void Round (All Abstentions &mdash; <?= $roCast ?> ballot<?= $roCast === 1 ? '' : 's' ?> cast, 0 candidate votes):</strong> No candidate received votes; the prior cutoff tie remains open and a new run-off can be launched above.</p>
+                        <?php else: ?>
+                            <p style="font-size:0.86rem;color:#92400e;"><strong>Void Round (0 Ballots Cast):</strong> Closed without ballots; the prior cutoff tie remains open and a new run-off can be launched above.</p>
+                        <?php endif; ?>
                     <?php else: ?>
                         <p style="font-size:0.86rem;color:var(--text-secondary);">Ballot box sealed while run-off voting is open. Members can reuse their existing personal voting link to cast a run-off ballot.</p>
                     <?php endif; ?>
@@ -1402,7 +1414,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                             <?php if ($showEarlyVoteCol): ?>
                                 <td class="roster-cell roster-cell-early" data-label="Early Vote">
                                     <?php if (empty($m['consumed']) && ($tenant->allowEarlyVoting || !empty($m['early_vote_allowed']))): ?>
-                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" class="roster-early-form">
+                                        <form method="POST" action="<?= htmlspecialchars($resultsUrl) ?>" class="roster-early-form" data-allow-early-voting="<?= $tenant->allowEarlyVoting ? '1' : '0' ?>">
                                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
                                             <input type="hidden" name="action" value="toggle_early_vote">
                                             <input type="hidden" name="voter_id" value="<?= (int)$m['id'] ?>">

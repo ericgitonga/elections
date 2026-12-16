@@ -155,7 +155,7 @@ try {
             $redirectWithError('Your run-off ballot form is missing a valid round reference. Please refresh the portal and try again.', $usedStatelessFallback);
         }
         $expectedRoundId = $postedRoundId;
-        $runoffAbstain = !empty($_POST['runoff_abstain']);
+        $runoffAbstain = VoteEngine::parseStrictBoolFlag($_POST['runoff_abstain'] ?? null, 'run-off abstention');
         $rawRunoff = $_POST['runoff_candidates'] ?? ($_POST['candidates'] ?? ($runoffAbstain ? [] : null));
         if (!is_array($rawRunoff)) {
             $redirectWithError('Invalid run-off ballot submission format.', $usedStatelessFallback);
@@ -181,14 +181,20 @@ try {
             // Allow empty array (all-abstention ballot) when form legitimately submitted with zero boxes checked
             $selectionsInput = [];
         }
+        if (array_key_exists('abstain', $_POST) && !is_array($_POST['abstain'])) {
+            $redirectWithError('Invalid ballot abstention payload format.', $usedStatelessFallback);
+        }
         $abstainInput = (isset($_POST['abstain']) && is_array($_POST['abstain'])) ? $_POST['abstain'] : [];
+        $requireExplicitDecision = (($_POST['require_explicit_decision'] ?? '') === '1');
         // Practice portal strictly routes through castBallot(..., true) — NEVER castBallotForHash()
         $receipt = (!$isPractice && $tokenHashOnly !== '')
-            ? $engine->castBallotForHash($tokenHashOnly, $selectionsInput, null, $abstainInput)
-            : $engine->castBallot($token, $selectionsInput, $isPractice, null, $abstainInput);
+            ? $engine->castBallotForHash($tokenHashOnly, $selectionsInput, null, $abstainInput, $requireExplicitDecision)
+            : $engine->castBallot($token, $selectionsInput, $isPractice, null, $abstainInput, $requireExplicitDecision);
     }
 
-    // Isolate practice vs official receipt session authorization keys
+    // Isolate practice vs official receipt session authorization keys and enforce a short absolute TTL
+    // on ephemeral selections_summary (which is also consumed after its first authorized render, #182 D-01)
+    $receipt['selections_expires_at'] = time() + 600;
     $receiptKey = $isPractice ? 'practice_last_receipt' : 'last_receipt';
     $authReceiptKey = $isPractice ? 'practice_authorized_receipt_id' : 'authorized_receipt_id';
     ee_session_set($sessKey, $receiptKey, $receipt);

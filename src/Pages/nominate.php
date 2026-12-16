@@ -140,19 +140,27 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             $rawSelections = isset($_POST['nominations']) && is_array($_POST['nominations']) ? $_POST['nominations'] : [];
             $submitted = $nomEngine->submitNominationForm($verifiedNominatorId, $rawSelections, 'online');
             ee_session_set($sessKey, 'nom_last_submitted', $submitted['entries']);
-            ee_session_set(
-                $sessKey,
-                'nom_flash_ok',
-                sprintf(
-                    'Thank you, %s! Your %d nomination%s across %d position%s %s been recorded for the Electoral Committee.',
-                    $verifiedNominatorName,
-                    $submitted['submitted_count'],
-                    $submitted['submitted_count'] === 1 ? '' : 's',
-                    $submitted['positions_filled'],
-                    $submitted['positions_filled'] === 1 ? '' : 's',
-                    $submitted['submitted_count'] === 1 ? 'has' : 'have'
-                )
-            );
+            if ($submitted['submitted_count'] === 0) {
+                ee_session_set(
+                    $sessKey,
+                    'nom_flash_ok',
+                    sprintf('Your previous online nominations have been cleared, %s.', $verifiedNominatorName)
+                );
+            } else {
+                ee_session_set(
+                    $sessKey,
+                    'nom_flash_ok',
+                    sprintf(
+                        'Thank you, %s! Your %d nomination%s across %d position%s %s been recorded for the Electoral Committee.',
+                        $verifiedNominatorName,
+                        $submitted['submitted_count'],
+                        $submitted['submitted_count'] === 1 ? '' : 's',
+                        $submitted['positions_filled'],
+                        $submitted['positions_filled'] === 1 ? '' : 's',
+                        $submitted['submitted_count'] === 1 ? 'has' : 'have'
+                    )
+                );
+            }
             header('Location: ' . $nominateUrl, true, 303);
             exit;
         }
@@ -284,7 +292,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
         <?php foreach ($tenant->positions as $pIdx => $pos): ?>
             <?php
                 $posId = (string)$pos['id'];
-                $seats = max(1, min(\ElectionEngine\TenantConfig::MAX_SEATS_PER_POSITION, (int)$pos['seats']));
+                $seats = max(1, min(\ElectionEngine\TenantConfig::MAX_SEATS_PER_POSITION, (int)($pos['configuredSeats'] ?? $pos['seats'])));
                 $prevForPos = $existingSelections[$posId] ?? [];
             ?>
             <section class="position-section nom-position-card">

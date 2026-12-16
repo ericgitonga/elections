@@ -273,32 +273,100 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
 
                 $sent = 0;
                 $failed = 0;
+                $skipped = 0;
                 $firstErr = '';
                 $preview = null;
 
                 foreach ($snapshot['targets'] as $item) {
                     $nom = $item['nom'];
                     $posId = (string)$item['position_id'];
-                    $res = Mailer::sendNomineeProfileRequest($activeTenant, array_merge($nom, ['position_title' => $item['position_title']]));
+                    $nomVoterId = (int)$nom['nominee_voter_id'];
+
+                    // Revalidate tenant instance, nomination mutability, and live nominee status/contact right before each send (#189 D-11)
+                    $revalidateFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
+                        $curTenant = $activeTenant;
+                        $curNom = $activeNom;
+                        if (!$activeTenant->isDemo) {
+                            if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                return null;
+                            }
+                            $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                            if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                return null;
+                            }
+                            $curTenant = $fresh;
+                            $curNom = new NominationEngine($fresh);
+                        }
+                        try {
+                            $curNom->assertNominationsMutable('Nominee profile requests');
+                        } catch (\Throwable $e) {
+                            return null;
+                        }
+                        $liveReg = $curNom->getCommitteeNominationsByPosition();
+                        foreach ($liveReg['positions'] as $pb) {
+                            if ($pb['position_id'] !== $posId) {
+                                continue;
+                            }
+                            foreach ($pb['nominees'] as $ln) {
+                                if ((int)$ln['nominee_voter_id'] !== $nomVoterId) {
+                                    continue;
+                                }
+                                if ($ln['status'] !== 'accepted') {
+                                    return null;
+                                }
+                                if ($scope !== 'single' && $ln['photo_url'] !== '' && $ln['writeup_text'] !== '') {
+                                    return null;
+                                }
+                                return [
+                                    'tenant'         => $curTenant,
+                                    'position_title' => (string)$pb['position_title'],
+                                    'nom'            => $ln,
+                                ];
+                            }
+                        }
+                        return null;
+                    };
+
+                    $liveTarget = $activeTenant->isDemo
+                        ? $revalidateFn()
+                        : \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $revalidateFn);
+                    if ($liveTarget === null) {
+                        $skipped++;
+                        continue;
+                    }
+
+                    $res = Mailer::sendNomineeProfileRequest(
+                        $liveTarget['tenant'],
+                        array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
+                    );
                     $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
                     if ($res['ok']) {
-                        $markSentFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nom): void {
-                            if (!$activeTenant->isDemo && is_file($activeTenant->tenantDir . '/config.json')) {
+                        // Acquire exclusive lock directly (no shared-to-exclusive conversion, #189 D-12) and record delivery
+                        // independently of concurrent nomination window freeze/close (#189 D-13).
+                        $markSentFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId): bool {
+                            if (!$activeTenant->isDemo) {
+                                if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                    return false;
+                                }
                                 $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
                                 if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
-                                    return;
+                                    return false;
                                 }
-                                (new NominationEngine($fresh))->markProfileRequestSent($posId, (int)$nom['nominee_voter_id']);
-                                return;
+                                return (new NominationEngine($fresh))->recordProfileRequestSentAfterDispatch($posId, $nomVoterId);
                             }
-                            $activeNom->markProfileRequestSent($posId, (int)$nom['nominee_voter_id']);
+                            return $activeNom->recordProfileRequestSentAfterDispatch($posId, $nomVoterId);
                         };
-                        if ($activeTenant->isDemo) {
-                            $markSentFn();
+                        $recorded = $activeTenant->isDemo
+                            ? $markSentFn()
+                            : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $markSentFn);
+                        if ($recorded) {
+                            $sent++;
                         } else {
-                            \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $markSentFn);
+                            $failed++;
+                            if ($firstErr === '') {
+                                $firstErr = 'Email was delivered, but nomination record was modified or withdrawn before delivery timestamp could be recorded.';
+                            }
                         }
-                        $sent++;
                     } else {
                         $failed++;
                         if ($firstErr === '') {
@@ -314,7 +382,8 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     ee_session_set($sessKey, 'nomc_email_preview', $preview);
                 }
                 if ($sent > 0 && $failed === 0) {
-                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Passport photo & goals write-up request sent to %d accepted nominee%s.', $sent, $sent === 1 ? '' : 's'));
+                    $skipNote = $skipped > 0 ? sprintf(' (%d skipped due to updated status)', $skipped) : '';
+                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Passport photo & goals write-up request sent to %d accepted nominee%s%s.', $sent, $sent === 1 ? '' : 's', $skipNote));
                 } elseif ($sent > 0) {
                     ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Sent %d request%s (%d failed: %s).', $sent, $sent === 1 ? '' : 's', $failed, $firstErr));
                 } else {

@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.8] - 2026-12-16
+
+### Added
+- **Spoof-Proof Cloudflare Real-IP Resolution (`src/VoteEngine.php`, `bootstrap.php`, `tests/test_voting.php`)** (#180):
+  - Added `VoteEngine::normalizeIp()`, `VoteEngine::ipInCidr()`, and `VoteEngine::isTrustedCloudflareProxy()` covering all 15 published Cloudflare IPv4 CIDRs and 7 IPv6 CIDRs with dual-stack IPv4-mapped IPv6 unwrapping.
+  - Updated `VoteEngine::getTrustedClientIp()` to trust `HTTP_CF_CONNECTING_IP` strictly when `REMOTE_ADDR` matches a published Cloudflare proxy CIDR, ignoring spoofed headers sent from untrusted origins.
+  - Updated `ee_start_session()` in `bootstrap.php` to also honor `HTTP_X_FORWARDED_PROTO === "https"` strictly when behind a trusted Cloudflare proxy.
+  - Added Test 34 in `tests/test_voting.php` verifying trusted IPv4/IPv6/mapped Cloudflare peers, spoofed header rejection, and malformed header fallback.
+
 ## [0.10.7] - 2026-12-15
 
 ### Fixed

@@ -14,6 +14,7 @@ class TenantConfig {
         'tenants', 'fixtures', 'tests', 'scripts', 'practice', 'test_poll',
         'index', 'submit', 'receipt', 'results', 'report', 'telemetry',
         'nominees', 'nominate', 'nominations', 'register', 'jd', 'safeguards', 'guide', 'info', 'media', 'health',
+        'privacy', 'verify', 'scrutineer',
     ];
 
     public const MAX_POSITIONS = 30;
@@ -86,6 +87,8 @@ class TenantConfig {
     public bool $allowSelfNomination;
     public string $publicReportMode;
     public ?array $verifiedMeetingQuorum;
+    public int $maxProxiesPerHolder;
+    public int $piiRetentionDays;
 
     // Feature modules
     public array $modules;
@@ -104,6 +107,11 @@ class TenantConfig {
     public string $appSecret;
     public string $registrarPinHash;
     public string $registrarPinPlain;
+    public string $scrutineerPinHash;
+    public string $scrutineerPinPlain;
+    public string $signingPublicKey;
+    public string $signingSecretKey;
+    public string $signingAlgorithm;
     public string $testVoterToken;
     public string $dbType;
     public string $sqlitePath;
@@ -508,6 +516,12 @@ class TenantConfig {
         $rawPubMode = strtolower(trim((string)($gov['publicReportMode'] ?? 'full_tally')));
         $cfg->publicReportMode = in_array($rawPubMode, self::PUBLIC_REPORT_MODES, true) ? $rawPubMode : 'full_tally';
         $cfg->verifiedMeetingQuorum = ($cfg->electionMode === 'agm' && is_array($gov['verifiedMeetingQuorum'] ?? null)) ? $gov['verifiedMeetingQuorum'] : null;
+        $cfg->maxProxiesPerHolder = array_key_exists('maxProxiesPerHolder', $gov)
+            ? max(0, min(50, (int)$gov['maxProxiesPerHolder']))
+            : 3;
+        $cfg->piiRetentionDays = array_key_exists('piiRetentionDays', $gov)
+            ? max(1, min(3650, (int)$gov['piiRetentionDays']))
+            : 30;
 
         // Modules
         $mods = is_array($data['modules'] ?? null) ? $data['modules'] : [];
@@ -664,6 +678,33 @@ class TenantConfig {
         $cfg->appSecret = (string)($secrets['APP_SECRET'] ?? ($isDemo ? 'ee_societies_elections_demo_secret_v1' : ''));
         $cfg->registrarPinHash = (string)($secrets['REGISTRAR_PIN_HASH'] ?? '');
         $cfg->registrarPinPlain = (string)($secrets['REGISTRAR_PIN'] ?? ($isDemo ? '246810' : ''));
+        $cfg->scrutineerPinHash = (string)($secrets['SCRUTINEER_PIN_HASH'] ?? '');
+        $cfg->scrutineerPinPlain = (string)($secrets['SCRUTINEER_PIN'] ?? ($isDemo ? '135790' : ''));
+
+        $secBlock = is_array($data['security'] ?? null) ? $data['security'] : [];
+        $cfg->signingSecretKey = (string)($secrets['SIGNING_SECRET_KEY'] ?? '');
+        $cfg->signingPublicKey = (string)($secrets['SIGNING_PUBLIC_KEY'] ?? ($secBlock['signingPublicKey'] ?? ''));
+        $cfg->signingAlgorithm = (string)($secBlock['signingAlgorithm'] ?? '');
+        if ($cfg->signingSecretKey === '' && $cfg->appSecret !== '' && function_exists('sodium_crypto_sign_seed_keypair')) {
+            $seed = hash('sha256', 'ee_ed25519_keypair:' . $cfg->tenantId . ':' . $cfg->instanceId . ':' . $cfg->appSecret, true);
+            $kp = sodium_crypto_sign_seed_keypair($seed);
+            $cfg->signingPublicKey = base64_encode(sodium_crypto_sign_publickey($kp));
+            $cfg->signingSecretKey = base64_encode(sodium_crypto_sign_secretkey($kp));
+            $cfg->signingAlgorithm = 'Ed25519';
+        } elseif ($cfg->signingSecretKey !== '' && function_exists('sodium_crypto_sign_detached')) {
+            if ($cfg->signingAlgorithm === '') {
+                $cfg->signingAlgorithm = 'Ed25519';
+            }
+            if ($cfg->signingPublicKey === '') {
+                $rawSk = base64_decode($cfg->signingSecretKey, true);
+                if (is_string($rawSk) && strlen($rawSk) === SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
+                    $cfg->signingPublicKey = base64_encode(sodium_crypto_sign_publickey_from_secretkey($rawSk));
+                }
+            }
+        } else {
+            $cfg->signingAlgorithm = 'HMAC-SHA256';
+        }
+
         $cfg->testVoterToken = $cfg->shortCode . '-TEST-PREVIEW';
 
         $cfg->dbType = (string)($secrets['DB_TYPE'] ?? 'sqlite');
@@ -843,6 +884,60 @@ class TenantConfig {
             return password_verify($submittedPin, $this->registrarPinHash);
         }
         return $this->registrarPinPlain !== '' && hash_equals($this->registrarPinPlain, $submittedPin);
+    }
+
+    public function hasScrutineerAccess(): bool {
+        return $this->scrutineerPinHash !== '' || $this->scrutineerPinPlain !== '';
+    }
+
+    public function verifyScrutineerPin(string $submittedPin): bool {
+        if ($submittedPin === '') {
+            return false;
+        }
+        if ($this->scrutineerPinHash !== '') {
+            return password_verify($submittedPin, $this->scrutineerPinHash);
+        }
+        return $this->scrutineerPinPlain !== '' && hash_equals($this->scrutineerPinPlain, $submittedPin);
+    }
+
+    /**
+     * Sign a canonical JSON/text digest with the tenant's Ed25519 secret key (or HMAC-SHA256 fallback).
+     */
+    public function signDigest(string $message): string {
+        if ($this->signingAlgorithm === 'Ed25519' && $this->signingSecretKey !== '' && function_exists('sodium_crypto_sign_detached')) {
+            $rawSk = base64_decode($this->signingSecretKey, true);
+            if (is_string($rawSk) && strlen($rawSk) === SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
+                return base64_encode(sodium_crypto_sign_detached($message, $rawSk));
+            }
+        }
+        return hash_hmac('sha256', 'ee_tally_seal:' . $this->tenantId . ':' . $message, $this->appSecret);
+    }
+
+    /**
+     * Independently verify a signature over a canonical digest.
+     */
+    public function verifyDigestSignature(string $message, string $signature, ?string $publicKeyB64 = null, ?string $algorithm = null): bool {
+        $alg = $algorithm ?? $this->signingAlgorithm;
+        if ($alg === 'Ed25519' && function_exists('sodium_crypto_sign_verify_detached')) {
+            $pkB64 = $publicKeyB64 ?? $this->signingPublicKey;
+            $rawPk = base64_decode($pkB64, true);
+            $rawSig = base64_decode($signature, true);
+            if (!is_string($rawPk) || !is_string($rawSig)
+                || strlen($rawPk) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
+                || strlen($rawSig) !== SODIUM_CRYPTO_SIGN_BYTES) {
+                return false;
+            }
+            return sodium_crypto_sign_verify_detached($rawSig, $message, $rawPk);
+        }
+        $expected = hash_hmac('sha256', 'ee_tally_seal:' . $this->tenantId . ':' . $message, $this->appSecret);
+        return hash_equals($expected, $signature);
+    }
+
+    public function signingPublicKeyFingerprint(): string {
+        if ($this->signingPublicKey !== '') {
+            return strtoupper(substr(hash('sha256', $this->signingPublicKey), 0, 16));
+        }
+        return strtoupper(substr(hash('sha256', 'hmac:' . $this->tenantId . ':' . $this->instanceId), 0, 16));
     }
 
     public function getPosition(string $positionId): ?array {

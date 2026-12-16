@@ -886,6 +886,38 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         </div>
 
+        <?php if ($tenant->isInReviewMode() && !$pollsFormallyClosed):
+            $preFlight = $engine->runPreFlightDiagnostics();
+        ?>
+            <div style="margin-top:0.85rem;padding:0.85rem 1rem;border-radius:8px;background:#f8fafc;border:1px solid <?= $preFlight['ready'] ? '#bbf7d0' : '#fecaca' ?>;">
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.55rem;">
+                    <strong style="font-size:0.86rem;color:var(--brand-primary-dark);">&#9989; Pre-Flight Election Day Readiness Check</strong>
+                    <span class="status-pill" style="font-size:0.74rem;padding:0.16rem 0.55rem;<?= $preFlight['ready'] ? 'background:#f0fdf4;color:#15803d;border:1px solid #86efac;' : 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;' ?>">
+                        <?= $preFlight['ready']
+                            ? ('Ready to Finalize' . ($preFlight['warnings'] > 0 ? (' (' . $preFlight['warnings'] . ' warning' . ($preFlight['warnings'] === 1 ? '' : 's') . ')') : ''))
+                            : ($preFlight['errors'] . ' blocking issue' . ($preFlight['errors'] === 1 ? '' : 's')) ?>
+                    </span>
+                </div>
+                <ul style="margin:0;padding-left:1.15rem;font-size:0.8rem;line-height:1.6;color:var(--text-secondary);">
+                    <?php foreach ($preFlight['checks'] as $pf): ?>
+                        <?php
+                            $pfColor = match ($pf['status']) {
+                                'pass'  => '#15803d',
+                                'warn'  => '#b45309',
+                                default => '#b91c1c',
+                            };
+                            $pfIcon = match ($pf['status']) {
+                                'pass'  => '&#10003;',
+                                'warn'  => '&#9888;',
+                                default => '&#10007;',
+                            };
+                        ?>
+                        <li><strong style="color:<?= $pfColor ?>;"><?= $pfIcon ?> <?= htmlspecialchars((string)$pf['label']) ?>:</strong> <?= htmlspecialchars((string)$pf['detail']) ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            </div>
+        <?php endif; ?>
+
         <?php if ($isDesignEditable && !$tenant->hasPopulatedCandidates()): ?>
             <div class="alert" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-top:0.85rem;margin-bottom:0;font-size:0.84rem;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.65rem;">
                 <div>
@@ -1363,7 +1395,16 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <h3 class="ballot-title" style="margin:0;"><?= $rosterHeading ?></h3>
             <span class="status-pill" style="font-size:0.74rem;padding:0.18rem 0.55rem;background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;">
                 <?= $isAgmMode ? 'AGM / Meeting Election' : 'Standalone Election' ?>
+                <?php if ($isAgmMode && $tenant->maxProxiesPerHolder > 0): ?>
+                    &bull; Max <?= (int)$tenant->maxProxiesPerHolder ?> Prox<?= (int)$tenant->maxProxiesPerHolder === 1 ? 'y' : 'ies' ?> / Holder
+                <?php endif; ?>
             </span>
+            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.35rem;">
+                <a href="<?= htmlspecialchars($tenant->url('verify')) ?>" class="btn btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.76rem;">&#128274; Verification Board</a>
+                <?php if ($tenant->hasScrutineerAccess()): ?>
+                    <a href="<?= htmlspecialchars($tenant->url('scrutineer')) ?>" class="btn btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.76rem;">&#128065; Scrutineer Console</a>
+                <?php endif; ?>
+            </div>
         </div>
         <div class="roster-table-wrap">
             <table class="<?= $rosterTableClasses ?>">

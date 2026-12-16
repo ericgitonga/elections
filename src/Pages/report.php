@@ -24,6 +24,7 @@ $isRoOrAdmin = (
 
 $isPdfDownload = (isset($_GET['download']) && $_GET['download'] === 'pdf');
 $isAuditPdfDownload = (isset($_GET['download']) && $_GET['download'] === 'audit_pdf');
+$isVerifyBundleDownload = (isset($_GET['download']) && $_GET['download'] === 'verify_bundle');
 $reportUrl = $tenant->url('report');
 
 // 0. Comprehensive System Operations & Audit Log PDF (?download=audit_pdf — strictly RO / Super-Admin only)
@@ -74,9 +75,9 @@ $publicReportMode = $pubSnap['public_report_mode'];
 if ($snapshotResult['gate'] === 'sealed') {
     ee_send_security_headers(true);
     http_response_code(403);
-    if ($isPdfDownload) {
+    if ($isPdfDownload || $isVerifyBundleDownload) {
         header('Content-Type: text/plain; charset=utf-8');
-        exit('Forbidden: Official election report PDF is sealed until polls are formally closed.');
+        exit('Forbidden: Official election report and verification bundle are sealed until polls are formally closed.');
     }
     $pageTitle = 'Election Report Sealed';
     $pageSubtitle = 'Ballot Box Currently Sealed';
@@ -99,7 +100,7 @@ if ($snapshotResult['gate'] === 'sealed') {
 if ($snapshotResult['gate'] === 'unpublished') {
     ee_send_security_headers(true);
     http_response_code(403);
-    if ($isPdfDownload) {
+    if ($isPdfDownload || $isVerifyBundleDownload) {
         header('Content-Type: text/plain; charset=utf-8');
         exit('Forbidden: Official election results have not yet been published to members by the Returning Officer.');
     }
@@ -122,6 +123,21 @@ if ($snapshotResult['gate'] === 'unpublished') {
 
 $report = $snapshotResult['report'];
 $isPublicWinnersOnly = (!$isRoOrAdmin && $publicReportMode === 'winners_only');
+
+// 3b. Direct JSON Cryptographic Verification Bundle Download (?download=verify_bundle — #206)
+if ($isVerifyBundleDownload) {
+    $bundle = $engine->runInReadSnapshot(static fn() => $engine->getVerificationBundle(!$isPublicWinnersOnly));
+    $jsonBytes = (string)json_encode($bundle, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $slugSafe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenant->tenantId);
+    $fileName = $slugSafe . '_Verification_Bundle_' . date('Ymd_His') . '.json';
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: attachment; filename="' . $fileName . '"');
+    header('Content-Length: ' . (string)strlen($jsonBytes));
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, private');
+    echo $jsonBytes;
+    exit;
+}
 
 // 3. Direct Binary PDF Download (?download=pdf)
 if ($isPdfDownload) {
@@ -170,6 +186,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;">
         <a href="<?= htmlspecialchars($reportUrl . '?download=pdf') ?>" class="btn btn-primary" style="padding:0.45rem 0.95rem;font-size:0.84rem;">&#11015; <?= $isPublicWinnersOnly ? 'Download Winners PDF' : 'Download Report PDF' ?></a>
+        <a href="<?= htmlspecialchars($reportUrl . '?download=verify_bundle') ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.84rem;">&#128274; Verification JSON</a>
         <?php if ($isRoOrAdmin): ?>
             <a href="<?= htmlspecialchars($reportUrl . '?download=audit_pdf') ?>" class="btn btn-secondary" style="padding:0.45rem 0.85rem;font-size:0.84rem;">&#128220; Operations &amp; Audit PDF</a>
         <?php endif; ?>
@@ -398,6 +415,30 @@ require EE_ROOT . '/src/Views/layout_top.php';
             <?php endforeach; ?>
         </div>
     <?php endforeach; ?>
+</section>
+<?php endif; ?>
+
+<?php $prov = is_array($report['provenance'] ?? null) ? $report['provenance'] : []; ?>
+<?php if (!empty($prov)): ?>
+<!-- SECTION 3b: Cryptographic Verification & Data Provenance Seal (#206, #211) -->
+<section class="card" style="margin-bottom:1.5rem;">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.65rem;">
+        <h3 class="ballot-title" style="font-size:1.05rem;margin:0;">Cryptographic Verification &amp; Provenance Seal</h3>
+        <a href="<?= htmlspecialchars($tenant->url('verify')) ?>" class="btn btn-secondary no-print" style="padding:0.35rem 0.75rem;font-size:0.8rem;">Open Verification Board &rarr;</a>
+    </div>
+    <p style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:0.75rem;line-height:1.55;">
+        Source Snapshot: <strong><?= htmlspecialchars((string)($prov['source_snapshot'] ?? '')) ?></strong>
+        &bull; Invariants: <strong style="color:<?= !empty($prov['invariants_verified']) ? '#15803d' : '#b91c1c' ?>;"><?= !empty($prov['invariants_verified']) ? ('Verified (' . (int)($prov['invariants_count'] ?? 0) . '/' . (int)($prov['invariants_count'] ?? 0) . ')') : 'Failed' ?></strong>
+        &bull; Seal: <strong style="color:<?= !empty($prov['signature_verified']) ? '#15803d' : '#475569' ?>;"><?= !empty($prov['signature_verified']) ? 'Authentic (' . htmlspecialchars((string)($prov['signature_algorithm'] ?? '')) . ')' : 'Pending' ?></strong>
+    </p>
+    <div style="background:#0f172a;color:#e2e8f0;border-radius:8px;padding:0.8rem 1rem;font-family:monospace;font-size:0.74rem;line-height:1.65;overflow-x:auto;">
+        <div><strong style="color:#f6c95e;">KEY FINGERPRINT:</strong> <?= htmlspecialchars((string)($prov['key_fingerprint'] ?? '')) ?> (<?= htmlspecialchars((string)($prov['signature_algorithm'] ?? '')) ?>)</div>
+        <div><strong style="color:#f6c95e;">MERKLE ROOT:</strong> <?= htmlspecialchars((string)($prov['merkle_root'] ?? '')) ?></div>
+        <div><strong style="color:#f6c95e;">CHAIN TIP:</strong> <?= htmlspecialchars((string)($prov['chain_tip'] ?? '')) ?></div>
+        <?php if (!empty($prov['signature'])): ?>
+            <div><strong style="color:#86efac;">CLOSURE SIGNATURE:</strong> <?= htmlspecialchars((string)$prov['signature']) ?></div>
+        <?php endif; ?>
+    </div>
 </section>
 <?php endif; ?>
 

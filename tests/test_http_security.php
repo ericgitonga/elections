@@ -402,7 +402,8 @@ try {
         preg_match('/data-human-proof="([0-9a-f]{64})"/', $setupPage['body'], $hm);
         assert_ok(!empty($hm[1]), 'Human proof attribute present');
 
-        $regResp = http_req('POST', "{$baseUrl}/setup", [
+        // 5a-0. Self-registration without DPA s.32 privacy consent checkbox must be rejected (HTTP 400)
+        $noConsentResp = http_req('POST', "{$baseUrl}/setup", [
             'login_csrf_token' => $regCsrf,
             'auth_action'      => 'self_register',
             'reg_trap'         => $regTrap,
@@ -412,6 +413,23 @@ try {
             'reg_org'          => 'Karen Golf Society',
             'reg_email'        => 'wanjiru@karengolf.ke',
             'reg_password'     => 'KarenPass#2027',
+        ], $cc);
+        assert_ok($noConsentResp['status'] === 400 && str_contains($noConsentResp['body'], 'Data Protection'), '#203: Missing privacy consent checkbox rejected with HTTP 400');
+
+        // Re-extract fresh single-use reg_trap & human proof after the rejected form re-renders
+        $regTrap2 = extract_input($noConsentResp['body'], 'reg_trap');
+        preg_match('/data-human-proof="([0-9a-f]{64})"/', $noConsentResp['body'], $hm2);
+        $regResp = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'    => extract_input($noConsentResp['body'], 'login_csrf_token'),
+            'auth_action'         => 'self_register',
+            'reg_trap'            => $regTrap2,
+            'reg_human'           => $hm2[1] ?? $hm[1],
+            'website'             => '',
+            'reg_name'            => 'Wanjiru Kamau',
+            'reg_org'             => 'Karen Golf Society',
+            'reg_email'           => 'wanjiru@karengolf.ke',
+            'reg_password'        => 'KarenPass#2027',
+            'reg_privacy_consent' => '1',
         ], $cc);
         assert_ok($regResp['status'] === 200 && str_contains($regResp['body'], 'pending administrator approval'), 'Self-registration enters pending approval state');
 
@@ -2871,6 +2889,202 @@ try {
         ], $adminC);
         assert_ok($goodPurge['status'] === 303, 'Matching expected_instance_id purge redirects cleanly');
         assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 404, 'R7-A5: Organization purged cleanly when expected_instance_id matches');
+    });
+
+    // =========================================================================
+    // HTTP TEST 28: Section 29 /privacy (#201), /verify Bulletin Board & Bundle (#206), Read-Only /scrutineer RBAC (#207)
+    // =========================================================================
+    http_test('Section 29 /privacy, Public /verify Bulletin Board & Isolated Read-Only /scrutineer Console', function () use ($baseUrl, $adminPass) {
+        $pubC = [];
+        $adminC = [];
+        $scrutC = [];
+        $roC = [];
+
+        // 28a. Root /privacy returns 200 with Section 29 Controller/Processor, Sub-Processor & Retention tables and zero external CDN links
+        $rootPriv = http_req('GET', "{$baseUrl}/privacy", [], $pubC);
+        assert_ok(
+            $rootPriv['status'] === 200
+            && str_contains($rootPriv['body'], 'Section 29 of the Kenya Data Protection Act, 2019')
+            && str_contains($rootPriv['body'], 'Angry Hosting')
+            && str_contains($rootPriv['body'], 'Cloudflare')
+            && str_contains($rootPriv['body'], 'Office of the Data Protection Commissioner'),
+            '#201: Root /privacy serves non-collapsed Section 29 notice with sub-processor & retention tables'
+        );
+        assert_ok(
+            !preg_match('#<(?:link|script)\b[^>]*(?:href|src)="https?://#i', $rootPriv['body']),
+            '#201: /privacy loads zero external CDN stylesheets or scripts'
+        );
+
+        // 28b. Instantiate an active organization with a dedicated Scrutineer PIN & max_proxies_per_holder=2
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $sWizard = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sCsrf = extract_input($sWizard['body'], 'csrf_token');
+
+        $vSlug = 'verif-scrut-' . bin2hex(random_bytes(3));
+        $mkOrg = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $sCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'agm',
+            'org_name'               => 'Verifiable Guild Kenya',
+            'tenant_slug'            => $vSlug,
+            'short_code'             => 'VGK',
+            'election_title'         => 'VGK AGM 2027',
+            'polls_open_at'          => date('Y-m-d\TH:i', time() - 3600),
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'polls_status_override'  => 'open',
+            'max_proxies_per_holder' => '2',
+            'registrar_pin'          => 'VgkRoPin#2027',
+            'scrutineer_pin'         => 'VgkScrut#2027',
+            'initial_billing_status' => 'active',
+            'mod_safeguards'         => '1',
+            'voter_csv_text'         => "Name,Email,Phone,Group,Eligible\nAmina K,amina.secret@vgk.org,+254701001,Member,Y\nBrian O,brian.secret@vgk.org,+254701002,Member,Y",
+            'positions'              => [[
+                'title'      => 'Chairperson',
+                'seats'      => '1',
+                'min'        => '1',
+                'max'        => '1',
+                'candidates' => [
+                    ['name' => 'Candidate Alpha'],
+                    ['name' => 'Candidate Beta'],
+                ],
+            ]],
+        ], $adminC);
+        assert_ok($mkOrg['status'] === 303, 'Instantiated /' . $vSlug . '/ with Scrutineer PIN');
+
+        // 28c. Tenant /<slug>/privacy renders organization-specific Data Controller details
+        $tPriv = http_req('GET', "{$baseUrl}/{$vSlug}/privacy", [], $pubC);
+        assert_ok(
+            $tPriv['status'] === 200
+            && str_contains($tPriv['body'], 'Verifiable Guild Kenya')
+            && str_contains($tPriv['body'], 'Data Controller'),
+            '#201: Tenant /<slug>/privacy contextualizes organization as Data Controller'
+        );
+
+        // 28d. Scrutineer console sign-in, read-only visibility, zero PII/tallies & strict isolation from RO/Telemetry
+        $scGet = http_req('GET', "{$baseUrl}/{$vSlug}/scrutineer", [], $scrutC);
+        $scCsrf = extract_input($scGet['body'], 'scrutineer_csrf');
+        assert_ok($scGet['status'] === 200 && $scCsrf !== '', '#207: Scrutineer login gate renders');
+
+        $scBad = http_req('POST', "{$baseUrl}/{$vSlug}/scrutineer", [
+            'scrutineer_csrf' => $scCsrf,
+            'action'          => 'scrutineer_login',
+            'scrutineer_pin'  => 'VgkRoPin#2027', // RO PIN must NOT unlock scrutineer console
+        ], $scrutC);
+        assert_ok(str_contains($scBad['body'], 'Invalid Scrutineer PIN'), '#207: RO PIN rejected by Scrutineer login');
+
+        $scLogin = http_req('POST', "{$baseUrl}/{$vSlug}/scrutineer", [
+            'scrutineer_csrf' => $scCsrf,
+            'action'          => 'scrutineer_login',
+            'scrutineer_pin'  => 'VgkScrut#2027',
+        ], $scrutC);
+        assert_ok($scLogin['status'] === 303, '#207: Valid Scrutineer PIN redirects cleanly');
+
+        $scFeed = http_req('GET', "{$baseUrl}/{$vSlug}/scrutineer", [], $scrutC);
+        assert_ok(
+            $scFeed['status'] === 200
+            && str_contains($scFeed['body'], 'Independent Audit Feed')
+            && str_contains($scFeed['body'], 'LIVE MERKLE ROOT')
+            && !str_contains($scFeed['body'], 'amina.secret@vgk.org')
+            && !str_contains($scFeed['body'], 'Candidate Alpha'),
+            '#207: Scrutineer console shows live Merkle root & turnout with ZERO voter emails and ZERO interim tallies'
+        );
+
+        // Scrutineer session MUST NOT have access to /telemetry or RO /results dashboard
+        $scTel = http_req('GET', "{$baseUrl}/{$vSlug}/telemetry", [], $scrutC);
+        assert_ok($scTel['status'] === 403, '#207: Scrutineer session denied HTTP 403 on /telemetry');
+        $scRo = http_req('GET', "{$baseUrl}/{$vSlug}/results", [], $scrutC);
+        assert_ok(
+            str_contains($scRo['body'], 'Returning Officer') && str_contains($scRo['body'], 'ro-pin-input'),
+            '#207: Scrutineer session does not inherit RO privileges on /results'
+        );
+
+        // 28e. Finalize design as RO, cast a ballot, verify /verify + ?download=verify_bundle gates before and after closure
+        $roGet = http_req('GET', "{$baseUrl}/{$vSlug}/results", [], $roC);
+        $roLoginCsrf = extract_input($roGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/{$vSlug}/results", [
+            'login_csrf_token' => $roLoginCsrf,
+            'pin'              => 'VgkRoPin#2027',
+        ], $roC);
+        $roDash = http_req('GET', "{$baseUrl}/{$vSlug}/results", [], $roC);
+        assert_ok(str_contains($roDash['body'], 'Pre-Flight Election Day Readiness Check'), '#209: RO Review Mode renders Pre-Flight Readiness Check');
+        $roCsrf = extract_input($roDash['body'], 'csrf_token');
+
+        http_req('POST', "{$baseUrl}/{$vSlug}/results", [
+            'csrf_token'      => $roCsrf,
+            'action'          => 'finalize_design',
+            'reset_test_data' => '1',
+        ], $roC);
+
+        // Export voter codes CSV as RO to grab Amina's live access code
+        $csvRes = http_req('GET', "{$baseUrl}/{$vSlug}/results?export=dispatch", [], $roC);
+        preg_match('/VGK-[A-Z0-9]{6}-[A-Z0-9]{6}/', $csvRes['body'], $codeM);
+        assert_ok(!empty($codeM[0]), 'Retrieved live voter access code for verification test');
+
+        $vC = [];
+        $vGet = http_req('GET', "{$baseUrl}/{$vSlug}/", [], $vC);
+        $vCsrf = extract_input($vGet['body'], 'csrf_token');
+        $vProof = extract_input($vGet['body'], 'form_proof');
+        $vBallot = http_req('POST', "{$baseUrl}/{$vSlug}/", [
+            'csrf_token' => $vCsrf,
+            'form_proof' => $vProof,
+            'token'      => $codeM[0],
+        ], $vC);
+        $bCsrf = extract_input($vBallot['body'], 'csrf_token');
+        $castResp = http_req('POST', "{$baseUrl}/{$vSlug}/submit", [
+            'csrf_token'       => $bCsrf,
+            'token'            => $codeM[0],
+            'ballot_type'      => 'primary',
+            'selections'       => ['chairperson' => ['Candidate Alpha']],
+            'ballot_form_tail' => '1',
+        ], $vC);
+        assert_ok($castResp['status'] === 303 && str_contains($castResp['location'], '/receipt?id=VGK-'), '#206: Cast ballot redirects to receipt');
+        preg_match('/VGK-[0-9A-F]{12,16}/', $castResp['location'], $bidM);
+        assert_ok(!empty($bidM[0]), '#206: Cast ballot issued valid ballot receipt ID');
+        $ballotRef = $bidM[0];
+
+        // Before closure: ?download=verify_bundle must return 403 and public /verify lookup must stay gated
+        $bundlePre = http_req('GET', "{$baseUrl}/{$vSlug}/report?download=verify_bundle", [], $pubC);
+        assert_ok($bundlePre['status'] === 403, '#206: Verification bundle gated with HTTP 403 before poll closure');
+        $verPre = http_req('GET', "{$baseUrl}/{$vSlug}/verify?ballot_id=" . urlencode($ballotRef), [], $pubC);
+        assert_ok($verPre['status'] === 200 && str_contains($verPre['body'], 'opens automatically once polls are formally closed'), '#206: Public receipt lookup gated before poll closure');
+
+        // Close polls & publish results
+        http_req('POST', "{$baseUrl}/{$vSlug}/results", [
+            'csrf_token' => $roCsrf,
+            'action'     => 'close_polls',
+        ], $roC);
+        http_req('POST', "{$baseUrl}/{$vSlug}/results", [
+            'csrf_token'         => $roCsrf,
+            'action'             => 'publish_results',
+            'publish_state'      => '1',
+            'public_report_mode' => 'full_tally',
+        ], $roC);
+
+        // After closure & publication: /verify confirms receipt inclusion and ?download=verify_bundle returns verified JSON
+        $verPost = http_req('GET', "{$baseUrl}/{$vSlug}/verify?ballot_id=" . urlencode($ballotRef), [], $pubC);
+        assert_ok(
+            $verPost['status'] === 200
+            && str_contains($verPost['body'], 'Receipt Verified on Immutable Ledger')
+            && !str_contains($verPost['body'], 'Candidate Alpha'),
+            '#206: Public /verify confirms receipt inclusion after closure without exposing selections'
+        );
+        $bundlePost = http_req('GET', "{$baseUrl}/{$vSlug}/report?download=verify_bundle", [], $pubC);
+        $bundleJson = json_decode($bundlePost['body'], true);
+        assert_ok(
+            $bundlePost['status'] === 200
+            && is_array($bundleJson)
+            && !empty($bundleJson['signature_verified'])
+            && !empty($bundleJson['invariants']['ok'])
+            && (int)($bundleJson['ballots_count'] ?? 0) === 1,
+            '#206/#210: Public ?download=verify_bundle returns valid JSON with verified signature & invariants'
+        );
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

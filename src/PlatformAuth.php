@@ -10,6 +10,8 @@ use PDO;
  * and Proof-of-Payment submissions for unlocking organizations from Sandbox to Live.
  */
 class PlatformAuth {
+    public const CURRENT_PRIVACY_POLICY_VERSION = '2026-12-16-dpa-v1';
+
     private static function pdo(): PDO {
         return Database::forPlatform();
     }
@@ -24,7 +26,9 @@ class PlatformAuth {
         string $orgHint,
         string $password,
         string $createdBy = 'admin',
-        bool $autoApprove = true
+        bool $autoApprove = true,
+        string $policyVersion = '',
+        ?string $consentAcceptedAt = null
     ): array {
         $email = self::normalizeEmail($email);
         $fullName = trim($fullName);
@@ -50,10 +54,15 @@ class PlatformAuth {
         $now = date('Y-m-d H:i:s');
         $status = $autoApprove ? 'approved' : 'pending';
         $hash = password_hash($password, PASSWORD_DEFAULT);
+        $effPolicyVersion = trim($policyVersion);
+        $effConsentAt = $consentAcceptedAt;
+        if ($effPolicyVersion !== '' && $effConsentAt === null) {
+            $effConsentAt = $now;
+        }
 
         $stmt = $pdo->prepare('
-            INSERT INTO platform_users (email, full_name, organization_hint, password_hash, role, status, created_by, created_at, approved_at)
-            VALUES (:email, :name, :org, :hash, :role, :status, :created_by, :created_at, :approved_at)
+            INSERT INTO platform_users (email, full_name, organization_hint, password_hash, role, status, created_by, created_at, approved_at, policy_version, consent_accepted_at)
+            VALUES (:email, :name, :org, :hash, :role, :status, :created_by, :created_at, :approved_at, :policy_ver, :consent_at)
         ');
         $stmt->execute([
             ':email'       => $email,
@@ -65,13 +74,15 @@ class PlatformAuth {
             ':created_by'  => $createdBy === 'admin' ? 'admin' : 'self',
             ':created_at'  => $now,
             ':approved_at' => $autoApprove ? $now : null,
+            ':policy_ver'  => mb_substr($effPolicyVersion, 0, 64),
+            ':consent_at'  => $effConsentAt,
         ]);
 
         return self::getUserById((int)$pdo->lastInsertId()) ?? [];
     }
 
     public static function getUserById(int $id): ?array {
-        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version FROM platform_users WHERE id = :id LIMIT 1');
+        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at FROM platform_users WHERE id = :id LIMIT 1');
         $stmt->execute([':id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row ?: null;
@@ -79,7 +90,7 @@ class PlatformAuth {
 
     public static function listUsers(): array {
         return self::pdo()->query('
-            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version
+            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at
             FROM platform_users
             ORDER BY CASE status WHEN \'pending\' THEN 0 WHEN \'approved\' THEN 1 ELSE 2 END, id DESC
         ')->fetchAll(PDO::FETCH_ASSOC);
@@ -804,6 +815,24 @@ class PlatformAuth {
             $pdo = self::pdo();
             $pdo->exec('BEGIN IMMEDIATE');
             try {
+                // Block cross-tenant replay of any already approved or active pending transaction reference (#200 L1-MED-02)
+                $dupRefStmt = $pdo->prepare("
+                    SELECT id, tenant_slug, status
+                    FROM payment_submissions
+                    WHERE UPPER(TRIM(transaction_ref)) = :ref
+                      AND status IN ('approved', 'pending')
+                    LIMIT 1
+                ");
+                $dupRefStmt->execute([':ref' => $transactionRef]);
+                $dupRef = $dupRefStmt->fetch(PDO::FETCH_ASSOC);
+                if ($dupRef) {
+                    throw new InvalidArgumentException(sprintf(
+                        "Payment reference '%s' has already been submitted (%s) and cannot be reused across organizations.",
+                        $transactionRef,
+                        (string)$dupRef['status']
+                    ));
+                }
+
                 $stmt = $pdo->prepare('
                     INSERT INTO payment_submissions
                         (tenant_slug, tenant_instance_id, submitted_by_user_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, notes, receipt_filename, status, submitted_at)
@@ -905,6 +934,31 @@ class PlatformAuth {
                 }
                 if ($recordedInst !== '' && !hash_equals($tenant->instanceId, $recordedInst)) {
                     throw new InvalidArgumentException('This payment submission belongs to an archived/purged instance of this organization and cannot be applied.');
+                }
+                if ($decision === 'approved') {
+                    // Enforce cross-tenant transaction_ref uniqueness before activating (#200 L1-MED-02)
+                    $subRef = strtoupper(trim((string)($sub['transaction_ref'] ?? '')));
+                    if ($subRef !== '') {
+                        $dupApprovedStmt = $pdo->prepare("
+                            SELECT id, tenant_slug
+                            FROM payment_submissions
+                            WHERE UPPER(TRIM(transaction_ref)) = :ref
+                              AND status = 'approved'
+                              AND id != :id
+                            LIMIT 1
+                        ");
+                        $dupApprovedStmt->execute([':ref' => $subRef, ':id' => $id]);
+                        $dupApp = $dupApprovedStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($dupApp) {
+                            throw new InvalidArgumentException(sprintf(
+                                "Cannot approve payment #%d: transaction reference '%s' was already approved for organization '%s' (#%d).",
+                                $id,
+                                $subRef,
+                                (string)$dupApp['tenant_slug'],
+                                (int)$dupApp['id']
+                            ));
+                        }
+                    }
                 }
                 if ($tenant->isLiveProduction()) {
                     // Never downgrade or re-reset an already active live election

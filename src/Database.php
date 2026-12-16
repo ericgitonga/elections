@@ -8,8 +8,8 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
-    private const TENANT_SCHEMA_VERSION = 3;
-    private const PLATFORM_SCHEMA_VERSION = 2;
+    private const TENANT_SCHEMA_VERSION = 4;
+    private const PLATFORM_SCHEMA_VERSION = 3;
 
     /** @var array<string, PDO> */
     private static array $instances = [];
@@ -81,7 +81,9 @@ class Database {
                     created_by TEXT NOT NULL DEFAULT 'self',
                     created_at DATETIME NOT NULL,
                     approved_at DATETIME NULL,
-                    session_version INTEGER NOT NULL DEFAULT 1
+                    session_version INTEGER NOT NULL DEFAULT 1,
+                    policy_version TEXT NOT NULL DEFAULT '',
+                    consent_accepted_at DATETIME NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_platform_users_status ON platform_users(status);
 
@@ -104,16 +106,28 @@ class Database {
                 );
                 CREATE INDEX IF NOT EXISTS idx_payment_tenant ON payment_submissions(tenant_slug);
                 CREATE INDEX IF NOT EXISTS idx_payment_status ON payment_submissions(status);
+                CREATE INDEX IF NOT EXISTS idx_payment_ref_status ON payment_submissions(transaction_ref, status);
             ");
                 // Serialized schema migrations for existing platform databases under exclusive write lock
                 $userCols = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                 $payCols = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-                if (!in_array('session_version', $userCols, true) || !in_array('tenant_instance_id', $payCols, true)) {
+                if (
+                    !in_array('session_version', $userCols, true)
+                    || !in_array('policy_version', $userCols, true)
+                    || !in_array('consent_accepted_at', $userCols, true)
+                    || !in_array('tenant_instance_id', $payCols, true)
+                ) {
                     $pdo->exec('BEGIN IMMEDIATE');
                     try {
                         $userColsLocked = array_column($pdo->query('PRAGMA table_info(platform_users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                         if (!in_array('session_version', $userColsLocked, true)) {
                             $pdo->exec('ALTER TABLE platform_users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1');
+                        }
+                        if (!in_array('policy_version', $userColsLocked, true)) {
+                            $pdo->exec("ALTER TABLE platform_users ADD COLUMN policy_version TEXT NOT NULL DEFAULT ''");
+                        }
+                        if (!in_array('consent_accepted_at', $userColsLocked, true)) {
+                            $pdo->exec('ALTER TABLE platform_users ADD COLUMN consent_accepted_at DATETIME NULL');
                         }
                         $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                         if (!in_array('tenant_instance_id', $payColsLocked, true)) {
@@ -127,6 +141,7 @@ class Database {
                         }
                     }
                 }
+                $pdo->exec('CREATE INDEX IF NOT EXISTS idx_payment_ref_status ON payment_submissions(transaction_ref, status)');
                 $pdo->exec('PRAGMA user_version = ' . self::PLATFORM_SCHEMA_VERSION);
             }
             self::$platformInstance = $pdo;
@@ -222,7 +237,10 @@ class Database {
 
                 CREATE TABLE IF NOT EXISTS ballots (
                     ballot_id TEXT PRIMARY KEY,
-                    cast_date TEXT NOT NULL
+                    cast_date TEXT NOT NULL,
+                    chain_seq INTEGER NOT NULL DEFAULT 0,
+                    prev_hash TEXT NOT NULL DEFAULT '',
+                    ballot_hash TEXT NOT NULL DEFAULT ''
                 ) WITHOUT ROWID;
 
                 CREATE TABLE IF NOT EXISTS votes (
@@ -302,6 +320,9 @@ class Database {
                     round_id INTEGER NOT NULL,
                     ballot_id TEXT NOT NULL,
                     cast_date TEXT NOT NULL,
+                    chain_seq INTEGER NOT NULL DEFAULT 0,
+                    prev_hash TEXT NOT NULL DEFAULT '',
+                    ballot_hash TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (round_id, ballot_id)
                 ) WITHOUT ROWID;
 
@@ -448,6 +469,40 @@ class Database {
                     throw $migErr;
                 }
             }
+            // Upgrade legacy v3 ballots & runoff_ballots tables with SHA-256 hash-chain columns (#206)
+            $ballotCols = array_column($pdo->query('PRAGMA table_info(ballots)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            $rbCols = array_column($pdo->query('PRAGMA table_info(runoff_ballots)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (!in_array('ballot_hash', $ballotCols, true) || !in_array('ballot_hash', $rbCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $bColsLocked = array_column($pdo->query('PRAGMA table_info(ballots)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (!in_array('chain_seq', $bColsLocked, true)) {
+                        $pdo->exec('ALTER TABLE ballots ADD COLUMN chain_seq INTEGER NOT NULL DEFAULT 0');
+                    }
+                    if (!in_array('prev_hash', $bColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE ballots ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''");
+                    }
+                    if (!in_array('ballot_hash', $bColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE ballots ADD COLUMN ballot_hash TEXT NOT NULL DEFAULT ''");
+                    }
+                    $rbColsLocked = array_column($pdo->query('PRAGMA table_info(runoff_ballots)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (!in_array('chain_seq', $rbColsLocked, true)) {
+                        $pdo->exec('ALTER TABLE runoff_ballots ADD COLUMN chain_seq INTEGER NOT NULL DEFAULT 0');
+                    }
+                    if (!in_array('prev_hash', $rbColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE runoff_ballots ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''");
+                    }
+                    if (!in_array('ballot_hash', $rbColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE runoff_ballots ADD COLUMN ballot_hash TEXT NOT NULL DEFAULT ''");
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $chainMigErr) {
+                    @$pdo->exec('ROLLBACK');
+                    if (stripos($chainMigErr->getMessage(), 'duplicate column') === false) {
+                        throw $chainMigErr;
+                    }
+                }
+            }
             // Backfill ballots & runoff_ballots header tables for any legacy cast ballots
             $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
             $pdo->exec('INSERT OR IGNORE INTO runoff_ballots (round_id, ballot_id, cast_date) SELECT round_id, ballot_id, MIN(cast_date) FROM runoff_votes GROUP BY round_id, ballot_id');
@@ -476,7 +531,10 @@ class Database {
 
                 CREATE TABLE IF NOT EXISTS ballots (
                     ballot_id VARCHAR(64) PRIMARY KEY,
-                    cast_date VARCHAR(20) NOT NULL
+                    cast_date VARCHAR(20) NOT NULL,
+                    chain_seq INT NOT NULL DEFAULT 0,
+                    prev_hash VARCHAR(64) NOT NULL DEFAULT '',
+                    ballot_hash VARCHAR(64) NOT NULL DEFAULT ''
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
                 CREATE TABLE IF NOT EXISTS votes (
@@ -552,6 +610,9 @@ class Database {
                     round_id INT NOT NULL,
                     ballot_id VARCHAR(64) NOT NULL,
                     cast_date VARCHAR(20) NOT NULL,
+                    chain_seq INT NOT NULL DEFAULT 0,
+                    prev_hash VARCHAR(64) NOT NULL DEFAULT '',
+                    ballot_hash VARCHAR(64) NOT NULL DEFAULT '',
                     PRIMARY KEY (round_id, ballot_id),
                     INDEX idx_runoff_ballots_round (round_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

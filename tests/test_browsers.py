@@ -977,6 +977,37 @@ def main() -> int:
             dp_ctx.close()
             print("PASSED")
 
+            # 4l. Standalone Section 29 /privacy, /demo/verify & /demo/scrutineer render with zero external network requests (#201, #206, #207)
+            print("[E2E 4l] /privacy, /demo/verify & /demo/scrutineer — zero external requests... ", end="", flush=True)
+            priv_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            priv_page = priv_ctx.new_page()
+            external_reqs = []
+            page_errors = []
+            priv_page.on("request", lambda req: external_reqs.append(req.url) if not req.url.startswith(base_url) and not req.url.startswith("data:") else None)
+            priv_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            priv_resp = priv_page.goto(f"{base_url}/privacy", wait_until="networkidle")
+            assert priv_resp is not None and priv_resp.status == 200
+            priv_txt = priv_page.inner_text("body")
+            assert "Section 29" in priv_txt and "Angry Hosting" in priv_txt and "Cloudflare" in priv_txt
+
+            ver_resp = priv_page.goto(f"{base_url}/demo/verify", wait_until="networkidle")
+            assert ver_resp is not None and ver_resp.status == 200
+            ver_txt = priv_page.inner_text("body")
+            assert "MERKLE ROOT" in ver_txt and "Mechanical Accounting Invariant Report" in ver_txt
+
+            scrut_resp = priv_page.goto(f"{base_url}/demo/scrutineer", wait_until="networkidle")
+            assert scrut_resp is not None and scrut_resp.status == 200
+            priv_page.fill("#scrutineer_pin", "135790")
+            priv_page.click("button:has-text('Open Read-Only Audit Console')")
+            priv_page.wait_for_selector("text=Independent Audit Feed", timeout=8000)
+            assert "LIVE MERKLE ROOT" in priv_page.inner_text("body")
+            assert len(external_reqs) == 0, f"Unexpected external network requests: {external_reqs}"
+            assert len(page_errors) == 0, f"Unexpected JS page errors: {page_errors}"
+
+            priv_ctx.close()
+            print("PASSED")
+
             browser.close()
 
             # 5. Firefox Desktop (skip ONLY if browser binary is not installed; never swallow assertion failures, #193 R1-02)

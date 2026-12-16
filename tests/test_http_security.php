@@ -1471,11 +1471,17 @@ try {
             'Super-Admin Adjust Freeze unlocked Review Mode and restored + Add Voters drawer'
         );
 
-        // 14e. Purge via /admin also clears /setup cached banner
+        // 14e. Purge via /admin also clears /setup cached banner (binding real expected_instance_id)
+        $reproInst = '';
+        if (preg_match('/name="slug" value="agaa-repro">\s*<input type="hidden" name="expected_instance_id" value="([^"]+)"/', $adminAfter['body'], $mInst)) {
+            $reproInst = $mInst[1];
+        }
+        assert_ok($reproInst !== '', 'Admin purge form renders non-empty expected_instance_id for agaa-repro');
         http_req('POST', "{$baseUrl}/admin", [
-            'csrf_token'   => $adminCsrf,
-            'admin_action' => 'purge_tenant',
-            'slug'         => 'agaa-repro',
+            'csrf_token'           => $adminCsrf,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => 'agaa-repro',
+            'expected_instance_id' => $reproInst,
         ], $adminC);
         $setupFinal = http_req('GET', "{$baseUrl}/setup", [], $adminC);
         assert_ok(!str_contains($setupFinal['body'], 'Live Election Ready'), 'Purging via /admin also clears stale /setup banner');
@@ -2647,6 +2653,224 @@ try {
             && !str_contains($cleanNext['body'], 'draft-preserve-2027'),
             'One-time draft is cleared on subsequent clean GET /setup'
         );
+    });
+
+    // HTTP 26: Codex Pairing Regressions — Receipt shared-device isolation, one-time selections consumption,
+    // no-print coercion protection (#182, #183), and explicit no-JS ballot decision + strict runoff_abstain (#188)
+    http_test('Receipt consumes selections_summary once, applies no-print, clears on next voter auth, and submit enforces explicit decision', function () use ($baseUrl) {
+        $sharedC = [];
+        $g1 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0014", [], $sharedC);
+        $p1 = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => extract_input($g1['body'], 'csrf_token'),
+            'form_proof' => extract_input($g1['body'], 'form_proof'),
+            'token'      => 'DEMO-VOTR-0014',
+        ], $sharedC);
+        assert_ok($p1['status'] === 200, 'Voter 1 opened Demo ballot');
+        $cast1 = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'                => extract_input($p1['body'], 'csrf_token'),
+            'token'                     => 'DEMO-VOTR-0014',
+            'ballot_type'               => 'primary',
+            'require_explicit_decision' => '1',
+            'selections'                => ['chairperson' => ['Aaron Brady']],
+            'abstain'                   => ['general_committee' => '1'],
+            'ballot_form_tail'          => '1',
+        ], $sharedC);
+        assert_ok($cast1['status'] === 303 && str_contains($cast1['location'], '/receipt?id=DEMO-'), 'Voter 1 ballot redirects to receipt');
+        $recUrl = $baseUrl . $cast1['location'];
+
+        // First render displays selections_summary with no-print class & stable data-testid
+        $r1 = http_req('GET', $recUrl, [], $sharedC);
+        assert_ok(
+            $r1['status'] === 200
+            && str_contains($r1['body'], 'data-testid="receipt-selections-summary"')
+            && str_contains($r1['body'], 'class="no-print receipt-selections-summary"')
+            && str_contains($r1['body'], 'Aaron Brady')
+            && str_contains($r1['body'], 'Abstained (no selection recorded)'),
+            'First authorized render shows no-print selections_summary with chosen candidate and abstention'
+        );
+
+        // Second reload on same browser MUST NOT re-display candidate selections (consumed after first render, #182 D-01)
+        $r2 = http_req('GET', $recUrl, [], $sharedC);
+        assert_ok(
+            $r2['status'] === 200
+            && str_contains($r2['body'], 'Official Secret Ballot Receipt')
+            && !str_contains($r2['body'], 'data-testid="receipt-selections-summary"')
+            && !str_contains($r2['body'], 'Aaron Brady'),
+            'Second reload retains candidate-free receipt metadata and omits consumed selections_summary'
+        );
+
+        // Next voter authenticating on the same shared browser clears prior voter receipt authorization completely (#182 D-01)
+        $g2 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0015", [], $sharedC);
+        http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => extract_input($g2['body'], 'csrf_token'),
+            'form_proof' => extract_input($g2['body'], 'form_proof'),
+            'token'      => 'DEMO-VOTR-0015',
+        ], $sharedC);
+        $r3 = http_req('GET', $recUrl, [], $sharedC);
+        assert_ok(
+            $r3['status'] === 200
+            && str_contains($r3['body'], 'Receipt Verification Required')
+            && !str_contains($r3['body'], 'Aaron Brady'),
+            'Subsequent voter authentication on shared browser invalidates prior voter receipt URL'
+        );
+
+        // Malformed scalar abstain payload rejected (#188 D-09)
+        $g3 = http_req('GET', "{$baseUrl}/?token=DEMO-VOTR-0016", [], $sharedC);
+        $p3 = http_req('POST', "{$baseUrl}/", [
+            'csrf_token' => extract_input($g3['body'], 'csrf_token'),
+            'form_proof' => extract_input($g3['body'], 'form_proof'),
+            'token'      => 'DEMO-VOTR-0016',
+        ], $sharedC);
+        $badAbst = http_req('POST', "{$baseUrl}/submit", [
+            'csrf_token'                => extract_input($p3['body'], 'csrf_token'),
+            'token'                     => 'DEMO-VOTR-0016',
+            'ballot_type'               => 'primary',
+            'require_explicit_decision' => '1',
+            'abstain'                   => 'invalid-scalar',
+            'ballot_form_tail'          => '1',
+        ], $sharedC);
+        assert_ok($badAbst['status'] === 303 && !str_contains($badAbst['location'], '/receipt'), 'Non-array abstain payload is rejected without casting');
+
+        // Direct HTTP access to /scripts/prune_telemetry.php blocked with 403
+        $scrRes = http_req('GET', "{$baseUrl}/scripts/prune_telemetry.php", [], $sharedC);
+        assert_ok($scrRes['status'] === 403, 'Internal /scripts/ directory returns 403 Forbidden over HTTP');
+    });
+
+    // HTTP 27: Codex Pairing Regressions — Oversize >256KB pasted CSV not silently truncated (#186),
+    // non-string color array never crashes draft recovery (#195), admin logout clears draft (#187),
+    // admin purge verifies expected_instance_id (#169 R7-A5), and sandbox /guide shows preview instructions (#169 R7-C5)
+    http_test('/setup oversize CSV never silently truncates, array color safe, /admin clears draft & binds purge instance, sandbox /guide copy', function () use ($baseUrl, $adminPass) {
+        $adminC = [];
+        $setupGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $loginCsrf = extract_input($setupGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $loginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $dash = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $csrf = extract_input($dash['body'], 'csrf_token');
+
+        // Build >270 KB pasted CSV + trigger a POST failure (reserved slug 'setup') + send non-string primary_color[] (#186, #195)
+        $bigLines = ["Name,Email,Phone,Group,Eligible"];
+        for ($i = 1; $i <= 4500; $i++) {
+            $bigLines[] = sprintf("Member Number %04d,member%04d@oversize-test-org.example.org,+254700%06d,Full Member,Y", $i, $i, $i);
+        }
+        $bigCsv = implode("\n", $bigLines);
+        assert_ok(strlen($bigCsv) > 270000, 'Test CSV exceeds 256 KB draft cap');
+
+        $errPost = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'        => $csrf,
+            'setup_action'      => 'instantiate_tenant',
+            'org_name'          => 'Oversize Draft Org',
+            'tenant_slug'       => 'setup', // Reserved slug -> fails validation
+            'primary_color'     => ['#112233'], // Non-string array -> must NOT crash draft capture (#195)
+            'voter_csv_text'    => $bigCsv,
+            'registrar_pin'     => 'Pin123456',
+            'positions'         => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        assert_ok($errPost['status'] === 303 && $errPost['location'] === '/setup', 'Oversize + array-color failed POST redirects cleanly without 500');
+
+        $afterErr = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            $afterErr['status'] === 200
+            && str_contains($afterErr['body'], 'id="voter-csv-oversize-note"')
+            && !str_contains($afterErr['body'], 'Member Number 0001'),
+            'D-05: Oversize >256KB pasted CSV is omitted with loud alert rather than silently truncated'
+        );
+
+        // Trigger a small draft, then log out via /admin -> draft MUST be cleared (#187 D-07)
+        $csrf2 = extract_input($afterErr['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'        => $csrf2,
+            'setup_action'      => 'instantiate_tenant',
+            'org_name'          => 'Leaked Draft Check Org',
+            'tenant_slug'       => 'admin', // Reserved -> triggers draft capture
+            'voter_csv_text'    => "Name,Email\nLeak Test,leak@test.org",
+            'registrar_pin'     => 'Pin123456',
+            'positions'         => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        $adminDash = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $adminCsrf = extract_input($adminDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $adminCsrf,
+            'admin_action' => 'logout',
+        ], $adminC);
+        // Re-sign in and verify previous draft did NOT survive logout/login transition
+        $reLoginGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $reLoginCsrf = extract_input($reLoginGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $reLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $reDash = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            !str_contains($reDash['body'], 'Leaked Draft Check Org') && !str_contains($reDash['body'], 'leak@test.org'),
+            'D-07: /admin logout and re-login clears setup_wizard_draft completely'
+        );
+
+        // Instantiate a sandbox org and verify /guide shows sandbox preview instructions (#169 R7-C5)
+        // AND /admin purge form includes expected_instance_id and rejects stale instance (#169 R7-A5)
+        $sbSlug = 'sb-guide-' . bin2hex(random_bytes(3));
+        $csrf3 = extract_input($reDash['body'], 'csrf_token');
+        $mkSb = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $csrf3,
+            'setup_action'           => 'instantiate_tenant',
+            'org_name'               => 'Sandbox Guide Org',
+            'tenant_slug'            => $sbSlug,
+            'short_code'             => 'SBGO',
+            'initial_billing_status' => 'sandbox',
+            'mod_guide_present'      => '1',
+            'mod_guide'              => '1',
+            'voter_csv_text'         => "Name,Email\nAlice S,a@sbgo.org",
+            'registrar_pin'          => 'Pin123456',
+            'positions'              => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        assert_ok($mkSb['status'] === 303, 'Sandbox org instantiated cleanly');
+
+        $sbGuide = http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC);
+        assert_ok(
+            $sbGuide['status'] === 200
+            && str_contains($sbGuide['body'], 'SBGO-TEST-PREVIEW')
+            && str_contains($sbGuide['body'], 'Unpaid Sandbox / Preview Mode'),
+            'R7-C5: Unpaid Sandbox /guide displays sandbox preview code instructions instead of live 6+6 email instructions'
+        );
+
+        $admPage = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $sbInst = '';
+        if (preg_match('/name="slug" value="' . preg_quote($sbSlug, '/') . '">\s*<input type="hidden" name="expected_instance_id" value="([^"]+)"/', $admPage['body'], $mSbInst)) {
+            $sbInst = $mSbInst[1];
+        }
+        assert_ok($sbInst !== '', 'R7-A5: /admin purge form embeds non-empty expected_instance_id for tenant');
+        $admCsrf2 = extract_input($admPage['body'], 'csrf_token');
+        $emptyPurge = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf2,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => '',
+        ], $adminC);
+        assert_ok($emptyPurge['status'] === 303, 'Empty expected_instance_id purge redirects back');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 200, 'R7-A5: Organization intact when expected_instance_id is empty');
+
+        $badPurge = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf2,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => 'stale-instance-id-mismatch',
+        ], $adminC);
+        assert_ok($badPurge['status'] === 303, 'Stale purge redirects back');
+        $stillExists = http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC);
+        assert_ok($stillExists['status'] === 200, 'R7-A5: Organization remains intact when /admin purge receives mismatched expected_instance_id');
+
+        $goodPurge = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf2,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => $sbInst,
+        ], $adminC);
+        assert_ok($goodPurge['status'] === 303, 'Matching expected_instance_id purge redirects cleanly');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 404, 'R7-A5: Organization purged cleanly when expected_instance_id matches');
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

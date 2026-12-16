@@ -9,7 +9,7 @@ $path = parse_url($requestUri, PHP_URL_PATH);
 $path = is_string($path) ? $path : '/';
 
 // 1. Block direct access to internal directories & dotfiles (defense-in-depth under php -S)
-if (preg_match('#^/(tenants|data|src|fixtures|tests|\.git|\.github)(/|$)#i', $path) || preg_match('#(^|/)\.(env|htaccess|gitignore|maintenance_deploy|deploy_manifest|release_sha)#i', $path)) {
+if (preg_match('#^/(tenants|data|src|fixtures|tests|scripts|\.git|\.github)(/|$)#i', $path) || preg_match('#(^|/)\.(env|htaccess|gitignore|maintenance_deploy|deploy_manifest|release_sha)#i', $path)) {
     http_response_code(403);
     header('Content-Type: text/plain; charset=utf-8');
     echo '403 Forbidden';

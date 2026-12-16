@@ -240,6 +240,79 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     });
 
+    let reviewedSnapshot = null;
+
+    function serializeCurrentSelections() {
+        return JSON.stringify(sections.map(function (section) {
+            const info = evaluateSection(section);
+            return {
+                title: info.title,
+                abstained: info.abstained,
+                candidates: info.checked.map(function (cb) { return cb.value; })
+            };
+        }));
+    }
+
+    function populateModalFromCurrentSelections() {
+        modalList.textContent = '';
+        sections.forEach(function (section, i) {
+            const info = evaluateSection(section);
+
+            if (sections.length > 1) {
+                const headingLi = document.createElement('li');
+                headingLi.style.fontWeight = '700';
+                headingLi.style.listStyle = 'none';
+                headingLi.style.marginTop = i > 0 ? '0.6rem' : '0';
+                headingLi.style.color = 'var(--brand-primary-dark)';
+                headingLi.textContent = info.title;
+                modalList.appendChild(headingLi);
+            }
+
+            if (info.abstained || info.checked.length === 0) {
+                const abstLi = document.createElement('li');
+                abstLi.style.fontStyle = 'italic';
+                abstLi.style.color = '#64748b';
+                abstLi.textContent = 'Abstain (no candidate selected)';
+                modalList.appendChild(abstLi);
+            } else {
+                info.checked.forEach(function (cb) {
+                    const li = document.createElement('li');
+                    li.textContent = cb.value;
+                    modalList.appendChild(li);
+                });
+            }
+        });
+        reviewedSnapshot = serializeCurrentSelections();
+    }
+
+    function openConfirmModal() {
+        populateModalFromCurrentSelections();
+        modal.hidden = false;
+        modal.classList.add('active');
+        if (ballotForm) {
+            ballotForm.inert = true;
+            ballotForm.setAttribute('aria-hidden', 'true');
+        }
+        if (modalConfirmBtn) {
+            modalConfirmBtn.disabled = false;
+            modalConfirmBtn.textContent = 'Confirm & Seal Ballot';
+            modalConfirmBtn.focus();
+        }
+    }
+
+    function closeConfirmModal() {
+        modal.classList.remove('active');
+        modal.hidden = true;
+        reviewedSnapshot = null;
+        if (ballotForm) {
+            ballotForm.inert = false;
+            ballotForm.removeAttribute('aria-hidden');
+        }
+        if (submitBtn) {
+            submitBtn.focus();
+        }
+    }
+
     if (submitBtn && modal && modalList) {
         submitBtn.addEventListener('click', function (e) {
             e.preventDefault();
@@ -258,50 +331,62 @@ document.addEventListener('DOMContentLoaded', function () {
                 warningBox.textContent = '';
             }
 
-            modalList.textContent = '';
+            openConfirmModal();
+        });
 
-            sections.forEach(function (section, i) {
-                const info = evaluateSection(section);
-
-                if (sections.length > 1) {
-                    const headingLi = document.createElement('li');
-                    headingLi.style.fontWeight = '700';
-                    headingLi.style.listStyle = 'none';
-                    headingLi.style.marginTop = i > 0 ? '0.6rem' : '0';
-                    headingLi.style.color = 'var(--brand-primary-dark)';
-                    headingLi.textContent = info.title;
-                    modalList.appendChild(headingLi);
-                }
-
-                if (info.abstained || info.checked.length === 0) {
-                    const abstLi = document.createElement('li');
-                    abstLi.style.fontStyle = 'italic';
-                    abstLi.style.color = '#64748b';
-                    abstLi.textContent = 'Abstain (no candidate selected)';
-                    modalList.appendChild(abstLi);
+        modal.addEventListener('keydown', function (e) {
+            if (!modal.classList.contains('active')) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closeConfirmModal();
+                return;
+            }
+            if (e.key === 'Tab') {
+                const focusables = [modalCancelBtn, modalConfirmBtn].filter(function (el) {
+                    return el && !el.disabled;
+                });
+                if (!focusables.length) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey) {
+                    if (document.activeElement === first || !modal.contains(document.activeElement)) {
+                        e.preventDefault();
+                        last.focus();
+                    }
                 } else {
-                    info.checked.forEach(function (cb) {
-                        const li = document.createElement('li');
-                        li.textContent = cb.value;
-                        modalList.appendChild(li);
-                    });
+                    if (document.activeElement === last || !modal.contains(document.activeElement)) {
+                        e.preventDefault();
+                        first.focus();
+                    }
                 }
-            });
-
-            modal.classList.add('active');
+            }
         });
     }
 
     if (modalCancelBtn && modal) {
         modalCancelBtn.addEventListener('click', function () {
-            modal.classList.remove('active');
+            closeConfirmModal();
         });
     }
 
     if (modalConfirmBtn && ballotForm) {
         modalConfirmBtn.addEventListener('click', function () {
+            // Re-verify live form matches reviewed confirmation snapshot before sealing (#192 D-17)
+            const currentSnapshot = serializeCurrentSelections();
+            if (reviewedSnapshot !== null && currentSnapshot !== reviewedSnapshot) {
+                populateModalFromCurrentSelections();
+                return;
+            }
+            const incompleteInfos = updateAllSections(true);
+            if (incompleteInfos.length > 0) {
+                closeConfirmModal();
+                renderValidationWarning(incompleteInfos);
+                return;
+            }
             modalConfirmBtn.disabled = true;
             modalConfirmBtn.textContent = 'Submitting Ballot...';
+            ballotForm.inert = false;
+            ballotForm.removeAttribute('aria-hidden');
             ballotForm.submit();
         });
     }

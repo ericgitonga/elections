@@ -371,6 +371,7 @@ class TenantManager {
 
                 $out[] = [
                     'slug'                  => $tenant->tenantId,
+                    'instanceId'            => $tenant->instanceId,
                     'orgName'               => $tenant->orgName,
                     'shortCode'             => $tenant->shortCode,
                     'electionTitle'         => $tenant->electionTitle,
@@ -781,7 +782,7 @@ class TenantManager {
         $lowerHeader = array_map(static fn($h) => strtolower(trim((string)$h)), $header);
         $hasHeader = false;
         foreach ($lowerHeader as $col) {
-            if (in_array($col, ['name', 'full name', 'member_name', 'member name', 'email', 'phone', 'telephone', 'group', 'member_group', 'eligible', 'voting_eligible'], true)) {
+            if (in_array($col, ['name', 'full name', 'member_name', 'member name', 'email', 'phone', 'telephone', 'group', 'member_group', 'eligible', 'voting_eligible', 'voting eligible'], true)) {
                 $hasHeader = true;
                 break;
             }
@@ -798,7 +799,7 @@ class TenantManager {
             $idxEmail = self::findColIndex($lowerHeader, ['email', 'email address', 'e-mail'], -1);
             $idxPhone = self::findColIndex($lowerHeader, ['telephone', 'phone', 'mobile', 'whatsapp'], -1);
             $idxGroup = self::findColIndex($lowerHeader, ['member_group', 'group', 'category', 'class', 'voice_part', 'chapter'], -1);
-            $idxEligible = self::findColIndex($lowerHeader, ['voting_eligible', 'eligible', 'voter', 'alumni', 'can_vote'], -1);
+            $idxEligible = self::findColIndex($lowerHeader, ['voting_eligible', 'voting eligible', 'eligible', 'voter', 'alumni', 'can_vote'], -1);
         } else {
             rewind($stream);
         }
@@ -887,8 +888,9 @@ class TenantManager {
                 throw new InvalidArgumentException("Voter roster CSV exceeds the maximum limit of {$maxCsvRows} rows.");
             }
             $rowNum++;
-            $email = mb_substr(trim($rawEmailField), 0, 160);
-            $phone = ($idxPhone >= 0 && isset($row[$idxPhone])) ? mb_substr(trim((string)$row[$idxPhone]), 0, 40) : '';
+            $trimUnicode = static fn(string $s): string => (string)preg_replace('/^[\s\x{00A0}\x{FEFF}]+|[\s\x{00A0}\x{FEFF}]+$/u', '', $s);
+            $email = mb_substr($trimUnicode($rawEmailField), 0, 160);
+            $phone = ($idxPhone >= 0 && isset($row[$idxPhone])) ? mb_substr($trimUnicode((string)$row[$idxPhone]), 0, 40) : '';
             $group = ($idxGroup >= 0 && isset($row[$idxGroup])) ? mb_substr(trim((string)$row[$idxGroup]), 0, 60) : 'Member';
             if ($hasExplicitEligibleCol) {
                 if (!array_key_exists($idxEligible, $row)) {
@@ -965,6 +967,15 @@ class TenantManager {
                     'token_hash'      => '',
                 ];
                 continue;
+            }
+
+            if ($email === '' && $phone === '') {
+                fclose($stream);
+                throw new InvalidArgumentException(sprintf(
+                    "Voting-eligible member '%s' (row %d) is missing required contact info (Email or Phone).",
+                    $name,
+                    $parsedRowCount
+                ));
             }
 
             $emailNorm = strtolower($email);
@@ -1945,7 +1956,7 @@ class TenantManager {
                         continue;
                     }
                     $pTitle = trim((string)($pRow['title'] ?? ''));
-                    $pId = TenantConfig::canonicalizePositionId((string)($pRow['id'] ?? $pTitle), (int)$pIdx, $seenPosIds);
+                    $pId = TenantConfig::canonicalizePositionId((string)($pRow['id'] ?? $pTitle), (int)$pIdx, $seenPosIds, true);
                     $keptCands = [];
                     foreach ($pRow['candidates'] as $cand) {
                         if (!is_array($cand)) {
@@ -2912,11 +2923,17 @@ class TenantManager {
      * Purge a tenant directory completely (for post-election 30-day Kenya DPA data minimization)
      * and retire any pending payment submissions tied to that slug so they can never affect a replacement tenant.
      */
-    public static function purgeTenant(string $slug): bool {
+    public static function purgeTenant(string $slug, ?string $expectedInstanceId = null): bool {
         $slug = strtolower(trim($slug));
-        return self::withTenantLock($slug, static function () use ($slug): bool {
+        return self::withTenantLock($slug, static function () use ($slug, $expectedInstanceId): bool {
             if (!self::tenantExists($slug)) {
                 return false;
+            }
+            if ($expectedInstanceId !== null && $expectedInstanceId !== '') {
+                $live = self::loadTenant($slug);
+                if ($live === null || $live->instanceId === '' || !hash_equals($expectedInstanceId, $live->instanceId)) {
+                    return false;
+                }
             }
             // Canonical lock hierarchy: tenant flock held; retire pending payments before deleting tenant files (never swallow failures)
             PlatformAuth::retirePendingPaymentsForTenant($slug, 'Organization purged');

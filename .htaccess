@@ -4,7 +4,7 @@ Options -Indexes
     RewriteEngine On
 
     # Block direct HTTP access to internal directories and sensitive dotfiles
-    RewriteRule ^(\.git|tenants|data|src|fixtures|tests|\.github)(/|$) - [F,L]
+    RewriteRule ^(\.git|tenants|data|src|fixtures|tests|scripts|\.github)(/|$) - [F,L]
     RewriteRule (^|/)\.(env|htaccess|gitignore|release_sha|deploy_manifest\.json) - [F,L]
 
     # Serve existing static assets directly

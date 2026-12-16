@@ -33,24 +33,7 @@ $authSuccess = '';
 $activeAuthTab = 'admin';
 
 $clearSetupSession = static function (): void {
-    ee_session_unset(
-        '__platform__',
-        'setup_authenticated',
-        'setup_role',
-        'setup_user_id',
-        'setup_user_email',
-        'setup_user_name',
-        'setup_session_version',
-        'setup_auth_at',
-        'setup_last_activity',
-        'setup_csrf',
-        'last_created_tenant',
-        'last_dispatch_rows',
-        'last_dispatch_slug',
-        'setup_flash_ok',
-        'setup_flash_err',
-        'setup_wizard_draft'
-    );
+    ee_clear_platform_session();
 };
 
 // Enforce session idle & absolute timeouts
@@ -224,15 +207,24 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && array_key_exists('check_s
     exit;
 }
 
+$currentActorKey = $isAuthenticated
+    ? ($isSuperAdmin ? 'super_admin' : ('user:' . (int)$currentUserId . ':v' . (int)ee_session_get('__platform__', 'setup_session_version', 1)))
+    : '';
+
 $flashSuccess = (string)ee_session_get('__platform__', 'setup_flash_ok', '');
 $flashError = (string)ee_session_get('__platform__', 'setup_flash_err', '');
 $setupDraft = ee_session_get('__platform__', 'setup_wizard_draft', null);
-if (!is_array($setupDraft)) {
+ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err', 'setup_wizard_draft');
+if (
+    !is_array($setupDraft)
+    || !$isAuthenticated
+    || (string)($setupDraft['actor_key'] ?? '') !== $currentActorKey
+    || (int)($setupDraft['expires_at'] ?? 0) < $now
+) {
     $setupDraft = null;
 }
-ee_session_unset('__platform__', 'setup_flash_ok', 'setup_flash_err', 'setup_wizard_draft');
 
-$captureSetupWizardDraft = static function (array $post, array $files): array {
+$captureSetupWizardDraft = static function (array $post, array $files, string $actorKey) use ($now): array {
     $str = static function (string $key, int $maxLen = 500) use ($post): string {
         $val = isset($post[$key]) && is_string($post[$key]) ? $post[$key] : '';
         return mb_substr($val, 0, $maxLen);
@@ -275,7 +267,26 @@ $captureSetupWizardDraft = static function (array $post, array $files): array {
     $rawReportMode = strtolower(trim($str('public_report_mode', 32)));
     $reportMode = in_array($rawReportMode, TenantConfig::PUBLIC_REPORT_MODES, true) ? $rawReportMode : 'full_tally';
 
+    // Never silently truncate pasted voter rosters over the 256 KB session cap (#186 D-05):
+    // omit oversize text and warn the organizer explicitly so no voters are silently dropped on resubmit.
+    $rawVoterCsv = (isset($post['voter_csv_text']) && is_string($post['voter_csv_text'])) ? $post['voter_csv_text'] : '';
+    $voterCsvOmittedOversize = false;
+    $voterCsvOriginalRows = 0;
+    if (strlen($rawVoterCsv) > 262144) {
+        $voterCsvOmittedOversize = true;
+        $lines = preg_split('/\R/', trim($rawVoterCsv)) ?: [];
+        $voterCsvOriginalRows = count(array_filter($lines, static fn($l) => trim($l) !== ''));
+        $savedVoterCsv = '';
+    } else {
+        $savedVoterCsv = $rawVoterCsv;
+    }
+
+    $rawPrimaryColor = (isset($post['primary_color']) && is_string($post['primary_color'])) ? $post['primary_color'] : null;
+    $rawAccentColor = (isset($post['accent_color']) && is_string($post['accent_color'])) ? $post['accent_color'] : null;
+
     return [
+        'actor_key'                => $actorKey,
+        'expires_at'               => $now + 900,
         'election_mode'            => $mode,
         'org_name'                 => $str('org_name', 200),
         'tenant_slug'              => $str('tenant_slug', 80),
@@ -283,8 +294,8 @@ $captureSetupWizardDraft = static function (array $post, array $files): array {
         'election_title'           => $str('election_title', 200),
         'tagline'                  => $str('tagline', 240),
         'timezone'                 => $str('timezone', 64),
-        'primary_color'            => TenantConfig::sanitizeHexColor($post['primary_color'] ?? null, '#1b4332'),
-        'accent_color'             => TenantConfig::sanitizeHexColor($post['accent_color'] ?? null, '#d4a017'),
+        'primary_color'            => TenantConfig::sanitizeHexColor($rawPrimaryColor, '#1b4332'),
+        'accent_color'             => TenantConfig::sanitizeHexColor($rawAccentColor, '#d4a017'),
         'governing_rule'           => $str('governing_rule', 240),
         'contact_label'            => $str('contact_label', 240),
         'privacy_law'              => $str('privacy_law', 240),
@@ -310,7 +321,9 @@ $captureSetupWizardDraft = static function (array $post, array $files): array {
         'guide_nominations_window' => $str('guide_nominations_window', 180),
         'guide_support_contact'    => $str('guide_support_contact', 300),
         'guide_custom_notices'     => $str('guide_custom_notices', 4000),
-        'voter_csv_text'           => $str('voter_csv_text', 262144),
+        'voter_csv_text'           => $savedVoterCsv,
+        'voter_csv_omitted_oversize' => $voterCsvOmittedOversize,
+        'voter_csv_original_rows'  => $voterCsvOriginalRows,
         // Never persist registrar_pin plaintext in session or HTML; only record whether it was provided.
         'had_registrar_pin'        => isset($post['registrar_pin']) && is_string($post['registrar_pin']) && $post['registrar_pin'] !== '',
         'positions'                => $positions,
@@ -699,8 +712,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
             $shortCode = TenantConfig::sanitizeShortCode((string)($_POST['short_code'] ?? $slug), 'VOTE');
             $tagline = trim((string)($_POST['tagline'] ?? $defaultTagline)) ?: $defaultTagline;
             $electionTitle = trim((string)($_POST['election_title'] ?? 'Executive & Committee Elections')) ?: 'Executive & Committee Elections';
-            $primaryColor = TenantConfig::sanitizeHexColor($_POST['primary_color'] ?? null, '#1a2b4c');
-            $accentColor = TenantConfig::sanitizeHexColor($_POST['accent_color'] ?? null, '#c59b27');
+            $rawPrimaryCol = (isset($_POST['primary_color']) && is_string($_POST['primary_color'])) ? $_POST['primary_color'] : null;
+            $rawAccentCol = (isset($_POST['accent_color']) && is_string($_POST['accent_color'])) ? $_POST['accent_color'] : null;
+            $primaryColor = TenantConfig::sanitizeHexColor($rawPrimaryCol, '#1a2b4c');
+            $accentColor = TenantConfig::sanitizeHexColor($rawAccentCol, '#c59b27');
             $timezone = trim((string)($_POST['timezone'] ?? 'Africa/Nairobi')) ?: 'Africa/Nairobi';
             $governingRule = trim((string)($_POST['governing_rule'] ?? 'Society Constitution & Election Bylaws')) ?: 'Society Constitution & Election Bylaws';
             $contactLabel = trim((string)($_POST['contact_label'] ?? 'the Secretariat or Returning Officer')) ?: 'the Secretariat or Returning Officer';
@@ -1019,7 +1034,11 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
     } catch (\Throwable $e) {
         if ($act === 'instantiate_tenant') {
             ee_session_unset('__platform__', 'last_created_tenant');
-            ee_session_set('__platform__', 'setup_wizard_draft', $captureSetupWizardDraft($_POST, $_FILES));
+            try {
+                ee_session_set('__platform__', 'setup_wizard_draft', $captureSetupWizardDraft($_POST, $_FILES, $currentActorKey));
+            } catch (\Throwable $draftErr) {
+                error_log('Setup wizard draft capture failed: ' . $draftErr->getMessage());
+            }
         }
         ee_session_set('__platform__', 'setup_flash_err', $e->getMessage());
         header('Location: /setup', true, 303);
@@ -1272,11 +1291,9 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 }
                 $sKey = is_string($dp['slate_key'] ?? null) ? $dp['slate_key'] : '';
                 $pTitle = is_string($dp['title'] ?? null) ? $dp['title'] : '';
+                // Trust explicit submitted slate_key on draft restore so custom positions are never wrongly re-bound (#196 D-22)
                 if ($sKey !== '' && isset($standardSlateByKey[$sKey]) && !isset($activeSlateKeys[$sKey])) {
                     $resolvedKey = $sKey;
-                } elseif ($sKey === '' && $pTitle !== '' && isset($standardSlateKeyByTitle[strtolower($pTitle)])) {
-                    $candidateKey = $standardSlateKeyByTitle[strtolower($pTitle)];
-                    $resolvedKey = !isset($activeSlateKeys[$candidateKey]) ? $candidateKey : '';
                 } else {
                     $resolvedKey = '';
                 }
@@ -1326,8 +1343,11 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
         <div id="setup-flash-error" class="alert alert-error" role="alert" style="margin-bottom:1.25rem;">
             <div><?= $esc($flashError) ?></div>
             <?php if ($hasSetupDraft): ?>
+                <?php $csvOversizeOmitted = !empty($setupDraft['voter_csv_omitted_oversize']); ?>
                 <div style="margin-top:0.45rem;font-size:0.86rem;font-weight:500;">
-                    <?php if (!empty($reattachFiles)): ?>
+                    <?php if ($csvOversizeOmitted): ?>
+                        Your Step 1&ndash;3 settings have been preserved, EXCEPT your large pasted Voter Roster CSV (<?= (int)($setupDraft['voter_csv_original_rows'] ?? 0) ?> lines, over 256 KB) was NOT stored in session to prevent silent truncation. Please re-paste or upload your complete CSV file in Step 2 before submitting again.
+                    <?php elseif (!empty($reattachFiles)): ?>
                         Your entries across Steps 1&ndash;3 have been preserved. Because browsers clear file selectors after a form submission, please re-select any file you previously attached before submitting again.
                     <?php else: ?>
                         Your entries across Steps 1&ndash;3 have been preserved &mdash; please fix the flagged issue and submit again.
@@ -1620,7 +1640,13 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 </div>
                 <div class="form-field">
                     <label for="voter-csv-text">Or Paste Voter Roster CSV *</label>
+                    <?php if ($hasSetupDraft && !empty($setupDraft['voter_csv_omitted_oversize'])): ?>
+                        <div id="voter-csv-oversize-note" class="file-reattach-note" role="alert" style="margin-bottom:0.5rem;">
+                            Your previously pasted CSV (<?= (int)($setupDraft['voter_csv_original_rows'] ?? 0) ?> lines) exceeded the 256 KB draft limit and was omitted instead of truncated. Please upload the CSV file above or paste the complete roster below so no voters are lost.
+                        </div>
+                    <?php endif; ?>
                     <textarea id="voter-csv-text" name="voter_csv_text" rows="5" placeholder="Name,Email,Phone,Group,Eligible&#10;Jane Wanjiku,jane@example.org,+254700000001,Full Member,Y&#10;Peter Otieno,peter@example.org,+254700000002,Full Member,Y"><?= $esc($draftVoterCsvText) ?></textarea>
+                    <div id="voter-csv-text-status" class="form-help file-validation-status" role="status" aria-live="polite" hidden></div>
                     <div id="csv-preview-count" class="form-help">0 voter rows detected.</div>
                 </div>
 

@@ -190,7 +190,6 @@ HTML;
         }
         $fromName = self::stripHeaderControls($tenant->orgName . ' Elections');
         $fromHeader = self::formatAddressHeader($fromName, $fromEmail);
-        $plainFromHeader = self::sanitizeHeaderValue($fromName) . " <{$fromEmail}>";
         $encodedSubject = self::encodeMimeHeader(self::stripHeaderControls($email['subject']));
 
         if ($mode === 'smtp') {
@@ -231,9 +230,9 @@ HTML;
         if ($mode === 'resend') {
             $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
             $payload = json_encode([
-                'from'    => $plainFromHeader,
+                'from'    => $fromHeader,
                 'to'      => [$to],
-                'subject' => self::sanitizeHeaderValue($email['subject']),
+                'subject' => self::stripHeaderControls($email['subject']),
                 'html'    => $email['html'],
                 'text'    => $email['text'],
             ], JSON_UNESCAPED_SLASHES);
@@ -411,7 +410,6 @@ HTML;
         }
         $fromName = self::stripHeaderControls($tenant->orgName . ' Electoral Committee');
         $fromHeader = self::formatAddressHeader($fromName, $fromEmail);
-        $plainFromHeader = self::sanitizeHeaderValue($fromName) . " <{$fromEmail}>";
         $encodedSubject = self::encodeMimeHeader(self::stripHeaderControls($email['subject']));
 
         if ($mode === 'smtp') {
@@ -439,9 +437,9 @@ HTML;
         if ($mode === 'resend') {
             $apiKey = (string)ee_cfg('RESEND_API_KEY', '');
             $payload = json_encode([
-                'from'    => $plainFromHeader,
+                'from'    => $fromHeader,
                 'to'      => [$to],
-                'subject' => self::sanitizeHeaderValue($email['subject']),
+                'subject' => self::stripHeaderControls($email['subject']),
                 'html'    => $email['html'],
                 'text'    => $email['text'],
             ], JSON_UNESCAPED_SLASHES);

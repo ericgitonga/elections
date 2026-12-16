@@ -174,8 +174,6 @@ document.addEventListener('DOMContentLoaded', function () {
             if (seq !== slugCheckSeq || currentNorm !== normalized) {
                 return { available: true, state: 'stale' };
             }
-            slugInFlightPromise = null;
-            slugInFlightValue = '';
             slugCheckedValue = normalized;
             if (data && data.available === true) {
                 if (SLUG_PATTERN_RE.test(slugInput.value.trim())) {
@@ -195,11 +193,14 @@ document.addEventListener('DOMContentLoaded', function () {
             return { available: true, state: reason, message: msg };
         }).catch(function () {
             if (seq === slugCheckSeq) {
-                slugInFlightPromise = null;
-                slugInFlightValue = '';
                 applySlugUiState('error', '');
             }
             return { available: true, state: 'error' };
+        }).finally(function () {
+            if (seq === slugCheckSeq) {
+                slugInFlightPromise = null;
+                slugInFlightValue = '';
+            }
         });
 
         slugInFlightPromise = req;
@@ -214,6 +215,12 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         const raw = slugInput.value.trim();
         const normalized = raw.toLowerCase();
+        // Invalidate any stale in-flight check whenever input changes (#194 D-18)
+        if (slugInFlightValue !== '' && slugInFlightValue !== normalized) {
+            slugCheckSeq++;
+            slugInFlightPromise = null;
+            slugInFlightValue = '';
+        }
         if (normalized !== slugCheckedValue) {
             if (slugCheckState !== 'idle') {
                 applySlugUiState('idle', '');
@@ -221,6 +228,9 @@ document.addEventListener('DOMContentLoaded', function () {
             slugCheckedValue = '';
         }
         if (!normalized || !SLUG_PATTERN_RE.test(normalized)) {
+            slugCheckSeq++;
+            slugInFlightPromise = null;
+            slugInFlightValue = '';
             return;
         }
         if (immediate) {
@@ -513,38 +523,59 @@ document.addEventListener('DOMContentLoaded', function () {
         let idxName = 0;
         let idxEmail = 1;
         let idxPhone = 2;
+        let idxGroup = 3;
+        let idxEligible = 4;
         let startRow = 0;
         if (hasHeader) {
             startRow = 1;
             idxName = findCol(firstLower, ['member_name', 'member name', 'full name', 'name']);
             idxEmail = findCol(firstLower, ['email', 'email address', 'e-mail']);
             idxPhone = findCol(firstLower, ['telephone', 'phone', 'mobile', 'whatsapp']);
+            idxGroup = findCol(firstLower, ['member_group', 'group', 'category', 'class', 'voice_part', 'chapter']);
+            idxEligible = findCol(firstLower, ['voting_eligible', 'voting eligible', 'eligible', 'voter', 'alumni', 'can_vote']);
             if (idxName < 0) {
                 return { ok: false, message: 'Voter CSV header is missing a Name column (expected e.g. Name,Email,Phone,Group,Eligible).' };
             }
-            if (idxEmail < 0 && idxPhone < 0) {
-                return { ok: false, message: 'Voter CSV header must include an Email or Phone contact column.' };
-            }
         }
 
-        const eligTokens = [
-            'y', 'yes', '1', 'true', 'eligible', 'voting', 'full', 'full member', 'active', 'good standing',
-            'n', 'no', '0', 'false', 'observer', 'non-voting', 'ineligible', 'inactive', 'suspended'
-        ];
+        const positiveElig = ['y', 'yes', '1', 'true', 'eligible', 'voting', 'full', 'full member', 'active', 'good standing'];
+        const negativeElig = ['n', 'no', '0', 'false', 'observer', 'non-voting', 'ineligible', 'inactive', 'suspended'];
+        const eligTokens = positiveElig.concat(negativeElig);
+        const hasExplicitEligCol = hasHeader && idxEligible >= 0;
+        const maxCsvRows = 25000;
         let validCount = 0;
         for (let rIdx = startRow; rIdx < nonEmptyRows.length; rIdx++) {
             const row = nonEmptyRows[rIdx];
             const dataRowNum = (rIdx - startRow) + 1;
+            if (dataRowNum > maxCsvRows) {
+                return { ok: false, message: 'Voter roster CSV exceeds the maximum limit of ' + maxCsvRows + ' rows.' };
+            }
             const name = String(row[idxName] || '').trim();
             const email = (idxEmail >= 0 && row[idxEmail] !== undefined) ? String(row[idxEmail]).trim() : '';
             let phone = (idxPhone >= 0 && row[idxPhone] !== undefined) ? String(row[idxPhone]).trim() : '';
-            if (!hasHeader && row.length === 3 && phone !== '' && eligTokens.indexOf(phone.toLowerCase()) !== -1) {
-                phone = '';
+            let group = (idxGroup >= 0 && row[idxGroup] !== undefined) ? String(row[idxGroup]).trim() : '';
+            let eligRaw = (idxEligible >= 0 && row[idxEligible] !== undefined) ? String(row[idxEligible]).trim().toLowerCase() : (hasExplicitEligCol ? '' : 'y');
+            if (!hasHeader) {
+                if (row.length === 3 && phone !== '' && eligTokens.indexOf(phone.toLowerCase()) !== -1) {
+                    eligRaw = phone.toLowerCase();
+                    phone = '';
+                } else if (row.length === 4 && group !== '' && eligTokens.indexOf(group.toLowerCase()) !== -1) {
+                    eligRaw = group.toLowerCase();
+                }
             }
             if (!name) {
                 return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' is missing a member name.' };
             }
-            if (!email && !phone) {
+            if (hasExplicitEligCol && eligRaw === '') {
+                return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' ("' + name + '") has a blank Eligible value (expected Y/Yes/1 or N/No/0/Observer).' };
+            }
+            if (eligRaw !== '' && eligTokens.indexOf(eligRaw) === -1) {
+                return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' ("' + name + '") has an unrecognized Eligible value "' + eligRaw + '".' };
+            }
+            const isObserver = negativeElig.indexOf(eligRaw) !== -1;
+            // Align with server contract (#191 D-16): contactless non-voting observers are permitted;
+            // voting-eligible members must provide Email or Phone.
+            if (!isObserver && !email && !phone) {
                 return { ok: false, message: 'Voter CSV row ' + dataRowNum + ' ("' + name + '") is missing required contact info (Email or Phone).' };
             }
             validCount++;
@@ -658,9 +689,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 return { ok: false, message: 'Could not read the selected .docx file.' };
             });
         }
-        // ext === 'txt'
-        const sampleLen = Math.min(file.size, 65536);
-        return readFileSliceAsBytes(file, 0, sampleLen).then(function (bytes) {
+        // ext === 'txt' — validate full bounded file so multibyte UTF-8 characters never split across arbitrary chunk boundaries (#194 D-20)
+        return readFileSliceAsBytes(file, 0, file.size).then(function (bytes) {
             if (
                 bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2D])
                 || bytesStartWith(bytes, [0x50, 0x4B, 0x03, 0x04])
@@ -953,6 +983,32 @@ document.addEventListener('DOMContentLoaded', function () {
                     message: stepNames['2'] + ' — Voter Roster CSV: Please upload a CSV file or paste at least one accredited voter row.'
                 };
             }
+            // Also validate pasted CSV text with the same structural/row validator when no CSV file is attached (#191 D-16)
+            if (!hasCsvFile && hasCsvText) {
+                const pastedCheck = parseAndValidateVoterCsvText(csvTextarea.value);
+                const textStatusEl = document.getElementById('voter-csv-text-status');
+                if (!pastedCheck.ok) {
+                    if (textStatusEl) {
+                        textStatusEl.textContent = pastedCheck.message;
+                        textStatusEl.classList.remove('is-valid');
+                        textStatusEl.classList.add('is-invalid');
+                        textStatusEl.hidden = false;
+                    }
+                    csvTextarea.classList.add('file-input-invalid');
+                    return {
+                        ok: false,
+                        step: '2',
+                        el: csvTextarea,
+                        message: stepNames['2'] + ' — Voter Roster CSV: ' + pastedCheck.message
+                    };
+                }
+                if (textStatusEl) {
+                    textStatusEl.textContent = '';
+                    textStatusEl.classList.remove('is-invalid');
+                    textStatusEl.hidden = true;
+                }
+                csvTextarea.classList.remove('file-input-invalid');
+            }
         }
 
         if (s === '3') {
@@ -982,30 +1038,84 @@ document.addEventListener('DOMContentLoaded', function () {
     if (editDeadlineInput) editDeadlineInput.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
     if (pollsOpenInput) pollsOpenInput.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
     if (pollsOverrideSelect) pollsOverrideSelect.addEventListener('change', function () { validateStep2Deadline(); clearWizardValidationError(); });
+    let wizardSubmitInFlight = false;
+    function hasAnyPendingFileChecks() {
+        return Object.keys(fileValidationMap).some(function (id) {
+            return !!(fileValidationMap[id] && fileValidationMap[id].pendingPromise);
+        });
+    }
+    function drainAsyncChecksThenSubmit(attemptCount) {
+        const attempts = (typeof attemptCount === 'number' ? attemptCount : 0) + 1;
+        const ranSlugCheck = needsSlugVerification();
+        Promise.all([
+            ranSlugCheck ? checkSlugAvailabilityNow() : Promise.resolve(null),
+            waitForPendingFileChecks()
+        ]).then(function (results) {
+            const slugRes = results[0];
+            // Treat a failed availability check as a terminal outcome rather than looping indefinitely (#194 / R2-04)
+            if (ranSlugCheck && slugRes && slugRes.state === 'error') {
+                wizardSubmitInFlight = false;
+                if (instantiateSubmitBtn) {
+                    instantiateSubmitBtn.disabled = false;
+                    instantiateSubmitBtn.textContent = 'Create Organization Portal';
+                }
+                showWizardValidationError(
+                    '1',
+                    'Step 1 — Organization URL Slug: Could not verify URL slug availability due to a network error. Please check your connection and try submitting again.',
+                    slugInput
+                );
+                return;
+            }
+            // Re-check in case a replacement file or slug edit started a new check while awaiting (#194 D-19)
+            if ((needsSlugVerification() || hasAnyPendingFileChecks()) && attempts < 5) {
+                drainAsyncChecksThenSubmit(attempts);
+                return;
+            }
+            if (needsSlugVerification() || hasAnyPendingFileChecks()) {
+                wizardSubmitInFlight = false;
+                if (instantiateSubmitBtn) {
+                    instantiateSubmitBtn.disabled = false;
+                    instantiateSubmitBtn.textContent = 'Create Organization Portal';
+                }
+                showWizardValidationError('1', 'Validation is still completing. Please try submitting again.', slugInput);
+                return;
+            }
+            const asyncResult = validateAllWizardSteps();
+            if (!asyncResult.ok) {
+                wizardSubmitInFlight = false;
+                if (instantiateSubmitBtn) {
+                    instantiateSubmitBtn.disabled = false;
+                    instantiateSubmitBtn.textContent = 'Create Organization Portal';
+                }
+                showWizardValidationError(asyncResult.step, asyncResult.message, asyncResult.el);
+                return;
+            }
+            clearWizardValidationError();
+            if (instantiateSubmitBtn) {
+                instantiateSubmitBtn.disabled = true;
+                instantiateSubmitBtn.textContent = 'Creating Election Portal...';
+            }
+            setupWizardForm.submit();
+        }).catch(function () {
+            wizardSubmitInFlight = false;
+            if (instantiateSubmitBtn) {
+                instantiateSubmitBtn.disabled = false;
+                instantiateSubmitBtn.textContent = 'Create Organization Portal';
+            }
+        });
+    }
+
     if (setupWizardForm) {
         setupWizardForm.addEventListener('input', clearWizardValidationError);
         setupWizardForm.addEventListener('submit', function (e) {
-            const hasPendingFiles = Object.keys(fileValidationMap).some(function (id) {
-                return !!(fileValidationMap[id] && fileValidationMap[id].pendingPromise);
-            });
-            if (needsSlugVerification() || hasPendingFiles) {
+            if (wizardSubmitInFlight) {
                 e.preventDefault();
-                Promise.all([
-                    needsSlugVerification() ? checkSlugAvailabilityNow() : Promise.resolve(),
-                    waitForPendingFileChecks()
-                ]).then(function () {
-                    const asyncResult = validateAllWizardSteps();
-                    if (!asyncResult.ok) {
-                        showWizardValidationError(asyncResult.step, asyncResult.message, asyncResult.el);
-                        return;
-                    }
-                    clearWizardValidationError();
-                    if (instantiateSubmitBtn) {
-                        instantiateSubmitBtn.disabled = true;
-                        instantiateSubmitBtn.textContent = 'Creating Election Portal...';
-                    }
-                    setupWizardForm.submit();
-                });
+                return;
+            }
+            if (needsSlugVerification() || hasAnyPendingFileChecks()) {
+                e.preventDefault();
+                wizardSubmitInFlight = true;
+                drainAsyncChecksThenSubmit();
                 return;
             }
             const result = validateAllWizardSteps();
@@ -1014,6 +1124,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 showWizardValidationError(result.step, result.message, result.el);
                 return;
             }
+            wizardSubmitInFlight = true;
             clearWizardValidationError();
             if (instantiateSubmitBtn) {
                 instantiateSubmitBtn.disabled = true;
@@ -1457,6 +1568,23 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (positionsContainer) {
+        // Editing a preset position card's title away from its canonical title detaches it to a custom position
+        // so unchecking the old Standard Slate pill never deletes a customized office (#196 D-22)
+        positionsContainer.addEventListener('input', function (e) {
+            const target = e.target;
+            if (!target || !target.name || !target.name.endsWith('[title]')) return;
+            const card = target.closest('.builder-position-card');
+            if (!card) return;
+            const currentKey = card.getAttribute('data-slate-key') || '';
+            if (!currentKey || !STANDARD_SLATE_BY_KEY[currentKey]) return;
+            const canonicalTitle = STANDARD_SLATE_BY_KEY[currentKey].title.toLowerCase();
+            if (String(target.value || '').trim().toLowerCase() !== canonicalTitle) {
+                card.removeAttribute('data-slate-key');
+                const hiddenKey = card.querySelector('.position-slate-key-input');
+                if (hiddenKey) hiddenKey.value = '';
+                refreshPositionsUi();
+            }
+        });
         positionsContainer.addEventListener('click', function (e) {
             const target = e.target;
             if (!target) return;

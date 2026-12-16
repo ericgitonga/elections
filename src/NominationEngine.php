@@ -321,7 +321,7 @@ class NominationEngine {
             }
         }
 
-        if (empty($parsedSelections)) {
+        if (empty($parsedSelections) && $source !== 'online') {
             throw new InvalidArgumentException('Please select at least one member in good standing to nominate.');
         }
 
@@ -348,6 +348,13 @@ class NominationEngine {
                 $chk->execute([':id' => $nominatorVoterId]);
                 if (!$chk->fetchColumn()) {
                     throw new ElectionRuleException('Only members in good standing may submit nominations.');
+                }
+                if (empty($parsedSelections)) {
+                    $hasExistingStmt = $this->db->prepare("SELECT COUNT(*) FROM nominations WHERE nominator_voter_id = :nid AND source = 'online'");
+                    $hasExistingStmt->execute([':nid' => $nominatorVoterId]);
+                    if ((int)$hasExistingStmt->fetchColumn() === 0) {
+                        throw new InvalidArgumentException('Please select at least one member in good standing to nominate.');
+                    }
                 }
             } else {
                 $nominatorVoterId = max(0, $nominatorVoterId);
@@ -735,6 +742,25 @@ class NominationEngine {
                 ':vid' => $nomineeVoterId,
             ]);
         });
+    }
+
+    /**
+     * Record profile-request delivery timestamp after outbound mail has already succeeded.
+     * Deliberately decoupled from assertNominationsMutable() so mail already sent is always accounted for
+     * even if the nomination window froze or closed concurrently during SMTP/Resend delivery (#189).
+     */
+    public function recordProfileRequestSentAfterDispatch(string $positionId, int $nomineeVoterId): bool {
+        $stmt = $this->db->prepare('
+            UPDATE nomination_decisions
+            SET request_sent_at = :at, updated_at = :at
+            WHERE position_id = :pos AND nominee_voter_id = :vid
+        ');
+        $stmt->execute([
+            ':at'  => date('Y-m-d H:i:s'),
+            ':pos' => $positionId,
+            ':vid' => $nomineeVoterId,
+        ]);
+        return $stmt->rowCount() > 0;
     }
 
     /**

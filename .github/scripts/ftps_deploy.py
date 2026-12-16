@@ -580,11 +580,31 @@ def deploy_items(
                     ensure_remote_dir(r_dir)
                     backup_name = f".bbiz_prev_{os.getpid()}_{secrets.token_hex(4)}_{dst_name}"
                     has_backup = False
+                    remote_dst_full = posixpath.join(r_dir, dst_name)
                     try:
                         ftp.rename(dst_name, backup_name)
                         has_backup = True
-                    except (ftplib.error_perm, KeyError):
+                    except KeyError:
                         has_backup = False
+                    except ftplib.error_perm as exc:
+                        if str(exc).startswith("550"):
+                            try:
+                                sz_val = ftp.size(remote_dst_full)
+                                if sz_val is not None:
+                                    raise RuntimeError(
+                                        f"Failed to back up existing file {remote_dst_full} before promotion ({exc}); file still exists."
+                                    ) from exc
+                                raise RuntimeError(
+                                    f"Failed to back up {remote_dst_full} before promotion ({exc}); SIZE returned indeterminate None so absence could not be confirmed."
+                                ) from exc
+                            except ftplib.error_perm as sz_exc:
+                                if not str(sz_exc).startswith("550") or not _is_confirmed_absent_550(ftp, remote_dst_full, exc, sz_exc):
+                                    raise RuntimeError(
+                                        f"Failed to back up {remote_dst_full} before promotion (RNFR: {exc}; SIZE: {sz_exc}); absence could not be verified."
+                                    ) from exc
+                            has_backup = False
+                        else:
+                            raise
 
                     # Journal backup BEFORE stg_name -> dst_name rename so mid-promotion failure restores dst_name (#238 H-03)
                     if has_backup:
@@ -612,10 +632,14 @@ def deploy_items(
                         if str(exc).startswith("550"):
                             # Verify the file is genuinely absent via SIZE + NLST rather than a 550 Permission Denied failure
                             try:
-                                if ftp.size(remote_del) is not None:
+                                sz_del = ftp.size(remote_del)
+                                if sz_del is not None:
                                     raise RuntimeError(
                                         f"Failed to retire remote file {remote_del} ({exc}); file still exists on server."
                                     ) from exc
+                                raise RuntimeError(
+                                    f"Failed to retire remote file {remote_del} ({exc}); SIZE returned indeterminate None so absence could not be confirmed."
+                                ) from exc
                             except ftplib.error_perm as sz_exc:
                                 if not str(sz_exc).startswith("550") or not _is_confirmed_absent_550(ftp, remote_del, exc, sz_exc):
                                     raise RuntimeError(
@@ -651,11 +675,31 @@ def deploy_items(
                     ensure_remote_dir(m_dir)
                     m_backup_name = f".bbiz_prev_{os.getpid()}_{secrets.token_hex(4)}_{m_dst_name}"
                     has_m_backup = False
+                    remote_m_full = posixpath.join(m_dir, m_dst_name)
                     try:
                         ftp.rename(m_dst_name, m_backup_name)
                         has_m_backup = True
-                    except (ftplib.error_perm, KeyError):
+                    except KeyError:
                         has_m_backup = False
+                    except ftplib.error_perm as exc:
+                        if str(exc).startswith("550"):
+                            try:
+                                sz_val = ftp.size(remote_m_full)
+                                if sz_val is not None:
+                                    raise RuntimeError(
+                                        f"Failed to back up existing manifest {remote_m_full} ({exc}); file still exists."
+                                    ) from exc
+                                raise RuntimeError(
+                                    f"Failed to back up manifest {remote_m_full} ({exc}); SIZE returned indeterminate None so absence could not be confirmed."
+                                ) from exc
+                            except ftplib.error_perm as sz_exc:
+                                if not str(sz_exc).startswith("550") or not _is_confirmed_absent_550(ftp, remote_m_full, exc, sz_exc):
+                                    raise RuntimeError(
+                                        f"Failed to back up manifest {remote_m_full} (RNFR: {exc}; SIZE: {sz_exc}); absence could not be verified."
+                                    ) from exc
+                            has_m_backup = False
+                        else:
+                            raise
                     if has_m_backup:
                         promoted_backups.append((m_dir, m_backup_name, m_dst_name))
                     ftp.rename(m_stg_name, m_dst_name)

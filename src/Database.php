@@ -8,7 +8,7 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
-    private const TENANT_SCHEMA_VERSION = 2;
+    private const TENANT_SCHEMA_VERSION = 3;
     private const PLATFORM_SCHEMA_VERSION = 2;
 
     /** @var array<string, PDO> */
@@ -16,17 +16,22 @@ class Database {
     private static ?PDO $platformInstance = null;
 
     /**
-     * Apply per-connection SQLite pragmas in safe order (busy_timeout first, then NORMAL sync for WAL).
+     * Apply per-connection SQLite pragmas in safe order:
+     * busy_timeout first, synchronous=FULL for crash-proof ballot & platform durability,
+     * and read-only WAL verification (upgrading & confirming WAL independently of user_version).
      */
-    private static function configureSqliteConnection(PDO $pdo, bool $ensureWalMode = false): void {
+    private static function configureSqliteConnection(PDO $pdo, bool $ensureWalMode = true): void {
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
         $pdo->exec('PRAGMA busy_timeout = 5000;');
-        $pdo->exec('PRAGMA synchronous = NORMAL;');
+        $pdo->exec('PRAGMA synchronous = FULL;');
         if ($ensureWalMode) {
             $mode = strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn());
             if ($mode !== 'wal') {
-                $pdo->exec('PRAGMA journal_mode = WAL;');
+                $newMode = strtolower((string)$pdo->query('PRAGMA journal_mode = WAL')->fetchColumn());
+                if ($newMode !== 'wal' && $newMode !== 'memory') {
+                    throw new RuntimeException('Failed to enable SQLite WAL journal_mode (got: ' . $newMode . ').');
+                }
             }
         }
     }
@@ -48,10 +53,9 @@ class Database {
                 mkdir(EE_DATA_DIR, 0755, true);
             }
             $pdo = new PDO('sqlite:' . EE_DATA_DIR . '/platform.sqlite');
-            self::configureSqliteConnection($pdo, false);
+            self::configureSqliteConnection($pdo, true);
             $schemaVer = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
             if ($schemaVer < self::PLATFORM_SCHEMA_VERSION) {
-                self::configureSqliteConnection($pdo, true);
                 $pdo->exec("
                 CREATE TABLE IF NOT EXISTS auth_attempts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,7 +179,7 @@ class Database {
                 }
             }
             $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
-            self::configureSqliteConnection($pdo, false);
+            self::configureSqliteConnection($pdo, true);
             return $pdo;
         };
 
@@ -293,6 +297,15 @@ class Database {
                 ) WITHOUT ROWID;
 
                 CREATE INDEX IF NOT EXISTS idx_runoff_consumption_round ON runoff_ballot_consumption(round_id);
+
+                CREATE TABLE IF NOT EXISTS runoff_ballots (
+                    round_id INTEGER NOT NULL,
+                    ballot_id TEXT NOT NULL,
+                    cast_date TEXT NOT NULL,
+                    PRIMARY KEY (round_id, ballot_id)
+                ) WITHOUT ROWID;
+
+                CREATE INDEX IF NOT EXISTS idx_runoff_ballots_round ON runoff_ballots(round_id);
 
                 CREATE TABLE IF NOT EXISTS runoff_votes (
                     round_id INTEGER NOT NULL,
@@ -435,8 +448,9 @@ class Database {
                     throw $migErr;
                 }
             }
-            // Backfill ballots header table for any legacy cast ballots
+            // Backfill ballots & runoff_ballots header tables for any legacy cast ballots
             $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
+            $pdo->exec('INSERT OR IGNORE INTO runoff_ballots (round_id, ballot_id, cast_date) SELECT round_id, ballot_id, MIN(cast_date) FROM runoff_votes GROUP BY round_id, ballot_id');
             $pdo->exec('PRAGMA user_version = ' . self::TENANT_SCHEMA_VERSION);
         } else {
             $pdo->exec("
@@ -532,6 +546,14 @@ class Database {
                     consumed_at DATETIME NOT NULL,
                     PRIMARY KEY (round_id, voter_id),
                     INDEX idx_runoff_consumption_round (round_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS runoff_ballots (
+                    round_id INT NOT NULL,
+                    ballot_id VARCHAR(64) NOT NULL,
+                    cast_date VARCHAR(20) NOT NULL,
+                    PRIMARY KEY (round_id, ballot_id),
+                    INDEX idx_runoff_ballots_round (round_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
                 CREATE TABLE IF NOT EXISTS runoff_votes (

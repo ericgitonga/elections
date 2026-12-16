@@ -19,6 +19,24 @@ $authorizedId = is_string($authorizedId) ? $authorizedId : '';
 
 $isValidReceipt = $ballotId !== '' && $authorizedId !== '' && hash_equals($authorizedId, $ballotId) && is_array($receipt);
 $hasReceiptProof = false;
+$selectionsSummary = [];
+
+if ($isValidReceipt && !$hasReceiptProof) {
+    $selExpires = (int)($receipt['selections_expires_at'] ?? 0);
+    $rawSummary = (isset($receipt['selections_summary']) && is_array($receipt['selections_summary']))
+        ? $receipt['selections_summary']
+        : [];
+    if (!empty($rawSummary) && ($selExpires === 0 || time() <= $selExpires)) {
+        $selectionsSummary = $rawSummary;
+    }
+    // Consume selections_summary from session immediately after its first authorized render
+    // so shared-device back-navigation or subsequent users can never inspect choices (#182 D-01).
+    if (array_key_exists('selections_summary', $receipt) || array_key_exists('selections_expires_at', $receipt)) {
+        $sanitizedReceipt = $receipt;
+        unset($sanitizedReceipt['selections_summary'], $sanitizedReceipt['selections_expires_at']);
+        ee_session_set($sessKey, $receiptKey, $sanitizedReceipt);
+    }
+}
 
 if (!$isValidReceipt && $ballotId !== '' && isset($_GET['rp']) && is_string($_GET['rp'])) {
     $rpData = ee_verify_stateless_proof($tenant->appSecret, $sessKey, $_GET['rp'], 'receipt_view');
@@ -45,7 +63,7 @@ if (!$isValidReceipt && $ballotId !== '' && isset($_GET['rp']) && is_string($_GE
 $pageTitle = 'Official Secret Ballot Receipt';
 $scrubUrlToken = $hasReceiptProof;
 $scrubUrlTarget = ($isPractice ? $tenant->url('practice/receipt') : $tenant->url('receipt')) . '?id=' . rawurlencode($ballotId);
-$extraHeadHtml = '<style>@media print { .site-header, .site-footer, .no-print, .demo-banner { display: none !important; } body { background: #ffffff; } .card { box-shadow: none; border: 1px solid #000000; } }</style>';
+$extraHeadHtml = '<style>@media print { .site-header, .site-footer, .no-print, .demo-banner, .receipt-selections-summary { display: none !important; } body { background: #ffffff; } .card { box-shadow: none; border: 1px solid #000000; } }</style>';
 require EE_ROOT . '/src/Views/layout_top.php';
 ?>
 
@@ -60,7 +78,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
 </nav>
 
 <?php if ($isValidReceipt): ?>
-    <div class="card card-gold" style="text-align: center;">
+    <div class="card card-gold" data-testid="receipt-card" style="text-align: center;">
         <div style="font-size: 3.5rem; color: var(--success); margin-bottom: 0.5rem;">&#10003;</div>
         <h2 class="ballot-title" style="color: var(--success); margin-bottom: 0.5rem;">Official Secret Ballot Receipt</h2>
         <p style="color: var(--text-secondary); margin-bottom: 1.5rem;">
@@ -73,10 +91,10 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         <?php endif; ?>
 
-        <div style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-md); padding: 1.5rem; max-width: 480px; margin: 0 auto 1.75rem; text-align: left;">
+        <div data-testid="receipt-metadata" style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-md); padding: 1.5rem; max-width: 480px; margin: 0 auto 1.75rem; text-align: left;">
             <div style="margin-bottom: 0.75rem;">
                 <span style="font-size: 0.8rem; color: var(--text-muted); display: block; text-transform: uppercase;">Ballot Reference Code</span>
-                <strong style="font-size: 1.25rem; font-family: monospace; color: var(--brand-primary-dark); letter-spacing: 0.05em;">
+                <strong data-testid="receipt-ballot-id" style="font-size: 1.25rem; font-family: monospace; color: var(--brand-primary-dark); letter-spacing: 0.05em;">
                     <?= htmlspecialchars($ballotId) ?>
                 </strong>
             </div>
@@ -96,28 +114,24 @@ require EE_ROOT . '/src/Views/layout_top.php';
             </div>
         </div>
 
-        <?php
-            $selectionsSummary = (isset($receipt['selections_summary']) && is_array($receipt['selections_summary']))
-                ? $receipt['selections_summary']
-                : [];
-        ?>
         <?php if (!empty($selectionsSummary)): ?>
-            <div style="background: #ffffff; border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1.25rem 1.5rem; max-width: 480px; margin: 0 auto 1.5rem; text-align: left;">
+            <div class="no-print receipt-selections-summary" data-testid="receipt-selections-summary" style="background: #ffffff; border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1.25rem 1.5rem; max-width: 480px; margin: 0 auto 1.5rem; text-align: left;">
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem; padding-bottom: 0.65rem; border-bottom: 1px solid var(--border-color);">
                     <span style="font-size: 0.8rem; font-weight: 700; color: var(--brand-primary-dark); text-transform: uppercase; letter-spacing: 0.04em;">
                         &#128274; Your Recorded Selections
                     </span>
                     <span style="font-size: 0.72rem; font-weight: 600; color: var(--brand-primary); background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: 999px; padding: 0.15rem 0.55rem;">
-                        Visible Only to You
+                        Visible Only to You (Not Printed)
                     </span>
                 </div>
                 <div style="display: grid; gap: 0.85rem;">
                     <?php foreach ($selectionsSummary as $sec): ?>
                         <?php
+                            $secPosId = trim((string)($sec['position_id'] ?? ''));
                             $secTitle = trim((string)($sec['position_title'] ?? ''));
                             $secCands = (isset($sec['candidates']) && is_array($sec['candidates'])) ? $sec['candidates'] : [];
                         ?>
-                        <div>
+                        <div data-testid="receipt-selection-position" data-position-id="<?= htmlspecialchars($secPosId) ?>">
                             <div style="font-size: 0.82rem; font-weight: 700; color: var(--text-primary); margin-bottom: 0.3rem;">
                                 <?= htmlspecialchars($secTitle !== '' ? $secTitle : 'Ballot Selection') ?>
                             </div>
@@ -139,7 +153,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     <?php endforeach; ?>
                 </div>
                 <p style="font-size: 0.76rem; color: var(--text-muted); margin: 0.9rem 0 0; padding-top: 0.65rem; border-top: 1px dashed var(--border-color); line-height: 1.5;">
-                    Shown strictly in your private browser session. Neither the Returning Officer nor any administrator can view, look up, or link these selections to your identity.
+                    Shown once on-screen for your immediate verification only, and automatically excluded from printed or saved PDF receipts to prevent vote coercion. Please do not screenshot or share this screen. Neither the Returning Officer nor any administrator can view or link these selections to your identity.
                 </p>
             </div>
         <?php elseif ($hasReceiptProof): ?>

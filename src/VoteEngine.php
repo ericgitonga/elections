@@ -485,6 +485,29 @@ class VoteEngine {
     }
 
     /**
+     * Strictly parse a boolean form flag (rejecting arrays or unsupported strings).
+     */
+    public static function parseStrictBoolFlag($raw, string $fieldLabel = 'abstention'): bool {
+        if ($raw === null || $raw === false || $raw === 0 || $raw === '') {
+            return false;
+        }
+        if ($raw === true || $raw === 1) {
+            return true;
+        }
+        if (!is_string($raw)) {
+            throw new ElectionRuleException("Invalid {$fieldLabel} flag format.");
+        }
+        $norm = strtolower(trim($raw));
+        if ($norm === '' || $norm === '0' || $norm === 'false' || $norm === 'off') {
+            return false;
+        }
+        if ($norm === '1' || $norm === 'true' || $norm === 'on') {
+            return true;
+        }
+        throw new ElectionRuleException("Unsupported {$fieldLabel} flag value.");
+    }
+
+    /**
      * Normalize incoming per-position abstain flags into ['position_id' => bool].
      *
      * @return array<string, bool>
@@ -493,8 +516,9 @@ class VoteEngine {
         $normalized = [];
         foreach ($positions as $pos) {
             $posId = $pos['id'];
-            $val = $rawAbstain[$posId] ?? (ctype_digit((string)$posId) ? ($rawAbstain[(int)$posId] ?? null) : null);
-            $normalized[$posId] = ($val === true || $val === 1 || $val === '1' || $val === 'true' || $val === 'on');
+            $hasVal = array_key_exists($posId, $rawAbstain);
+            $val = $hasVal ? $rawAbstain[$posId] : (ctype_digit((string)$posId) && array_key_exists((int)$posId, $rawAbstain) ? $rawAbstain[(int)$posId] : null);
+            $normalized[$posId] = self::parseStrictBoolFlag($val, 'abstention');
         }
         return $normalized;
     }
@@ -507,7 +531,13 @@ class VoteEngine {
      *
      * @return array{validated: array<string, array<int, string>>, total_selections: int}
      */
-    private function validateSelectionsForPositions(array $selectionsInput, array $positions, bool $isPractice, array $abstainInput = []): array {
+    private function validateSelectionsForPositions(
+        array $selectionsInput,
+        array $positions,
+        bool $isPractice,
+        array $abstainInput = [],
+        bool $requireExplicitDecision = false
+    ): array {
         $byPos = $this->normalizeSelectionsPayload($selectionsInput, $positions);
         $abstainByPos = $this->normalizeAbstainPayload($abstainInput, $positions);
         $validatedByPos = [];
@@ -518,6 +548,7 @@ class VoteEngine {
             $posTitle = $pos['title'];
             $minSel = (int)$pos['minSelections'];
             $maxSel = (int)$pos['maxSelections'];
+            $effectiveMinSel = $requireExplicitDecision ? max(1, $minSel) : $minSel;
             $isAbstained = !empty($abstainByPos[$posId]);
             $rawList = $byPos[$posId] ?? [];
             if (!is_array($rawList)) {
@@ -544,20 +575,20 @@ class VoteEngine {
                 continue;
             }
 
-            if ($count < $minSel || $count > $maxSel) {
-                if ($minSel === $maxSel) {
+            if ($count < $effectiveMinSel || $count > $maxSel) {
+                if ($effectiveMinSel === $maxSel) {
                     throw new ElectionRuleException(sprintf(
                         'For %s, please select exactly %d candidate%s (or check Abstain). You selected %d.',
                         $posTitle,
-                        $minSel,
-                        $minSel === 1 ? '' : 's',
+                        $effectiveMinSel,
+                        $effectiveMinSel === 1 ? '' : 's',
                         $count
                     ));
                 }
                 throw new ElectionRuleException(sprintf(
                     'For %s, you must select between %d and %d candidates (or check Abstain). You selected %d.',
                     $posTitle,
-                    $minSel,
+                    $effectiveMinSel,
                     $maxSel,
                     $count
                 ));
@@ -603,7 +634,14 @@ class VoteEngine {
         return $summary;
     }
 
-    public function castBallot(string $token, array $selectionsInput, bool $isPractice = false, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
+    public function castBallot(
+        string $token,
+        array $selectionsInput,
+        bool $isPractice = false,
+        ?bool $generalPollsOpen = null,
+        array $abstainInput = [],
+        bool $requireExplicitDecision = false
+    ): array {
         $clean = self::cleanToken($token);
         if ($clean === '') {
             throw new ElectionRuleException('Voter access token is required.');
@@ -618,7 +656,7 @@ class VoteEngine {
                     'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
                 );
             }
-            $valRes = $this->validateSelectionsForPositions($selectionsInput, $positions, $isPractice, $abstainInput);
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $positions, $isPractice, $abstainInput, $requireExplicitDecision);
             $totalSelections = $valRes['total_selections'];
             $ballotId = $this->tenant->shortCode . '-TEST-' . strtoupper(bin2hex(random_bytes(6)));
 
@@ -649,13 +687,19 @@ class VoteEngine {
         }
 
         $tokenHash = $this->hashToken($clean);
-        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput);
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput, $requireExplicitDecision);
     }
 
     /**
      * Cast an official primary ballot using a server-verified voter token hash (e.g. from signed invite exchange).
      */
-    public function castBallotForHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
+    public function castBallotForHash(
+        string $tokenHash,
+        array $selectionsInput,
+        ?bool $generalPollsOpen = null,
+        array $abstainInput = [],
+        bool $requireExplicitDecision = false
+    ): array {
         if (!preg_match('/^[0-9a-f]{64}$/', $tokenHash)) {
             throw new ElectionRuleException('Invalid voter session state. Please re-verify your access code.');
         }
@@ -663,15 +707,21 @@ class VoteEngine {
             throw new ElectionRuleException('This organization is in Unpaid Sandbox / Demo mode. Official voting is locked until payment is verified.');
         }
 
-        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput);
+        return $this->commitBallotByHash($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput, $requireExplicitDecision);
     }
 
     /**
      * Atomically verify slate, schedule/cutoff under shared tenant lock + exclusive DB write lock,
      * consume eligibility, and persist secret ballot.
      */
-    private function commitBallotByHash(string $tokenHash, array $selectionsInput, ?bool $generalPollsOpen = null, array $abstainInput = []): array {
-        $commitFn = function () use ($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput): array {
+    private function commitBallotByHash(
+        string $tokenHash,
+        array $selectionsInput,
+        ?bool $generalPollsOpen = null,
+        array $abstainInput = [],
+        bool $requireExplicitDecision = false
+    ): array {
+        $commitFn = function () use ($tokenHash, $selectionsInput, $generalPollsOpen, $abstainInput, $requireExplicitDecision): array {
             // Re-verify fresh tenant lifecycle AND vetted candidate slate under shared tenant lock
             $effectiveTenant = $this->tenant;
             if (!$this->tenant->isDemo && is_file($this->tenant->tenantDir . '/config.json')) {
@@ -696,7 +746,7 @@ class VoteEngine {
                     'Official voting cannot begin until candidates have been populated through the Nominations Process (pending: ' . $pendingPos . ').'
                 );
             }
-            $valRes = $this->validateSelectionsForPositions($selectionsInput, $effectiveTenant->positions, false, $abstainInput);
+            $valRes = $this->validateSelectionsForPositions($selectionsInput, $effectiveTenant->positions, false, $abstainInput, $requireExplicitDecision);
             $validatedByPos = $valRes['validated'];
             $totalSelections = $valRes['total_selections'];
             $ballotId = $effectiveTenant->shortCode . '-' . strtoupper(bin2hex(random_bytes(8)));
@@ -1102,27 +1152,7 @@ class VoteEngine {
                 ':user_agent'   => mb_substr($ua, 0, 255),
             ]);
 
-            // Enforce both time-based (90-day) and count-based (5,000-row) retention limits on operational telemetry.
-            // Use an indexed read probe first so normal page loads avoid an unconditional DELETE write transaction.
-            $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
-            $hasOldStmt = $this->db->prepare('SELECT 1 FROM page_visits WHERE visited_at < :cutoff LIMIT 1');
-            $hasOldStmt->execute([':cutoff' => $ageCutoff]);
-            if ($hasOldStmt->fetchColumn() !== false) {
-                $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
-                $delOld->execute([':cutoff' => $ageCutoff]);
-            }
-
-            $count = (int)$this->db->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
-            if ($count > self::MAX_PAGE_VISITS) {
-                $cutoffStmt = $this->db->prepare('SELECT id FROM page_visits ORDER BY id DESC LIMIT 1 OFFSET :lim');
-                $cutoffStmt->bindValue(':lim', self::MAX_PAGE_VISITS, PDO::PARAM_INT);
-                $cutoffStmt->execute();
-                $cutoffId = $cutoffStmt->fetchColumn();
-                if ($cutoffId !== false) {
-                    $del = $this->db->prepare('DELETE FROM page_visits WHERE id <= :id');
-                    $del->execute([':id' => (int)$cutoffId]);
-                }
-            }
+            $this->pruneExpiredVisits();
             return true;
         } catch (\Throwable $e) {
             error_log('recordVisit error: ' . $e->getMessage());
@@ -1130,13 +1160,90 @@ class VoteEngine {
         }
     }
 
+    /**
+     * Enforce both 90-day age retention and 5,000-row cap on operational telemetry.
+     * Closes read probe cursors before opening short DELETE transactions so WAL promotion never collides (#190, #169 R7-C3).
+     */
+    public function pruneExpiredVisits(bool $throwOnError = false): int {
+        $deleted = 0;
+        try {
+            $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
+            $hasOldStmt = $this->db->prepare('SELECT 1 FROM page_visits WHERE visited_at < :cutoff LIMIT 1');
+            $hasOldStmt->execute([':cutoff' => $ageCutoff]);
+            $hasOld = ($hasOldStmt->fetchColumn() !== false);
+            $hasOldStmt->closeCursor();
+
+            $countStmt = $this->db->query('SELECT COUNT(*) FROM page_visits');
+            $count = (int)$countStmt->fetchColumn();
+            $countStmt->closeCursor();
+
+            if (!$hasOld && $count <= self::MAX_PAGE_VISITS) {
+                return 0;
+            }
+
+            $pendingDeleted = 0;
+            $sqliteManual = $this->beginExclusiveLock();
+            try {
+                if ($hasOld) {
+                    $delOld = $this->db->prepare('DELETE FROM page_visits WHERE visited_at < :cutoff');
+                    $delOld->execute([':cutoff' => $ageCutoff]);
+                    $pendingDeleted += $delOld->rowCount();
+                }
+
+                $countLockedStmt = $this->db->query('SELECT COUNT(*) FROM page_visits');
+                $countLocked = (int)$countLockedStmt->fetchColumn();
+                $countLockedStmt->closeCursor();
+                if ($countLocked > self::MAX_PAGE_VISITS) {
+                    $cutoffStmt = $this->db->prepare('SELECT id FROM page_visits ORDER BY id DESC LIMIT 1 OFFSET :lim');
+                    $cutoffStmt->bindValue(':lim', self::MAX_PAGE_VISITS, PDO::PARAM_INT);
+                    $cutoffStmt->execute();
+                    $cutoffId = $cutoffStmt->fetchColumn();
+                    $cutoffStmt->closeCursor();
+                    if ($cutoffId !== false) {
+                        $del = $this->db->prepare('DELETE FROM page_visits WHERE id <= :id');
+                        $del->execute([':id' => (int)$cutoffId]);
+                        $pendingDeleted += $del->rowCount();
+                    }
+                }
+                $this->commitExclusiveLock($sqliteManual);
+                $deleted = $pendingDeleted;
+            } catch (\Throwable $inner) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                throw $inner;
+            }
+        } catch (\Throwable $e) {
+            error_log('pruneExpiredVisits error: ' . $e->getMessage());
+            if ($throwOnError) {
+                throw $e;
+            }
+        }
+        return $deleted;
+    }
+
     public function getTrafficStats(): array {
         try {
-            $totalVisits = (int)$this->db->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
-            $uniqueIps = (int)$this->db->query('SELECT COUNT(DISTINCT ip_address) FROM page_visits')->fetchColumn();
-            $testHits = (int)$this->db->query("SELECT COUNT(*) FROM page_visits WHERE route LIKE '%practice%' OR token_label = 'Practice Sandbox'")->fetchColumn();
-            $deviceStats = $this->db->query('SELECT device_type, COUNT(*) as hits FROM page_visits GROUP BY device_type ORDER BY hits DESC')->fetchAll(PDO::FETCH_ASSOC);
-            $recentVisits = $this->db->query('SELECT id, visited_at, route, token_label, ip_address, country, country_code, device_type FROM page_visits ORDER BY id DESC LIMIT 50')->fetchAll(PDO::FETCH_ASSOC);
+            $this->pruneExpiredVisits();
+            $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
+
+            $totStmt = $this->db->prepare('SELECT COUNT(*) FROM page_visits WHERE visited_at >= :cutoff');
+            $totStmt->execute([':cutoff' => $ageCutoff]);
+            $totalVisits = (int)$totStmt->fetchColumn();
+
+            $ipStmt = $this->db->prepare('SELECT COUNT(DISTINCT ip_address) FROM page_visits WHERE visited_at >= :cutoff');
+            $ipStmt->execute([':cutoff' => $ageCutoff]);
+            $uniqueIps = (int)$ipStmt->fetchColumn();
+
+            $testStmt = $this->db->prepare("SELECT COUNT(*) FROM page_visits WHERE visited_at >= :cutoff AND (route LIKE '%practice%' OR token_label = 'Practice Sandbox')");
+            $testStmt->execute([':cutoff' => $ageCutoff]);
+            $testHits = (int)$testStmt->fetchColumn();
+
+            $devStmt = $this->db->prepare('SELECT device_type, COUNT(*) as hits FROM page_visits WHERE visited_at >= :cutoff GROUP BY device_type ORDER BY hits DESC');
+            $devStmt->execute([':cutoff' => $ageCutoff]);
+            $deviceStats = $devStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $recStmt = $this->db->prepare('SELECT id, visited_at, route, token_label, ip_address, country, country_code, device_type FROM page_visits WHERE visited_at >= :cutoff ORDER BY id DESC LIMIT 50');
+            $recStmt->execute([':cutoff' => $ageCutoff]);
+            $recentVisits = $recStmt->fetchAll(PDO::FETCH_ASSOC);
             return [
                 'total_visits'  => $totalVisits,
                 'unique_ips'    => $uniqueIps,
@@ -1151,7 +1258,11 @@ class VoteEngine {
 
     public function getAllVisitsForExport(): array {
         try {
-            return $this->db->query('SELECT id, visited_at, route, token_label, ip_address, country, country_code, device_type, user_agent FROM page_visits ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
+            $this->pruneExpiredVisits();
+            $ageCutoff = date('Y-m-d H:i:s', time() - (self::MAX_PAGE_VISIT_AGE_DAYS * 86400));
+            $stmt = $this->db->prepare('SELECT id, visited_at, route, token_label, ip_address, country, country_code, device_type, user_agent FROM page_visits WHERE visited_at >= :cutoff ORDER BY id DESC');
+            $stmt->execute([':cutoff' => $ageCutoff]);
+            return $stmt->fetchAll(PDO::FETCH_ASSOC);
         } catch (\Throwable $e) {
             return [];
         }
@@ -1161,7 +1272,14 @@ class VoteEngine {
         if ($voterId <= 0 || $this->tenant->isStandaloneMode()) {
             return false;
         }
+        $sqliteManual = $this->beginExclusiveLock();
         try {
+            // Never mutate AGM attendance once primary polls are formally closed (including during run-off check-in, #169 R7-B2)
+            $closedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+            if ($closedVal === '1') {
+                $this->rollbackExclusiveLock($sqliteManual);
+                return false;
+            }
             $now = date('Y-m-d H:i:s');
             $stmt = $this->db->prepare("
                 UPDATE voters
@@ -1171,8 +1289,11 @@ class VoteEngine {
                     attendance_status = CASE WHEN attendance_status IS NULL OR attendance_status = 'Pending' THEN 'Present' ELSE attendance_status END
                 WHERE id = :id
             ");
-            return $stmt->execute([':now1' => $now, ':now2' => $now, ':id' => $voterId]);
+            $ok = $stmt->execute([':now1' => $now, ':now2' => $now, ':id' => $voterId]);
+            $this->commitExclusiveLock($sqliteManual);
+            return $ok;
         } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
             return false;
         }
     }
@@ -1804,6 +1925,15 @@ class VoteEngine {
 
             $sqliteManual = $this->beginExclusiveLock();
             try {
+                // Idempotency guard: if polls are already in the requested state, do not overwrite
+                // certified_quorum_snapshot, closure timestamps, or emit duplicate audit rows (#169 R7-B3).
+                $currentClosedVal = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'polls_closed'")->fetchColumn();
+                $targetVal = $closed ? '1' : '0';
+                if ($currentClosedVal === $targetVal) {
+                    $this->commitExclusiveLock($sqliteManual);
+                    return true;
+                }
+
                 $verifiedQuorum = null;
                 if ($closed && $enforceGuards && !$bypassGuards && !$effectiveTenant->isDemo) {
                     if ($effectiveTenant->tallyRevealDelaySeconds > 0 && time() < $effectiveTenant->tallyRevealTimestamp) {
@@ -2019,14 +2149,30 @@ class VoteEngine {
 
         foreach ($this->tenant->positions as $pos) {
             $posId = $pos['id'];
-            // Skip void (zero-ballot) run-offs so an empty closed run-off preserves the prior tied slate for relaunch
-            $stmt = $this->db->prepare("SELECT * FROM runoff_rounds WHERE position_id = :pid AND status != 'void' ORDER BY round_number DESC LIMIT 1");
+            // Skip void rounds AND any legacy/all-abstention closed rounds with zero decisive candidate votes
+            // so unresolved ties remain re-launchable (#185 D-04, #169 R7-B6).
+            $stmt = $this->db->prepare("SELECT * FROM runoff_rounds WHERE position_id = :pid AND status != 'void' ORDER BY round_number DESC");
             $stmt->execute([':pid' => $posId]);
-            $latestPosRunoff = $this->hydrateRunoffRow($stmt->fetch(PDO::FETCH_ASSOC) ?: null);
+            $candidateRounds = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $latestPosRunoff = null;
+            $latestRes = null;
+            foreach ($candidateRounds as $rRow) {
+                $hydrated = $this->hydrateRunoffRow($rRow);
+                if ($hydrated === null) {
+                    continue;
+                }
+                $voteChk = $this->db->prepare('SELECT COUNT(*) FROM runoff_votes WHERE round_id = :rid');
+                $voteChk->execute([':rid' => $hydrated['id']]);
+                if ((int)$voteChk->fetchColumn() <= 0) {
+                    continue;
+                }
+                $latestPosRunoff = $hydrated;
+                $latestRes = $this->getRunoffResults($hydrated['id']);
+                break;
+            }
 
-            if ($latestPosRunoff !== null) {
-                $res = $this->getRunoffResults($latestPosRunoff['id']);
-                $classified = self::classifyCutoffSeats($res['tallies'], $latestPosRunoff['seats_to_fill']);
+            if ($latestPosRunoff !== null && $latestRes !== null) {
+                $classified = self::classifyCutoffSeats($latestRes['tallies'], $latestPosRunoff['seats_to_fill']);
                 $seatsPool = $latestPosRunoff['seats_to_fill'];
                 $source = 'runoff';
             } else {
@@ -2297,6 +2443,10 @@ class VoteEngine {
                 $insCons->execute([':rid' => $activeRound['id'], ':vid' => $voterId, ':bucket' => $consumedBucket]);
 
                 $ballotId = $effectiveTenant->shortCode . '-R' . $activeRound['round_number'] . '-' . strtoupper(bin2hex(random_bytes(8)));
+                // Persist anonymous run-off ballot header so abstention ballots also have a verifiable ballot record (#185 D-10)
+                $hdrStmt = $this->db->prepare('INSERT INTO runoff_ballots (round_id, ballot_id, cast_date) VALUES (:rid, :bid, :cdate)');
+                $hdrStmt->execute([':rid' => $activeRound['id'], ':bid' => $ballotId, ':cdate' => $castDate]);
+
                 $voteStmt = $this->db->prepare('INSERT INTO runoff_votes (round_id, ballot_id, candidate_name, cast_date) VALUES (:rid, :bid, :cand, :cdate)');
                 foreach ($unique as $candName) {
                     $voteStmt->execute([':rid' => $activeRound['id'], ':bid' => $ballotId, ':cand' => $candName, ':cdate' => $castDate]);
@@ -2384,18 +2534,30 @@ class VoteEngine {
             $chkBallots = $this->db->prepare('SELECT COUNT(*) FROM runoff_ballot_consumption WHERE round_id = :id');
             $chkBallots->execute([':id' => $roundId]);
             $ballotsCast = (int)$chkBallots->fetchColumn();
-            // A run-off closed with zero ballots cast is recorded as 'void' so the prior tie stays unresolved and re-launchable
-            $targetStatus = $ballotsCast > 0 ? 'closed' : 'void';
+            $chkVotes = $this->db->prepare('SELECT COUNT(*) FROM runoff_votes WHERE round_id = :id');
+            $chkVotes->execute([':id' => $roundId]);
+            $candidateVotes = (int)$chkVotes->fetchColumn();
+            // A run-off closed with zero decisive candidate votes (empty OR all-abstention) is recorded as 'void'
+            // so the preceding unresolved tie stays re-launchable while preserving turnout/abstention audit metrics (#185 D-04).
+            $targetStatus = $candidateVotes > 0 ? 'closed' : 'void';
             $stmt = $this->db->prepare("UPDATE runoff_rounds SET status = :st, closed_at = :at WHERE id = :id AND status = 'open'");
             $stmt->execute([':st' => $targetStatus, ':at' => $now, ':id' => $roundId]);
             if ($stmt->rowCount() !== 1) {
                 $this->rollbackExclusiveLock($sqliteManual);
                 throw new ElectionRuleException('Run-off round is not open or does not exist.');
             }
+            $auditAction = $targetStatus === 'void'
+                ? ($ballotsCast > 0 ? 'RUNOFF_VOIDED_ALL_ABSTAIN' : 'RUNOFF_VOIDED_EMPTY')
+                : 'RUNOFF_CLOSED';
             $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
             $auditStmt->execute([
-                ':action'  => $targetStatus === 'void' ? 'RUNOFF_VOIDED_EMPTY' : 'RUNOFF_CLOSED',
-                ':details' => json_encode(['round_id' => $roundId, 'status' => $targetStatus, 'ballots_cast' => $ballotsCast]),
+                ':action'  => $auditAction,
+                ':details' => json_encode([
+                    'round_id'        => $roundId,
+                    'status'          => $targetStatus,
+                    'ballots_cast'    => $ballotsCast,
+                    'candidate_votes' => $candidateVotes,
+                ]),
                 ':at'      => $now,
             ]);
             $this->commitExclusiveLock($sqliteManual);
@@ -2432,6 +2594,7 @@ class VoteEngine {
             $this->db->exec('DELETE FROM ballots');
             $this->db->exec('DELETE FROM votes');
             $this->db->exec('DELETE FROM runoff_votes');
+            $this->db->exec('DELETE FROM runoff_ballots');
             $this->db->exec('DELETE FROM runoff_ballot_consumption');
             $this->db->exec('DELETE FROM runoff_rounds');
             $this->db->exec('DELETE FROM audit_log');

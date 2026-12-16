@@ -131,20 +131,22 @@ if ($isAuthPost) {
                     session_regenerate_id(true);
                 }
                 ee_session_set($sessKey, 'csrf_token', bin2hex(random_bytes(24)));
+                // Clear any prior voter's confirmation receipt from session on shared devices (#182 D-01)
+                ee_session_unset($sessKey, 'last_receipt', 'authorized_receipt_id', 'practice_last_receipt', 'practice_authorized_receipt_id');
                 ee_session_set($sessKey, $tokenSessionKey, $verifiedRawToken);
                 ee_session_set($sessKey, $hashSessionKey, $verifiedHash);
                 if (!$isPractice) {
                     ee_session_set($sessKey, 'verified_voter_scope', !empty($verified['is_test']) ? 'dry_run' : 'official');
                 }
-                // Record AGM attendance strictly on confirmed POST (never on passive GET links)
-                if ($tenant->isAgmMode() && $scheduleOpen && !$pollsClosed && !empty($verified['id'])) {
+                // Record AGM attendance strictly on confirmed POST while primary polls remain open (#169 R7-B2)
+                if ($tenant->isAgmMode() && $scheduleOpen && !$primaryPollsClosed && !empty($verified['id'])) {
                     $engine->recordCheckIn((int)$verified['id']);
                 }
                 $sessionToken = $verifiedRawToken;
                 $sessionTokenHash = $verifiedHash;
             } else {
                 $tokenInvalid = true;
-                ee_session_unset($sessKey, $tokenSessionKey, $hashSessionKey);
+                ee_session_unset($sessKey, $tokenSessionKey, $hashSessionKey, 'last_receipt', 'authorized_receipt_id', 'practice_last_receipt', 'practice_authorized_receipt_id');
                 if (!$isPractice) {
                     ee_session_unset($sessKey, 'verified_voter_scope');
                 }
@@ -679,19 +681,20 @@ require EE_ROOT . '/src/Views/layout_top.php';
                     Review &amp; Cast Secret Ballot &rarr;
                 </button>
             </div>
+            <input type="hidden" name="require_explicit_decision" value="1">
             <input type="hidden" name="ballot_form_tail" value="1">
         </form>
     </div>
 
     <!-- Confirmation Modal -->
-    <div id="confirm-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
-        <div class="modal-content">
+    <div id="confirm-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" hidden>
+        <div class="modal-content modal-content-ballot" tabindex="-1">
             <h3 id="confirm-modal-title" class="ballot-title" style="margin-bottom: 0.5rem;">Confirm Your Secret Ballot</h3>
             <p style="color: var(--text-secondary); font-size: 0.9rem; margin-bottom: 1rem;">
                 Please review your selections carefully. Once cast, your ballot is permanently sealed and cannot be altered.
             </p>
-            <ul id="modal-candidate-list" style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-sm); padding: 1rem 1.5rem; margin-bottom: 1.25rem; text-align: left;"></ul>
-            <div style="display: flex; gap: 0.75rem; justify-content: flex-end; flex-wrap: wrap;">
+            <ul id="modal-candidate-list" data-testid="confirm-modal-selections" class="modal-selections-list" style="background: var(--brand-accent-subtle); border: 1px solid var(--brand-accent-border); border-radius: var(--radius-sm); padding: 1rem 1.5rem; margin-bottom: 1.25rem; text-align: left;"></ul>
+            <div class="modal-actions-bar" style="display: flex; gap: 0.75rem; justify-content: flex-end; flex-wrap: wrap;">
                 <button type="button" id="modal-cancel-btn" class="btn btn-secondary">Change Selections</button>
                 <button type="button" id="modal-confirm-btn" class="btn btn-primary">Confirm &amp; Seal Ballot</button>
             </div>

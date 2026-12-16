@@ -170,6 +170,33 @@ function ee_verify_platform_admin(string $submitted): bool {
 }
 
 /**
+ * Clear all Platform Admin / Setup Organizer session keys, cached dispatch data, and wizard drafts.
+ */
+function ee_clear_platform_session(): void {
+    ee_session_unset(
+        '__platform__',
+        'setup_authenticated',
+        'setup_role',
+        'setup_user_id',
+        'setup_user_email',
+        'setup_user_name',
+        'setup_session_version',
+        'setup_user_session_version',
+        'setup_auth_at',
+        'setup_last_activity',
+        'setup_csrf',
+        'last_created_tenant',
+        'last_dispatch_rows',
+        'last_dispatch_slug',
+        'setup_flash_ok',
+        'setup_flash_err',
+        'setup_wizard_draft',
+        'admin_flash_ok',
+        'admin_flash_err'
+    );
+}
+
+/**
  * Check whether the current session belongs to an active, non-expired Platform Super-Admin.
  */
 function ee_is_super_admin_session(int $idleTimeout = 1800, int $absTimeout = 14400): bool {
@@ -183,7 +210,7 @@ function ee_is_super_admin_session(int $idleTimeout = 1800, int $absTimeout = 14
     $authAt = (int)ee_session_get('__platform__', 'setup_auth_at', 0);
     $lastAct = (int)ee_session_get('__platform__', 'setup_last_activity', 0);
     if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
-        ee_session_unset('__platform__', 'setup_authenticated', 'setup_role', 'setup_user_id', 'setup_user_email', 'setup_user_name', 'setup_auth_at', 'setup_last_activity', 'setup_csrf');
+        ee_clear_platform_session();
         return false;
     }
     ee_session_set('__platform__', 'setup_last_activity', $now);

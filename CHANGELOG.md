@@ -2,6 +2,34 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.10.9] - 2026-12-16
+
+### Security, Privacy & Integrity Hardening (Codex 5-Round Pairing Audit — #169, #182–#197)
+- **Ballot Receipt Privacy & Coercion Protection (`src/Pages/receipt.php`, `src/Pages/submit_ballot.php`, `src/Pages/voter_portal.php`, `src/Pages/guide.php`, `assets/css/style.css`)** (#182, #183, #197):
+  - Excluded the on-screen **Your Recorded Selections** card from print/PDF output via `.no-print` and `@media print` rules so printed/saved receipts are strictly participation-only and never serve as coercion proof.
+  - Enforced a 10-minute absolute TTL and one-time rendering consumption on `selections_summary` (retaining only candidate-free receipt metadata on reload) and cleared prior voter receipt session keys (`last_receipt`, `authorized_receipt_id`, `practice_*`) on every subsequent voter authentication or failed sign-in for shared-device safety.
+  - Added stable `data-testid` attributes to receipt and confirmation components and aligned `/guide` privacy & sandbox preview instructions (#169 R7-C5).
+- **SQLite Durability, Run-Off Abstention Integrity & AGM Quorum Locks (`src/Database.php`, `src/VoteEngine.php`, `src/Pages/results.php`)** (#184, #185, #169):
+  - Restored `PRAGMA synchronous = FULL` for crash-proof acknowledged ballot & platform durability while preserving zero-write read reconnects, and enforced explicit WAL journal mode verification independently of `PRAGMA user_version` (throwing `RuntimeException` on persistent WAL transition failure).
+  - Bumped tenant schema to `v3` adding an anonymous `WITHOUT ROWID` `runoff_ballots` header table so abstaining run-off voters have verifiable anonymous ballot records alongside `ballots`.
+  - Updated `VoteEngine::closeRunoffRound()` and `getPendingCutoffTies()` to evaluate decisive `runoff_votes` (not just consumption count) so all-abstention and legacy zero-vote run-off rounds are marked `void` and preserve the pending cutoff tie for relaunch; updated RO dashboard void badges and CSV export controls accordingly.
+  - Made `VoteEngine::setPollsClosed()` idempotent when already in target state so concurrent RO submits cannot overwrite `certified_quorum_snapshot` (#169 R7-B3), and blocked `VoteEngine::recordCheckIn()` transactionally once primary polls close (#169 R7-B2).
+- **Ballot Validation, Accessible Confirmation Modal & Nominee Dispatch Hardening (`assets/js/vote.js`, `src/Pages/submit_ballot.php`, `src/Pages/nominations_committee.php`, `src/NominationEngine.php`, `src/Pages/nominate.php`)** (#188, #189, #192, #169):
+  - Unified JS and no-JS ballot completion via `require_explicit_decision=1` and added strict `VoteEngine::parseStrictBoolFlag()` for primary `abstain[...]` and `runoff_abstain` payloads.
+  - Upgraded the ballot confirmation modal with focus trapping, `Escape` cancel, background `ballotForm.inert`, dynamic-viewport scrolling (`90dvh`), and live-state snapshot verification before sealing.
+  - Hardened `request_nominee_profile` batch sends to revalidate tenant instance, mutability, and live nominee acceptance before each send, record delivery timestamps directly under exclusive `withTenantLock()` via `recordProfileRequestSentAfterDispatch()`, and propagate booking outcomes cleanly.
+  - Allowed members to cleanly withdraw/clear their sole online nomination (#169 R7-B4) and rendered member nomination pickers using `configuredSeats` (#169 R7-B5).
+- **`/setup` Draft Integrity, Session Isolation, CSV Parity & Standard Slate Hygiene (`src/Pages/setup.php`, `src/Pages/admin.php`, `bootstrap.php`, `src/TenantManager.php`, `src/TenantConfig.php`, `assets/js/setup.js`, `assets/js/results.js`)** (#186, #187, #191, #194, #195, #196, #169):
+  - Stopped silently truncating >256 KB pasted voter rosters during `/setup` draft recovery (explicitly omitting oversize pasted text with an alert banner so no voters are dropped on resubmit).
+  - Bound `setup_wizard_draft` to authenticated `actor_key` with a 15-minute TTL and centralized `ee_clear_platform_session()` across all login, logout, expiry, and revocation paths in `bootstrap.php`, `setup.php`, and `admin.php`.
+  - Recognized `Voting Eligible` (with space) in CSV header aliases (#169 R7-A4), aligned client/server contact rules (Unicode whitespace trimming; contactless non-voting observers permitted; voting-eligible members require Email or Phone), and normalized non-string hex color POST types safely.
+  - Fixed async slug-check race, submit-time validation retry loop, full-file UTF-8 `.txt` decoding, Standard Slate custom-title detachment, and RO Review Mode duplicate-preset enforcement + early-vote revocation button removal when early voting is disabled (#169 R7-B7).
+  - Embedded real `instanceId` in `TenantManager::listTenants()` and enforced mandatory `expected_instance_id` verification on Super-Admin `/admin` purges (#169 R7-A5); preserved legacy numeric position IDs on voter removal (#169 R7-A3) and exact-case candidate deduplication (#169 R7-A6); hardened PDF `/stream` & commented `obj` scanning (#169 R7-A7) and Resend `from` address formatting (#169 R7-C4).
+- **Kenya DPA Telemetry Retention Sweep, FTPS Safety & Cross-Browser CI (`scripts/prune_telemetry.php`, `router.php`, `.htaccess`, `.github/workflows/deploy-prod.yml`, `.github/scripts/ftps_deploy.py`, `tests/`)** (#190, #193, #169):
+  - Extracted `VoteEngine::pruneExpiredVisits(bool $throwOnError = false)` closing read cursors before DELETE transactions, enforced 90-day cutoff on `getTrafficStats()` and CSV exports (#169 R7-C3), added standalone CLI sweep `scripts/prune_telemetry.php` (failing non-zero on unreadable directory or corrupt tenant), reserved `'scripts'` as a tenant slug, blocked `/scripts/` over HTTP, and included `scripts/**` in production deployment.
+  - Hardened `.github/scripts/ftps_deploy.py` backup/retirement branches to require positively confirmed absence (failing closed on indeterminate `SIZE` returning `None`, #169 R7-C2).
+  - Stopped swallowing Firefox/WebKit assertion failures as `SKIPPED` in `tests/test_browsers.py`, added print-media/modal/scoped `data-testid` E2E checks, and expanded unit (`Test 35`–`Test 36`, 36/36 passing) and HTTP security (`HTTP 26`–`HTTP 27`, 27/27 passing) suites.
+
 ## [0.10.8] - 2026-12-16
 
 ### Added

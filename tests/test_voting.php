@@ -2645,13 +2645,13 @@ PHP;
     test_case('Zero-write SQLite read reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit pruning', function () {
         $demo = TenantManager::loadDemo('');
         $pdo = Database::forTenant($demo);
-        assert_eq(3, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=3');
+        assert_eq(4, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=4');
         assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
         assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
         assert_eq(2, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=FULL (2) for acknowledged ballot durability');
 
         $platPdo = Database::forPlatform();
-        assert_eq(2, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=2');
+        assert_eq(3, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=3');
         assert_eq('wal', strtolower((string)$platPdo->query('PRAGMA journal_mode')->fetchColumn()), 'Platform DB uses WAL mode');
         assert_eq(5000, (int)$platPdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Platform DB sets busy_timeout=5000');
         assert_eq(2, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=FULL (2)');
@@ -3066,6 +3066,228 @@ PHP;
         $oldRemaining = (int)$swPdo->query("SELECT COUNT(*) FROM page_visits WHERE route = '/old-inactive'")->fetchColumn();
         assert_eq(0, $oldRemaining, 'R2-01: CLI sweep actually pruned >90-day telemetry from non-demo inactive organization');
         TenantManager::purgeTenant($sweepSlug, $swTenant->instanceId);
+    });
+
+    // 37. Scrutiny v0.11.0: DDE pipe/CR (#199), payment_ref replay (#200), consent (#203), proxy cap (#208), pre-flight (#209), retention sweep (#202)
+    test_case('Scrutiny v0.11.0 Security, DPA 2019 Consent/Retention, Proxy Cap & Pre-Flight Diagnostics', function () {
+        // #199: Leading pipe '|' and CR formula neutralization
+        assert_eq("'|cmd /c calc", VoteEngine::sanitizeCsvCell('|cmd /c calc'), '#199: Leading pipe neutralized');
+        assert_eq("' |cmd", VoteEngine::sanitizeCsvCell(' |cmd'), '#199: Whitespace + pipe neutralized');
+        assert_eq("' =SUM(A1)", VoteEngine::sanitizeCsvCell("\r=SUM(A1)"), '#199: Leading CR + formula neutralized');
+
+        // #203: Timestamped privacy consent version persisted on PlatformAuth::createUser
+        $uConsent = PlatformAuth::createUser(
+            'consent.org.' . bin2hex(random_bytes(3)) . '@example.org',
+            'Consent Organizer',
+            'Consent Society',
+            'ConsentPass#2027',
+            'self',
+            true,
+            PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION,
+            '2026-12-16 12:00:00'
+        );
+        $uRow = PlatformAuth::getUserById((int)$uConsent['id']);
+        assert_eq(PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION, (string)($uRow['policy_version'] ?? ''), '#203: policy_version persisted');
+        assert_eq('2026-12-16 12:00:00', (string)($uRow['consent_accepted_at'] ?? ''), '#203: consent_accepted_at persisted');
+
+        // #200: Cross-tenant transaction_ref replay blocked across pending and approved submissions
+        $paySlug1 = 'pay-rep-1-' . bin2hex(random_bytes(3));
+        $paySlug2 = 'pay-rep-2-' . bin2hex(random_bytes(3));
+        $basePayCfg = static fn(string $s, string $code) => [
+            'tenantId'     => $s,
+            'organization' => ['name' => "Org {$code}", 'shortCode' => $code, 'tagline' => 'AGM', 'electionTitle' => 'AGM'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() + 86400), 'tallyRevealDelaySeconds' => 0],
+            'governance'   => ['quorumEnabled' => false],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'A'], ['name' => 'B']]]],
+        ];
+        $p1 = TenantManager::instantiateTenant($basePayCfg($paySlug1, 'PR1'), 'Pin123456', "Name,Email\nAlice,a@pr1.org", 'https://elections.ericgitonga.com', false, 'sandbox', (int)$uConsent['id'], (string)$uConsent['email']);
+        $p2 = TenantManager::instantiateTenant($basePayCfg($paySlug2, 'PR2'), 'Pin123456', "Name,Email\nBob,b@pr2.org", 'https://elections.ericgitonga.com', false, 'sandbox', (int)$uConsent['id'], (string)$uConsent['email']);
+        $sharedRef = 'MPESA-' . strtoupper(bin2hex(random_bytes(4)));
+        $sub1 = PlatformAuth::submitPaymentProof($paySlug1, (int)$uConsent['id'], (string)$uConsent['email'], 'M-Pesa', $sharedRef, '5000', 'Consent Organizer', 'First org', null, $p1['tenant']->instanceId);
+        $dupPendingBlocked = false;
+        try {
+            PlatformAuth::submitPaymentProof($paySlug2, (int)$uConsent['id'], (string)$uConsent['email'], 'M-Pesa', $sharedRef, '5000', 'Consent Organizer', 'Replay while pending', null, $p2['tenant']->instanceId);
+        } catch (InvalidArgumentException $e) {
+            $dupPendingBlocked = stripos($e->getMessage(), 'cannot be reused') !== false;
+        }
+        assert_true($dupPendingBlocked, '#200: Duplicate pending transaction_ref rejected across tenants');
+
+        // Approve first submission -> still blocked on second tenant
+        PlatformAuth::reviewPaymentSubmission((int)$sub1['id'], 'approved', 'Verified');
+        $dupApprovedBlocked = false;
+        try {
+            PlatformAuth::submitPaymentProof($paySlug2, (int)$uConsent['id'], (string)$uConsent['email'], 'M-Pesa', $sharedRef, '5000', 'Consent Organizer', 'Replay after approval', null, $p2['tenant']->instanceId);
+        } catch (InvalidArgumentException $e) {
+            $dupApprovedBlocked = stripos($e->getMessage(), 'cannot be reused') !== false;
+        }
+        assert_true($dupApprovedBlocked, '#200: Duplicate approved transaction_ref rejected across tenants');
+        TenantManager::purgeTenant($paySlug1, $p1['tenant']->instanceId);
+        TenantManager::purgeTenant($paySlug2, $p2['tenant']->instanceId);
+
+        // #208 Proxy cap + #209 Pre-flight + #202 Post-election PII retention
+        $govSlug = 'gov-scrut-' . bin2hex(random_bytes(3));
+        $govCsv = "Name,Email,Phone,Group,Eligible\n"
+            . "Voter One,v1@gov.org,+254700001,Member,Y\n"
+            . "Voter Two,v2@gov.org,+254700002,Member,Y\n"
+            . "Voter Three,v3@gov.org,+254700003,Member,Y\n"
+            . "Voter Four,v4@gov.org,+254700004,Member,Y\n"
+            . "Voter Five,v5@gov.org,+254700005,Member,Y\n";
+        $gRes = TenantManager::instantiateTenant([
+            'tenantId'       => $govSlug,
+            '_scrutineerPin' => 'ScrutPin99',
+            'organization'   => ['name' => 'Gov Scrutiny Org', 'shortCode' => 'GSO', 'tagline' => 'AGM', 'electionTitle' => 'AGM 2027'],
+            'schedule'       => ['pollsOpenAt' => date('c', time() - 3600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'governance'     => ['electionMode' => 'agm', 'quorumEnabled' => false, 'maxProxiesPerHolder' => 2, 'piiRetentionDays' => 30],
+            'positions'      => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+        ], 'RoPin9999', $govCsv, 'https://elections.ericgitonga.com', false, 'active');
+        $gTenant = $gRes['tenant'];
+        assert_true($gTenant->hasScrutineerAccess() && $gTenant->verifyScrutineerPin('ScrutPin99'), '#207: Scrutineer PIN verified');
+        assert_true(!$gTenant->verifyScrutineerPin('RoPin9999'), '#207: RO PIN rejected as Scrutineer PIN');
+        $gEng = new VoteEngine($gTenant);
+
+        // #209 Pre-flight flags empty candidate slate as blocking error
+        $pfBefore = $gEng->runPreFlightDiagnostics();
+        assert_true($pfBefore['ready'] === false && $pfBefore['errors'] >= 1, '#209: Pre-flight blocks when position has zero candidates');
+
+        // #208 Proxy cap=2: self-proxy blocked, 1st & 2nd pass, 3rd blocked, revoke 1st allows 3rd
+        $gPdo = Database::forTenant($gTenant);
+        $vIds = $gPdo->query('SELECT id, member_name FROM voters ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        $selfBlocked = false;
+        try {
+            $gEng->setAttendanceStatus((int)$vIds[0]['id'], 'Proxy', (string)$vIds[0]['member_name']);
+        } catch (ElectionRuleException $e) {
+            $selfBlocked = true;
+        }
+        assert_true($selfBlocked, '#208: Self-proxy mandate rejected');
+
+        $emptyHolderBlocked = false;
+        try {
+            $gEng->setAttendanceStatus((int)$vIds[0]['id'], 'Proxy', '');
+        } catch (ElectionRuleException $e) {
+            $emptyHolderBlocked = true;
+        }
+        assert_true($emptyHolderBlocked, '#208: Empty proxy holder rejected');
+
+        assert_true($gEng->setAttendanceStatus((int)$vIds[0]['id'], 'Proxy', 'Holder Alpha'), '#208: 1st proxy accepted');
+        assert_true($gEng->setAttendanceStatus((int)$vIds[1]['id'], 'Proxy', 'holder alpha'), '#208: 2nd proxy (case-insensitive match) accepted');
+        $thirdBlocked = false;
+        try {
+            $gEng->setAttendanceStatus((int)$vIds[2]['id'], 'Proxy', 'Holder Alpha');
+        } catch (ElectionRuleException $e) {
+            $thirdBlocked = stripos($e->getMessage(), 'maximum of 2') !== false;
+        }
+        assert_true($thirdBlocked, '#208: 3rd proxy exceeding cap of 2 rejected');
+        assert_true($gEng->setAttendanceStatus((int)$vIds[0]['id'], 'Present'), '#208: Revoking 1st proxy frees slot');
+        assert_true($gEng->setAttendanceStatus((int)$vIds[2]['id'], 'Proxy', 'Holder Alpha'), '#208: 3rd voter succeeds after slot freed');
+
+        // #202 Post-election PII anonymizer: skipped while polls open, scrubbed after 30 days closed, CLI sweep works
+        $openScrub = $gEng->anonymizePostElectionPii(30);
+        assert_eq('polls_open', $openScrub['reason'], '#202: Retention sweep skips open polls');
+        $gEng->setPollsClosed(true, false);
+        $freshScrub = $gEng->anonymizePostElectionPii(30);
+        assert_eq('retention_window_active', $freshScrub['reason'], '#202: Retention sweep respects 30-day window');
+
+        // Backdate polls_closed updated_at by 35 days and invoke CLI scripts/enforce_retention.php
+        $pastClosed = date('Y-m-d H:i:s', time() - (35 * 86400));
+        $gPdo->prepare("UPDATE election_settings SET updated_at = :at WHERE setting_key = 'polls_closed'")->execute([':at' => $pastClosed]);
+        $retOut = [];
+        $retExit = 0;
+        exec(
+            'EE_TENANTS_DIR=' . escapeshellarg(EE_TENANTS_DIR) . ' EE_DATA_DIR=' . escapeshellarg(EE_DATA_DIR) . ' php ' . escapeshellarg(EE_ROOT . '/scripts/enforce_retention.php'),
+            $retOut,
+            $retExit
+        );
+        assert_eq(0, $retExit, '#202: scripts/enforce_retention.php exits 0');
+        $emailsLeft = (int)$gPdo->query("SELECT COUNT(*) FROM voters WHERE email IS NOT NULL AND email != ''")->fetchColumn();
+        $phonesLeft = (int)$gPdo->query("SELECT COUNT(*) FROM voters WHERE telephone IS NOT NULL AND telephone != ''")->fetchColumn();
+        assert_eq(0, $emailsLeft, '#202: All voter emails scrubbed after 30 days');
+        assert_eq(0, $phonesLeft, '#202: All voter telephones scrubbed after 30 days');
+        assert_true(!is_file($gTenant->tenantDir . '/seed_voters.json'), '#202: seed_voters.json removed after retention sweep');
+        $scrubAudit = (int)$gPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'POST_ELECTION_PII_SCRUBBED'")->fetchColumn();
+        assert_eq(1, $scrubAudit, '#202: POST_ELECTION_PII_SCRUBBED audit entry recorded');
+        TenantManager::purgeTenant($govSlug, $gTenant->instanceId);
+    });
+
+    // 38. Cryptographic Hash Chain (#206), Mechanical Invariant Judge (#210) & Provenance-Tagged Report/PDF (#211)
+    test_case('SHA-256 Hash-Chained Ledger, Ed25519 Closure Seal, Mechanical Invariant Judge & Provenance PDF', function () {
+        $cSlug = 'crypto-verif-' . bin2hex(random_bytes(3));
+        $cCsv = "Name,Email,Phone,Group,Eligible\n"
+            . "Voter A,a@cv.org,+254710001,Member,Y\n"
+            . "Voter B,b@cv.org,+254710002,Member,Y\n"
+            . "Voter C,c@cv.org,+254710003,Member,Y\n";
+        $cRes = TenantManager::instantiateTenant([
+            'tenantId'     => $cSlug,
+            'organization' => ['name' => 'Crypto Audit Society', 'shortCode' => 'CAS', 'tagline' => 'AGM', 'electionTitle' => 'Board 2027'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() - 3600), 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+            'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+            'positions'    => [[
+                'id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1,
+                'candidates' => [['name' => 'Alice'], ['name' => 'Bob']],
+            ]],
+        ], 'CryptoPin#9', $cCsv, 'https://elections.ericgitonga.com', false, 'active');
+        $cTenant = $cRes['tenant'];
+        $cEng = new VoteEngine($cTenant);
+        $cPdo = Database::forTenant($cTenant);
+
+        // Pre-flight passes cleanly now that candidates exist
+        $pfOk = $cEng->runPreFlightDiagnostics();
+        assert_true($pfOk['ready'] === true && $pfOk['errors'] === 0, '#209: Pre-flight ready when slate, electorate & crypto are valid');
+
+        // Cast 3 ballots and verify hash-chain linkage
+        $r1 = $cEng->castBallot($cRes['dispatch_rows'][0]['access_code'], ['chair' => ['Alice']]);
+        $r2 = $cEng->castBallot($cRes['dispatch_rows'][1]['access_code'], ['chair' => ['Alice']]);
+        $r3 = $cEng->castBallot($cRes['dispatch_rows'][2]['access_code'], ['chair' => ['Bob']]);
+        assert_true(strlen((string)$r1['ballot_hash']) === 64 && (int)$r1['chain_seq'] === 1, '#206: Ballot 1 chained at seq 1');
+        assert_true(strlen((string)$r3['ballot_hash']) === 64 && (int)$r3['chain_seq'] === 3, '#206: Ballot 3 chained at seq 3');
+
+        $invClean = $cEng->verifyElectionInvariants();
+        assert_true($invClean['ok'] === true && count($invClean['checks']) === 6, '#210: All 6 accounting invariants pass on clean ledger');
+
+        // Tamper 1 vote row -> invariant judge MUST catch tamper and block poll closure!
+        $cPdo->prepare("UPDATE votes SET candidate_name = 'Bob' WHERE ballot_id = :bid")->execute([':bid' => $r1['ballot_id']]);
+        $invTampered = $cEng->verifyElectionInvariants();
+        assert_true($invTampered['ok'] === false && !empty($invTampered['failures']), '#206/#210: 1-row vote tamper detected by hash-chain invariant');
+
+        $closeBlocked = false;
+        try {
+            $cEng->setPollsClosed(true, true);
+        } catch (ElectionRuleException $e) {
+            $closeBlocked = stripos($e->getMessage(), 'accounting invariants failed') !== false;
+        }
+        assert_true($closeBlocked, '#210: Poll closure blocked when ledger invariant fails');
+        assert_true(!$cEng->isPollsFormallyClosed(), '#210: Polls remain open after invariant failure');
+        $failAudit = (int)$cPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'INVARIANTS_FAILED'")->fetchColumn();
+        assert_eq(1, $failAudit, '#210: INVARIANTS_FAILED logged in audit_log');
+
+        // Restore tampered row -> closure succeeds and signs Ed25519 certificate
+        $cPdo->prepare("UPDATE votes SET candidate_name = 'Alice' WHERE ballot_id = :bid")->execute([':bid' => $r1['ballot_id']]);
+        assert_true($cEng->setPollsClosed(true, true), '#206/#210: Poll closure succeeds after ledger integrity verified');
+        $passAudit = (int)$cPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'INVARIANTS_VERIFIED'")->fetchColumn();
+        assert_eq(1, $passAudit, '#210: INVARIANTS_VERIFIED logged on clean closure');
+
+        $seal = $cEng->getCertifiedCryptoSeal();
+        assert_true(is_array($seal) && !empty($seal['signature']), '#206: Signed closure seal persisted');
+        assert_true(
+            $cTenant->verifyDigestSignature((string)$seal['canonical_message'], (string)$seal['signature'], (string)$seal['public_key'], (string)$seal['algorithm']),
+            '#206: Closure signature verifies cleanly against tenant public key'
+        );
+        assert_true(
+            !$cTenant->verifyDigestSignature((string)$seal['canonical_message'] . ' ', (string)$seal['signature'], (string)$seal['public_key'], (string)$seal['algorithm']),
+            '#206: 1-byte tamper in signed seal payload fails signature verification'
+        );
+
+        // Bulletin board lookup finds ballot without exposing selections
+        $found = $cEng->findBallotReceiptOnBoard((string)$r2['ballot_id']);
+        assert_true(is_array($found) && $found['ballot_hash'] === $r2['ballot_hash'] && !isset($found['selections']), '#206: Receipt lookup confirms inclusion with zero selections');
+
+        // #211: ReportGenerator provenance & PdfBuilder seal section
+        $rep = ReportGenerator::buildReportData($cTenant, $cEng);
+        assert_eq('certified_closure_snapshot', (string)($rep['provenance']['source_snapshot'] ?? ''), '#211: Report provenance cites certified_closure_snapshot');
+        assert_true(!empty($rep['provenance']['invariants_verified']) && !empty($rep['provenance']['signature_verified']), '#211: Report provenance carries verified invariants & signature');
+        $pdfBytes = PdfBuilder::renderElectionReportPdf($cTenant, $rep, false);
+        assert_true(str_starts_with($pdfBytes, '%PDF-1.4') && str_contains($pdfBytes, 'CRYPTOGRAPHIC LEDGER SEAL'), '#211: Official PDF embeds cryptographic ledger seal & provenance');
+
+        TenantManager::purgeTenant($cSlug, $cTenant->instanceId);
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

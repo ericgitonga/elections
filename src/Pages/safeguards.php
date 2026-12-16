@@ -82,11 +82,23 @@ require EE_ROOT . '/src/Views/layout_top.php';
         </p>
     </section>
 
-    <section>
+    <section style="margin-bottom: 1.25rem;">
         <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">4. Privacy, Operational Telemetry &amp; Data Protection Rights</h3>
         <p style="color: var(--text-secondary); line-height: 1.65;">
-            This portal loads zero third-party analytics and zero external font trackers, aligned with <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'modern data protection principles') ?></strong>. For portal security and availability monitoring, page requests record the requested route, timestamp, masked IP address, browser user agent/device category, and credential category (such as Member Token, Practice Sandbox, or No Token)&mdash;never raw voting codes or ballot choices. Operational telemetry is accessible only to authorized platform administrators and is automatically pruned after 90 days (or 5,000 entries, whichever comes first). To exercise your rights of access, rectification, or erasure, or for accreditation updates, contact <?= htmlspecialchars($tenant->contactLabel) ?>.
+            This portal loads zero third-party analytics and zero external font trackers, aligned with <strong><?= htmlspecialchars($tenant->privacyLawName ?: 'modern data protection principles') ?></strong>. For portal security and availability monitoring, page requests record the requested route, timestamp, masked IP address, browser user agent/device category, and credential category (such as Member Token, Practice Sandbox, or No Token)&mdash;never raw voting codes or ballot choices. Operational telemetry is accessible only to authorized platform administrators and is automatically pruned after 90 days (or 5,000 entries, whichever comes first). Read the full <a href="<?= htmlspecialchars($tenant->url('privacy')) ?>">Section 29 Privacy &amp; Data Protection Notice</a> for the retention schedule, sub-processor register, and your statutory rights, or contact <?= htmlspecialchars($tenant->contactLabel) ?>.
         </p>
+    </section>
+
+    <section>
+        <h3 style="font-family:var(--font-heading);font-size:1.1rem;color:var(--brand-primary-dark);margin-bottom:0.45rem;">5. Pre-Published Cryptographic Verification Key &amp; Hash-Chained Ledger</h3>
+        <p style="color: var(--text-secondary); line-height: 1.65; margin-bottom: 0.65rem;">
+            Every ballot cast in this election is chained with SHA-256 to its predecessor and sealed at poll closure using this organization&rsquo;s dedicated <strong><?= htmlspecialchars($tenant->signingAlgorithm) ?></strong> keypair (fingerprint <code><?= htmlspecialchars($tenant->signingPublicKeyFingerprint()) ?></code>). Any member or auditor can verify ballot receipt inclusion and the signed tally certificate on the <a href="<?= htmlspecialchars($tenant->url('verify')) ?>">Public Cryptographic Verification Board</a>.
+        </p>
+        <?php if ($tenant->signingPublicKey !== ''): ?>
+        <div style="background:#0f172a;color:#e2e8f0;border-radius:8px;padding:0.75rem 0.95rem;font-family:monospace;font-size:0.76rem;overflow-x:auto;">
+            <strong style="color:#f6c95e;"><?= htmlspecialchars($tenant->signingAlgorithm) ?> PUBLIC KEY:</strong> <?= htmlspecialchars($tenant->signingPublicKey) ?>
+        </div>
+        <?php endif; ?>
     </section>
 </article>
 

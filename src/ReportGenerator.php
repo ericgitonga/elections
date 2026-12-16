@@ -302,6 +302,38 @@ class ReportGenerator {
             $tenant->privacyLawName ?: 'applicable data protection standards'
         );
 
+        // Cryptographic provenance & mechanical invariant verification (#206, #210, #211)
+        $board = $engine->getPublicBulletinBoard($tenant);
+        $invariants = $engine->verifyElectionInvariants($tenant);
+        $seal = $engine->getCertifiedCryptoSeal();
+        $sealVerified = false;
+        if (is_array($seal) && !empty($seal['canonical_message']) && !empty($seal['signature'])) {
+            $sealVerified = $tenant->verifyDigestSignature(
+                (string)$seal['canonical_message'],
+                (string)$seal['signature'],
+                (string)($seal['public_key'] ?? $tenant->signingPublicKey),
+                (string)($seal['algorithm'] ?? $tenant->signingAlgorithm)
+            );
+        }
+        $provenance = [
+            'source_snapshot'     => ($pubSnap['ok'] && $pubSnap['polls_closed'] && $engine->getCertifiedQuorumSnapshot() !== null)
+                ? 'certified_closure_snapshot'
+                : 'live_read_snapshot',
+            'merkle_root'         => (string)$board['merkle_root'],
+            'chain_tip'           => (string)$board['chain_tip'],
+            'runoff_merkle_root'  => (string)$board['runoff_merkle_root'],
+            'ballots_in_ledger'   => (int)$board['ballots_count'],
+            'invariants_verified' => !empty($invariants['ok']),
+            'invariants_count'    => count($invariants['checks'] ?? []),
+            'signature_algorithm' => (string)($seal['algorithm'] ?? $tenant->signingAlgorithm),
+            'key_fingerprint'     => (string)($seal['key_fingerprint'] ?? $tenant->signingPublicKeyFingerprint()),
+            'signing_public_key'  => (string)($seal['public_key'] ?? $tenant->signingPublicKey),
+            'signature'           => (string)($seal['signature'] ?? ''),
+            'signature_verified'  => $sealVerified,
+            'signed_at'           => (string)($seal['signed_at'] ?? ''),
+            'verify_url'          => $tenant->url('verify'),
+        ];
+
         return [
             'meta' => [
                 'org_name'            => $tenant->orgName,
@@ -336,6 +368,7 @@ class ReportGenerator {
             'winners'      => $winners,
             'pending_ties' => $pendingTiePositions,
             'positions'    => $positionsReport,
+            'provenance'   => $provenance,
             'narrative'    => [
                 'overview'               => $overviewPara,
                 'positions'              => $positionNarratives,

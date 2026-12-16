@@ -1520,6 +1520,25 @@ class TenantManager {
                 'DB_TYPE'            => 'sqlite',
                 'SQLITE_PATH'        => $dir . '/election.sqlite',
             ];
+            $rawScrutineerPin = trim((string)($configPayload['_scrutineerPin'] ?? ''));
+            unset($configPayload['_scrutineerPin']);
+            if ($rawScrutineerPin !== '') {
+                if (strlen($rawScrutineerPin) < 6) {
+                    throw new InvalidArgumentException('Scrutineer PIN must be at least 6 characters long.');
+                }
+                $secrets['SCRUTINEER_PIN_HASH'] = password_hash($rawScrutineerPin, PASSWORD_DEFAULT);
+            }
+            if (function_exists('sodium_crypto_sign_keypair')) {
+                $kp = sodium_crypto_sign_keypair();
+                $pubB64 = base64_encode(sodium_crypto_sign_publickey($kp));
+                $privB64 = base64_encode(sodium_crypto_sign_secretkey($kp));
+                $secrets['SIGNING_PUBLIC_KEY'] = $pubB64;
+                $secrets['SIGNING_SECRET_KEY'] = $privB64;
+                $configPayload['security'] = [
+                    'signingAlgorithm' => 'Ed25519',
+                    'signingPublicKey' => $pubB64,
+                ];
+            }
 
             // Validate full schema via TenantConfig before persisting anything
             $validated = TenantConfig::fromArray($configPayload, $secrets, $dir, '/' . $slug);

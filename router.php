@@ -78,6 +78,13 @@ if ($trimmedPath === 'admin' || str_starts_with($trimmedPath, 'admin/')) {
     exit;
 }
 
+// 4c. Standalone Platform Data Protection & Privacy Notice (/privacy — Kenya DPA 2019 s.29)
+if ($trimmedPath === 'privacy' || $trimmedPath === 'privacy.php') {
+    $isPlatformPrivacy = true;
+    require __DIR__ . '/src/Pages/privacy.php';
+    exit;
+}
+
 // 5. Resolve active tenant & sub-route
 $segments = $trimmedPath === '' ? [] : explode('/', $trimmedPath);
 $firstSeg = $segments[0] ?? '';
@@ -97,6 +104,9 @@ $knownRootActions = [
     'safeguards', 'safeguards.php',
     'guide', 'guide.php',
     'info', 'info.php',
+    'privacy', 'privacy.php',
+    'verify', 'verify.php',
+    'scrutineer', 'scrutineer.php',
     'practice', 'test_poll',
     'media', 'demo-reset',
 ];
@@ -299,6 +309,22 @@ switch ($subPath) {
     case 'info':
     case 'info.php':
         require __DIR__ . '/src/Pages/guide.php';
+        break;
+
+    case 'privacy':
+    case 'privacy.php':
+        $isPlatformPrivacy = false;
+        require __DIR__ . '/src/Pages/privacy.php';
+        break;
+
+    case 'verify':
+    case 'verify.php':
+        require __DIR__ . '/src/Pages/verify.php';
+        break;
+
+    case 'scrutineer':
+    case 'scrutineer.php':
+        require __DIR__ . '/src/Pages/scrutineer.php';
         break;
 
     default:

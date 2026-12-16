@@ -258,9 +258,32 @@ class PdfBuilder {
             }
         }
 
+        // 5b. Cryptographic Provenance & Ledger Seal (#206, #211)
+        $prov = is_array($report['provenance'] ?? null) ? $report['provenance'] : [];
+        if (!empty($prov)) {
+            $pdf->ensureSpace(88.0);
+            $pdf->drawSectionHeading(($winnersOnly ? '3' : '4') . '. CRYPTOGRAPHIC LEDGER SEAL & PROVENANCE');
+            $provLines = [
+                'Source Snapshot: ' . (string)($prov['source_snapshot'] ?? 'live_read_snapshot')
+                    . '  |  Accounting Invariants: ' . (!empty($prov['invariants_verified']) ? ('PASS (' . (int)($prov['invariants_count'] ?? 0) . ' checks)') : 'CHECK REQUIRED')
+                    . '  |  Seal: ' . (!empty($prov['signature_verified']) ? ('Verified ' . (string)($prov['signature_algorithm'] ?? '')) : 'Unsealed'),
+                'Key Fingerprint (' . (string)($prov['signature_algorithm'] ?? 'Ed25519') . '): ' . (string)($prov['key_fingerprint'] ?? ''),
+                'SHA-256 Merkle Root: ' . (string)($prov['merkle_root'] ?? ''),
+                'SHA-256 Chain Tip: ' . (string)($prov['chain_tip'] ?? ''),
+            ];
+            if (!empty($prov['signature'])) {
+                $provLines[] = 'Closure Signature: ' . substr((string)$prov['signature'], 0, 88) . (strlen((string)$prov['signature']) > 88 ? '...' : '');
+            }
+            foreach ($provLines as $pl) {
+                $pdf->drawWrappedParagraph($pl, 'F1', 8.0, [0.18, 0.24, 0.34]);
+            }
+            $pdf->y -= 4.0;
+        }
+
         // 6. Returning Officer Certification & Sign-Off Block
         $pdf->ensureSpace(92.0);
-        $pdf->drawSectionHeading(($winnersOnly ? '3' : '4') . '. RETURNING OFFICER CERTIFICATION');
+        $certNum = !empty($prov) ? ($winnersOnly ? '4' : '5') : ($winnersOnly ? '3' : '4');
+        $pdf->drawSectionHeading($certNum . '. RETURNING OFFICER CERTIFICATION');
         $certText = sprintf(
             'I hereby certify that the results presented above accurately reflect the sealed electronic ballots cast for %s — %s under %s.',
             (string)$meta['org_name'],

@@ -28,12 +28,15 @@ class VoteEngine {
         return $this->db;
     }
 
+    public const GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
+
     /**
      * Neutralize spreadsheet formula triggers across CSV exports.
      */
     public static function sanitizeCsvCell($value): string {
-        $str = str_replace(["\r\n", "\r", "\n"], ' ', (string)$value);
-        if ($str !== '' && preg_match('/^[\x00-\x20]*[=+\-@\t]/', $str)) {
+        $raw = (string)$value;
+        $str = str_replace(["\r\n", "\r", "\n"], ' ', $raw);
+        if ($str !== '' && (preg_match('/^[\x00-\x20]*[=+\-@|\t\r]/', $str) || preg_match('/^[\x00-\x20]*[=+\-@|\t\r]/', $raw))) {
             return "'" . $str;
         }
         return $str;
@@ -820,11 +823,22 @@ class VoteEngine {
                     throw new ElectionRuleException('Your ballot could not be accepted. Please verify your eligibility and try again.');
                 }
 
-                // 4. Persist anonymous ballot header (accounts for all-abstention ballots too) + secret selections
-                $headerStmt = $this->db->prepare('INSERT INTO ballots (ballot_id, cast_date) VALUES (:ballot_id, :cast_date)');
+                // 4. Persist anonymous hash-chained ballot header (accounts for all-abstention ballots too) + secret selections
+                $prevRow = $this->db->query('SELECT chain_seq, ballot_hash FROM ballots ORDER BY chain_seq DESC, ballot_id DESC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+                $prevHash = (is_array($prevRow) && !empty($prevRow['ballot_hash'])) ? (string)$prevRow['ballot_hash'] : self::GENESIS_HASH;
+                $chainSeq = is_array($prevRow) ? ((int)$prevRow['chain_seq'] + 1) : 1;
+                $ballotHash = self::computeBallotHash($prevHash, $chainSeq, $ballotId, $validatedByPos, $castDate);
+
+                $headerStmt = $this->db->prepare('
+                    INSERT INTO ballots (ballot_id, cast_date, chain_seq, prev_hash, ballot_hash)
+                    VALUES (:ballot_id, :cast_date, :chain_seq, :prev_hash, :ballot_hash)
+                ');
                 $headerStmt->execute([
-                    ':ballot_id' => $ballotId,
-                    ':cast_date' => $castDate,
+                    ':ballot_id'   => $ballotId,
+                    ':cast_date'   => $castDate,
+                    ':chain_seq'   => $chainSeq,
+                    ':prev_hash'   => $prevHash,
+                    ':ballot_hash' => $ballotHash,
                 ]);
 
                 $voteStmt = $this->db->prepare('
@@ -855,6 +869,8 @@ class VoteEngine {
                 return [
                     'success'            => true,
                     'ballot_id'          => $ballotId,
+                    'ballot_hash'        => $ballotHash,
+                    'chain_seq'          => $chainSeq,
                     'timestamp'          => date('Y-m-d H:i:s', $nowTs),
                     'selections_count'   => $totalSelections,
                     'selections_summary' => $this->buildSelectionsSummary($validatedByPos, $effectiveTenant->positions),
@@ -1315,6 +1331,45 @@ class VoteEngine {
             }
             $now = date('Y-m-d H:i:s');
             $proxyHolder = ($status === 'Proxy') ? trim((string)$proxyHolder) : null;
+            if ($status === 'Proxy') {
+                if ($proxyHolder === '') {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('Proxy holder name is required when marking a member as represented by proxy.');
+                }
+                $vStmt = $this->db->prepare('SELECT member_name FROM voters WHERE id = :id LIMIT 1');
+                $vStmt->execute([':id' => $voterId]);
+                $memberName = $vStmt->fetchColumn();
+                if ($memberName === false) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    return false;
+                }
+                $normHolder = mb_strtolower($proxyHolder, 'UTF-8');
+                if (mb_strtolower(trim((string)$memberName), 'UTF-8') === $normHolder) {
+                    $this->rollbackExclusiveLock($sqliteManual);
+                    throw new ElectionRuleException('A member cannot hold a proxy mandate for themselves.');
+                }
+                $maxProxies = $this->tenant->maxProxiesPerHolder;
+                if ($maxProxies > 0) {
+                    $pStmt = $this->db->prepare("SELECT proxy_holder FROM voters WHERE voting_eligible = 1 AND attendance_status = 'Proxy' AND id != :id AND proxy_holder IS NOT NULL");
+                    $pStmt->execute([':id' => $voterId]);
+                    $heldCount = 0;
+                    foreach ($pStmt->fetchAll(PDO::FETCH_COLUMN) as $existingHolder) {
+                        if (mb_strtolower(trim((string)$existingHolder), 'UTF-8') === $normHolder) {
+                            $heldCount++;
+                        }
+                    }
+                    if ($heldCount >= $maxProxies) {
+                        $this->rollbackExclusiveLock($sqliteManual);
+                        $unit = $maxProxies === 1 ? 'proxy mandate' : 'proxy mandates';
+                        throw new ElectionRuleException(sprintf(
+                            'Constitutional proxy limit reached: "%s" already holds the maximum of %d %s.',
+                            $proxyHolder,
+                            $maxProxies,
+                            $unit
+                        ));
+                    }
+                }
+            }
             $checkedIn = ($status === 'Present') ? 1 : 0;
             $stmt = $this->db->prepare("
                 UPDATE voters
@@ -1984,6 +2039,26 @@ class VoteEngine {
                 $val = $closed ? '1' : '0';
                 $now = date('Y-m-d H:i:s');
 
+                // Mechanical Accounting Invariant Judge (#210): refuse poll closure if any ledger invariant fails
+                $invariantReport = null;
+                if ($closed) {
+                    $invariantReport = $this->verifyElectionInvariants($effectiveTenant, true);
+                    if (empty($invariantReport['ok'])) {
+                        $failures = is_array($invariantReport['failures'] ?? null) ? $invariantReport['failures'] : ['Unknown invariant violation'];
+                        $this->rollbackExclusiveLock($sqliteManual);
+                        try {
+                            $failAudit = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                            $failAudit->execute([
+                                ':action'  => 'INVARIANTS_FAILED',
+                                ':details' => json_encode(['failures' => $failures]),
+                                ':at'      => $now,
+                            ]);
+                        } catch (\Throwable $ignored) {
+                        }
+                        throw new ElectionRuleException('Poll closure blocked: election accounting invariants failed (' . implode('; ', $failures) . ').');
+                    }
+                }
+
                 // Persist an immutable certified quorum snapshot inside the closure transaction so post-closure
                 // HTML/PDF reports never drift even if roster metadata is later inspected or touched.
                 $certifiedQuorumJson = null;
@@ -2038,6 +2113,7 @@ class VoteEngine {
                 }
                 $stmt->execute([':val' => $val, ':at' => $now]);
 
+                $sealSummary = null;
                 if ($closed && is_string($certifiedQuorumJson)) {
                     $qExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'")->fetchColumn();
                     if ($qExists) {
@@ -2046,17 +2122,51 @@ class VoteEngine {
                         $qStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('certified_quorum_snapshot', :val, :at)");
                     }
                     $qStmt->execute([':val' => $certifiedQuorumJson, ':at' => $now]);
+
+                    // Build & sign cryptographic tally certificate (#206) inside the closure transaction
+                    $sealBundle = $this->buildSignedClosureSeal($effectiveTenant, $now, $invariantReport);
+                    $sealJson = json_encode($sealBundle, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                    if (is_string($sealJson)) {
+                        $sExists = $this->db->query("SELECT setting_key FROM election_settings WHERE setting_key = 'certified_crypto_seal'")->fetchColumn();
+                        if ($sExists) {
+                            $sStmt = $this->db->prepare("UPDATE election_settings SET setting_value = :val, updated_at = :at WHERE setting_key = 'certified_crypto_seal'");
+                        } else {
+                            $sStmt = $this->db->prepare("INSERT INTO election_settings (setting_key, setting_value, updated_at) VALUES ('certified_crypto_seal', :val, :at)");
+                        }
+                        $sStmt->execute([':val' => $sealJson, ':at' => $now]);
+                        $sealSummary = [
+                            'merkle_root'     => $sealBundle['payload']['merkle_root'] ?? '',
+                            'chain_tip'       => $sealBundle['payload']['chain_tip'] ?? '',
+                            'algorithm'       => $sealBundle['algorithm'] ?? '',
+                            'key_fingerprint' => $sealBundle['key_fingerprint'] ?? '',
+                        ];
+                    }
                 }
                 if (!$closed) {
                     $unpub = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
                     $unpub->execute([':at' => $now]);
                     $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'");
+                    $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_crypto_seal'");
                 }
 
                 $auditStmt = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                if ($closed && is_array($invariantReport)) {
+                    $auditStmt->execute([
+                        ':action'  => 'INVARIANTS_VERIFIED',
+                        ':details' => json_encode([
+                            'checks_passed' => count($invariantReport['checks'] ?? []),
+                            'merkle_root'   => $sealSummary['merkle_root'] ?? '',
+                        ]),
+                        ':at'      => $now,
+                    ]);
+                }
                 $auditStmt->execute([
                     ':action'  => $closed ? 'POLLS_CLOSED' : 'POLLS_REOPENED',
-                    ':details' => json_encode(['polls_closed' => $closed, 'verified_quorum' => $verifiedQuorum]),
+                    ':details' => json_encode([
+                        'polls_closed'    => $closed,
+                        'verified_quorum' => $verifiedQuorum,
+                        'crypto_seal'     => $sealSummary,
+                    ]),
                     ':at'      => $now,
                 ]);
                 $this->commitExclusiveLock($sqliteManual);
@@ -2443,9 +2553,26 @@ class VoteEngine {
                 $insCons->execute([':rid' => $activeRound['id'], ':vid' => $voterId, ':bucket' => $consumedBucket]);
 
                 $ballotId = $effectiveTenant->shortCode . '-R' . $activeRound['round_number'] . '-' . strtoupper(bin2hex(random_bytes(8)));
-                // Persist anonymous run-off ballot header so abstention ballots also have a verifiable ballot record (#185 D-10)
-                $hdrStmt = $this->db->prepare('INSERT INTO runoff_ballots (round_id, ballot_id, cast_date) VALUES (:rid, :bid, :cdate)');
-                $hdrStmt->execute([':rid' => $activeRound['id'], ':bid' => $ballotId, ':cdate' => $castDate]);
+                // Persist anonymous hash-chained run-off ballot header so abstention ballots also have a verifiable ballot record (#185 D-10, #206)
+                $prevRunoffStmt = $this->db->prepare('SELECT chain_seq, ballot_hash FROM runoff_ballots WHERE round_id = :rid ORDER BY chain_seq DESC, ballot_id DESC LIMIT 1');
+                $prevRunoffStmt->execute([':rid' => $activeRound['id']]);
+                $prevRunoff = $prevRunoffStmt->fetch(PDO::FETCH_ASSOC);
+                $rPrevHash = (is_array($prevRunoff) && !empty($prevRunoff['ballot_hash'])) ? (string)$prevRunoff['ballot_hash'] : self::GENESIS_HASH;
+                $rChainSeq = is_array($prevRunoff) ? ((int)$prevRunoff['chain_seq'] + 1) : 1;
+                $rBallotHash = self::computeRunoffBallotHash($rPrevHash, $rChainSeq, (int)$activeRound['id'], $ballotId, array_values($unique), $castDate);
+
+                $hdrStmt = $this->db->prepare('
+                    INSERT INTO runoff_ballots (round_id, ballot_id, cast_date, chain_seq, prev_hash, ballot_hash)
+                    VALUES (:rid, :bid, :cdate, :cseq, :phash, :bhash)
+                ');
+                $hdrStmt->execute([
+                    ':rid'   => $activeRound['id'],
+                    ':bid'   => $ballotId,
+                    ':cdate' => $castDate,
+                    ':cseq'  => $rChainSeq,
+                    ':phash' => $rPrevHash,
+                    ':bhash' => $rBallotHash,
+                ]);
 
                 $voteStmt = $this->db->prepare('INSERT INTO runoff_votes (round_id, ballot_id, candidate_name, cast_date) VALUES (:rid, :bid, :cand, :cdate)');
                 foreach ($unique as $candName) {
@@ -2463,6 +2590,8 @@ class VoteEngine {
                 return [
                     'success'            => true,
                     'ballot_id'          => $ballotId,
+                    'ballot_hash'        => $rBallotHash,
+                    'chain_seq'          => $rChainSeq,
                     'timestamp'          => date('Y-m-d H:i:s', $nowTs),
                     'selections_count'   => $count,
                     'selections_summary' => [[
@@ -2609,6 +2738,7 @@ class VoteEngine {
             $unpubStmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'results_published'");
             $unpubStmt->execute([':at' => $now]);
             $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_quorum_snapshot'");
+            $this->db->exec("DELETE FROM election_settings WHERE setting_key = 'certified_crypto_seal'");
             $this->commitExclusiveLock($sqliteManual);
             return true;
         } catch (\Throwable $e) {
@@ -2754,5 +2884,695 @@ class VoteEngine {
             $byVoter[(int)$r['voter_id']] = $r;
         }
         return $byVoter;
+    }
+
+    // ---- Cryptographic Verifiability, Invariants, Pre-Flight & Retention (#202, #206, #209, #210) ----
+
+    /**
+     * Deterministic SHA-256 hash chaining a primary ballot to its predecessor.
+     *
+     * @param array<string, array<int, string>> $selectionsByPos
+     */
+    public static function computeBallotHash(string $prevHash, int $chainSeq, string $ballotId, array $selectionsByPos, string $castDate): string {
+        $canonical = [];
+        foreach ($selectionsByPos as $posId => $cands) {
+            $list = array_values(array_map('strval', is_array($cands) ? $cands : []));
+            sort($list, SORT_STRING);
+            if (!empty($list)) {
+                $canonical[(string)$posId] = $list;
+            }
+        }
+        ksort($canonical, SORT_STRING);
+        $payload = 'v1|primary|' . $chainSeq . '|' . $prevHash . '|' . $ballotId . '|' . $castDate . '|' . json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return hash('sha256', $payload);
+    }
+
+    /**
+     * Deterministic SHA-256 hash chaining a run-off ballot to its predecessor in the same round.
+     *
+     * @param array<int, string> $candidates
+     */
+    public static function computeRunoffBallotHash(string $prevHash, int $chainSeq, int $roundId, string $ballotId, array $candidates, string $castDate): string {
+        $sorted = array_values(array_map('strval', $candidates));
+        sort($sorted, SORT_STRING);
+        $payload = 'v1|runoff|' . $roundId . '|' . $chainSeq . '|' . $prevHash . '|' . $ballotId . '|' . $castDate . '|' . json_encode($sorted, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return hash('sha256', $payload);
+    }
+
+    /**
+     * Compute a binary SHA-256 Merkle root over an ordered list of leaf hex digests.
+     *
+     * @param array<int, string> $hashes
+     */
+    public static function computeMerkleRoot(array $hashes): string {
+        $level = [];
+        foreach ($hashes as $h) {
+            $s = strtolower(trim((string)$h));
+            if ($s !== '') {
+                $level[] = $s;
+            }
+        }
+        if (empty($level)) {
+            return self::GENESIS_HASH;
+        }
+        while (count($level) > 1) {
+            $next = [];
+            $n = count($level);
+            for ($i = 0; $i < $n; $i += 2) {
+                $left = $level[$i];
+                $right = ($i + 1 < $n) ? $level[$i + 1] : $left;
+                $next[] = hash('sha256', $left . '|' . $right);
+            }
+            $level = $next;
+        }
+        return $level[0];
+    }
+
+    /**
+     * Mechanical Accounting Invariant Judge (#210): verify 6 mathematical & cryptographic invariants
+     * across voters, ballots, votes, run-offs, hash chains, and certified snapshots.
+     *
+     * @return array{ok: bool, checks: array<int, array{id: string, label: string, passed: bool, detail: string}>, failures: array<int, string>, warnings: array<int, string>}
+     */
+    public function verifyElectionInvariants(?TenantConfig $tenantOverride = null, bool $ignoreClosedSnapshot = false): array {
+        $tenant = $tenantOverride ?? $this->tenant;
+        $checks = [];
+        $failures = [];
+        $warnings = [];
+
+        $record = static function (string $id, string $label, bool $passed, string $detail) use (&$checks, &$failures): void {
+            $checks[] = ['id' => $id, 'label' => $label, 'passed' => $passed, 'detail' => $detail];
+            if (!$passed) {
+                $failures[] = $label . ': ' . $detail;
+            }
+        };
+
+        // 1. Ballot conservation: consumed eligible voters == primary ballot headers
+        $consumedVoters = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND consumed = 1')->fetchColumn();
+        $ballotsCount = (int)$this->db->query('SELECT COUNT(*) FROM ballots')->fetchColumn();
+        $record(
+            'ballot_conservation',
+            'Ballot conservation (consumed voters = ballots)',
+            $consumedVoters === $ballotsCount,
+            sprintf('consumed=%d, ballots=%d', $consumedVoters, $ballotsCount)
+        );
+
+        // 2. Zero orphan primary votes
+        $orphanVotes = (int)$this->db->query('
+            SELECT COUNT(*) FROM votes v
+            LEFT JOIN ballots b ON b.ballot_id = v.ballot_id
+            WHERE b.ballot_id IS NULL
+        ')->fetchColumn();
+        $record(
+            'no_orphan_votes',
+            'Zero orphan primary votes',
+            $orphanVotes === 0,
+            sprintf('orphans=%d', $orphanVotes)
+        );
+
+        // 3. Zero orphan run-off votes & run-off consumption parity
+        $orphanRunoffVotes = (int)$this->db->query('
+            SELECT COUNT(*) FROM runoff_votes rv
+            LEFT JOIN runoff_ballots rb ON rb.round_id = rv.round_id AND rb.ballot_id = rv.ballot_id
+            WHERE rb.ballot_id IS NULL
+        ')->fetchColumn();
+        $runoffConsumed = (int)$this->db->query('SELECT COUNT(*) FROM runoff_ballot_consumption')->fetchColumn();
+        $runoffBallotsCount = (int)$this->db->query('SELECT COUNT(*) FROM runoff_ballots')->fetchColumn();
+        $record(
+            'runoff_integrity',
+            'Run-off ballot conservation & zero orphan run-off votes',
+            $orphanRunoffVotes === 0 && $runoffConsumed === $runoffBallotsCount,
+            sprintf('orphans=%d, consumed=%d, runoff_ballots=%d', $orphanRunoffVotes, $runoffConsumed, $runoffBallotsCount)
+        );
+
+        // 4. Per-position vote ceiling: SUM(votes) <= ballots_count * maxSelections and per-ballot <= maxSelections
+        $posCeilingOk = true;
+        $posCeilingDetail = 'All positions within configured selection ceilings';
+        $posLimits = [];
+        foreach ($tenant->positions as $pos) {
+            $posLimits[(string)$pos['id']] = (int)($pos['maxSelections'] ?? 1);
+        }
+        $posRows = $this->db->query('SELECT position_id, COUNT(*) AS cnt FROM votes GROUP BY position_id')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($posRows as $pr) {
+            $pid = (string)$pr['position_id'];
+            $cnt = (int)$pr['cnt'];
+            if (!array_key_exists($pid, $posLimits)) {
+                $posCeilingOk = false;
+                $posCeilingDetail = "Unrecognized position_id '{$pid}' found in votes ({$cnt} rows)";
+                break;
+            }
+            $maxAllowed = $ballotsCount * max(1, $posLimits[$pid]);
+            if ($cnt > $maxAllowed) {
+                $posCeilingOk = false;
+                $posCeilingDetail = sprintf("Position '%s' has %d votes exceeding ceiling %d", $pid, $cnt, $maxAllowed);
+                break;
+            }
+        }
+        if ($posCeilingOk) {
+            $overPerBallot = $this->db->query('SELECT ballot_id, position_id, COUNT(*) AS cnt FROM votes GROUP BY ballot_id, position_id')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            foreach ($overPerBallot as $ob) {
+                $pid = (string)$ob['position_id'];
+                $lim = $posLimits[$pid] ?? 0;
+                if ((int)$ob['cnt'] > $lim) {
+                    $posCeilingOk = false;
+                    $posCeilingDetail = sprintf("Ballot %s exceeds maxSelections (%d > %d) for '%s'", (string)$ob['ballot_id'], (int)$ob['cnt'], $lim, $pid);
+                    break;
+                }
+            }
+        }
+        $record('position_ceilings', 'Per-position & per-ballot selection ceilings', $posCeilingOk, $posCeilingDetail);
+
+        // 5. Primary & run-off SHA-256 hash-chain continuity & recomputation
+        $chainOk = true;
+        $chainDetail = 'Verified 0 primary ballots';
+        $ballotRows = $this->db->query('SELECT ballot_id, cast_date, chain_seq, prev_hash, ballot_hash FROM ballots ORDER BY chain_seq ASC, ballot_id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $votesByBallot = [];
+        $allVotes = $this->db->query('SELECT ballot_id, position_id, candidate_name FROM votes')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($allVotes as $v) {
+            $votesByBallot[(string)$v['ballot_id']][(string)$v['position_id']][] = (string)$v['candidate_name'];
+        }
+        $expectedPrev = self::GENESIS_HASH;
+        $expectedSeq = 0;
+        $legacySkipped = 0;
+        $hashedSeen = 0;
+        foreach ($ballotRows as $br) {
+            $seq = (int)($br['chain_seq'] ?? 0);
+            $storedHash = (string)($br['ballot_hash'] ?? '');
+            $storedPrev = (string)($br['prev_hash'] ?? '');
+            $bid = (string)$br['ballot_id'];
+            $cdate = (string)$br['cast_date'];
+            if ($storedHash === '' && $seq === 0 && $hashedSeen === 0) {
+                $legacySkipped++;
+                continue;
+            }
+            $expectedSeq++;
+            if ($seq !== $expectedSeq) {
+                $chainOk = false;
+                $chainDetail = sprintf('Primary chain sequence gap at ballot %s (expected %d, got %d)', $bid, $expectedSeq, $seq);
+                break;
+            }
+            if (!hash_equals($expectedPrev, $storedPrev)) {
+                $chainOk = false;
+                $chainDetail = sprintf('Primary prev_hash mismatch at seq %d (%s)', $seq, $bid);
+                break;
+            }
+            $recomputed = self::computeBallotHash($storedPrev, $seq, $bid, $votesByBallot[$bid] ?? [], $cdate);
+            if (!hash_equals($recomputed, $storedHash)) {
+                $chainOk = false;
+                $chainDetail = sprintf('Primary ballot_hash tamper detected at seq %d (%s)', $seq, $bid);
+                break;
+            }
+            $expectedPrev = $storedHash;
+            $hashedSeen++;
+        }
+        if ($legacySkipped > 0) {
+            $warnings[] = sprintf('%d pre-v0.11.0 legacy ballots predated hash-chaining.', $legacySkipped);
+        }
+        if ($chainOk) {
+            // Verify run-off chains per round
+            $runoffRows = $this->db->query('SELECT round_id, ballot_id, cast_date, chain_seq, prev_hash, ballot_hash FROM runoff_ballots ORDER BY round_id ASC, chain_seq ASC, ballot_id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $rvByKey = [];
+            foreach ($this->db->query('SELECT round_id, ballot_id, candidate_name FROM runoff_votes')->fetchAll(PDO::FETCH_ASSOC) ?: [] as $rv) {
+                $rvByKey[(int)$rv['round_id'] . ':' . (string)$rv['ballot_id']][] = (string)$rv['candidate_name'];
+            }
+            $roundState = [];
+            $runoffHashed = 0;
+            foreach ($runoffRows as $rr) {
+                $rid = (int)$rr['round_id'];
+                $seq = (int)($rr['chain_seq'] ?? 0);
+                $storedHash = (string)($rr['ballot_hash'] ?? '');
+                $storedPrev = (string)($rr['prev_hash'] ?? '');
+                $bid = (string)$rr['ballot_id'];
+                $cdate = (string)$rr['cast_date'];
+                if (!isset($roundState[$rid])) {
+                    $roundState[$rid] = ['prev' => self::GENESIS_HASH, 'seq' => 0, 'hashed' => 0];
+                }
+                if ($storedHash === '' && $seq === 0 && $roundState[$rid]['hashed'] === 0) {
+                    continue;
+                }
+                $roundState[$rid]['seq']++;
+                if ($seq !== $roundState[$rid]['seq'] || !hash_equals($roundState[$rid]['prev'], $storedPrev)) {
+                    $chainOk = false;
+                    $chainDetail = sprintf('Run-off round %d chain linkage broken at ballot %s', $rid, $bid);
+                    break;
+                }
+                $recomputed = self::computeRunoffBallotHash($storedPrev, $seq, $rid, $bid, $rvByKey[$rid . ':' . $bid] ?? [], $cdate);
+                if (!hash_equals($recomputed, $storedHash)) {
+                    $chainOk = false;
+                    $chainDetail = sprintf('Run-off round %d ballot_hash tamper detected at ballot %s', $rid, $bid);
+                    break;
+                }
+                $roundState[$rid]['prev'] = $storedHash;
+                $roundState[$rid]['hashed']++;
+                $runoffHashed++;
+            }
+            if ($chainOk) {
+                $chainDetail = sprintf('Verified %d hashed primary ballots and %d hashed run-off ballots', $hashedSeen, $runoffHashed);
+            }
+        }
+        $record('hash_chain_integrity', 'SHA-256 hash-chain continuity & tamper check', $chainOk, $chainDetail);
+
+        // 6. Certified quorum snapshot parity when polls are formally closed
+        if (!$ignoreClosedSnapshot && $this->isPollsFormallyClosed()) {
+            $snap = $this->getCertifiedQuorumSnapshot();
+            $snapOk = is_array($snap) && (int)($snap['ballots_cast'] ?? -1) === $ballotsCount;
+            $snapDetail = is_array($snap)
+                ? sprintf('snapshot_ballots=%d, live_ballots=%d', (int)($snap['ballots_cast'] ?? -1), $ballotsCount)
+                : 'Missing certified_quorum_snapshot on closed election';
+            $record('certified_snapshot_parity', 'Certified closure snapshot parity', $snapOk, $snapDetail);
+        } else {
+            $record('certified_snapshot_parity', 'Certified closure snapshot parity', true, 'Polls not yet sealed (pre-closure evaluation)');
+        }
+
+        return [
+            'ok'       => empty($failures),
+            'checks'   => $checks,
+            'failures' => $failures,
+            'warnings' => $warnings,
+        ];
+    }
+
+    /**
+     * Build the public anonymized hash-chain bulletin board (zero ballot choices, zero voter PII).
+     *
+     * @return array<string, mixed>
+     */
+    public function getPublicBulletinBoard(?TenantConfig $tenantOverride = null): array {
+        $tenant = $tenantOverride ?? $this->tenant;
+        $rows = $this->db->query('SELECT ballot_id, cast_date, chain_seq, prev_hash, ballot_hash FROM ballots ORDER BY chain_seq ASC, ballot_id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $hashes = [];
+        $chainTip = self::GENESIS_HASH;
+        $entries = [];
+        foreach ($rows as $r) {
+            $h = (string)($r['ballot_hash'] ?? '');
+            if ($h !== '') {
+                $hashes[] = $h;
+                $chainTip = $h;
+            }
+            $entries[] = [
+                'ballot_id'   => (string)$r['ballot_id'],
+                'cast_date'   => (string)$r['cast_date'],
+                'chain_seq'   => (int)($r['chain_seq'] ?? 0),
+                'ballot_hash' => $h,
+            ];
+        }
+        $runoffRows = $this->db->query('SELECT round_id, ballot_id, cast_date, chain_seq, ballot_hash FROM runoff_ballots ORDER BY round_id ASC, chain_seq ASC, ballot_id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $runoffHashes = [];
+        $runoffEntries = [];
+        foreach ($runoffRows as $rr) {
+            $rh = (string)($rr['ballot_hash'] ?? '');
+            if ($rh !== '') {
+                $runoffHashes[] = $rh;
+            }
+            $runoffEntries[] = [
+                'round_id'    => (int)$rr['round_id'],
+                'ballot_id'   => (string)$rr['ballot_id'],
+                'cast_date'   => (string)$rr['cast_date'],
+                'chain_seq'   => (int)($rr['chain_seq'] ?? 0),
+                'ballot_hash' => $rh,
+            ];
+        }
+        return [
+            'tenant_id'          => $tenant->tenantId,
+            'instance_id'        => $tenant->instanceId,
+            'algorithm'          => $tenant->signingAlgorithm,
+            'public_key'         => $tenant->signingPublicKey,
+            'key_fingerprint'    => $tenant->signingPublicKeyFingerprint(),
+            'ballots_count'      => count($entries),
+            'merkle_root'        => self::computeMerkleRoot($hashes),
+            'chain_tip'          => $chainTip,
+            'runoff_count'       => count($runoffEntries),
+            'runoff_merkle_root' => self::computeMerkleRoot($runoffHashes),
+            'ballots'            => $entries,
+            'runoff_ballots'     => $runoffEntries,
+        ];
+    }
+
+    /**
+     * Look up whether a specific receipt ballot_id is included in the immutable ledger.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function findBallotReceiptOnBoard(string $ballotId): ?array {
+        $bid = strtoupper(trim($ballotId));
+        if ($bid === '' || !$this->tenant->isValidBallotId($bid)) {
+            return null;
+        }
+        $stmt = $this->db->prepare('SELECT ballot_id, cast_date, chain_seq, prev_hash, ballot_hash FROM ballots WHERE ballot_id = :bid LIMIT 1');
+        $stmt->execute([':bid' => $bid]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (is_array($row)) {
+            return [
+                'ledger'      => 'primary',
+                'ballot_id'   => (string)$row['ballot_id'],
+                'cast_date'   => (string)$row['cast_date'],
+                'chain_seq'   => (int)($row['chain_seq'] ?? 0),
+                'prev_hash'   => (string)($row['prev_hash'] ?? ''),
+                'ballot_hash' => (string)($row['ballot_hash'] ?? ''),
+            ];
+        }
+        $rStmt = $this->db->prepare('SELECT round_id, ballot_id, cast_date, chain_seq, prev_hash, ballot_hash FROM runoff_ballots WHERE ballot_id = :bid LIMIT 1');
+        $rStmt->execute([':bid' => $bid]);
+        $rRow = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if (is_array($rRow)) {
+            return [
+                'ledger'      => 'runoff',
+                'round_id'    => (int)$rRow['round_id'],
+                'ballot_id'   => (string)$rRow['ballot_id'],
+                'cast_date'   => (string)$rRow['cast_date'],
+                'chain_seq'   => (int)($rRow['chain_seq'] ?? 0),
+                'prev_hash'   => (string)($rRow['prev_hash'] ?? ''),
+                'ballot_hash' => (string)($rRow['ballot_hash'] ?? ''),
+            ];
+        }
+        return null;
+    }
+
+    /**
+     * Build the signed cryptographic closure certificate for persistence at poll closure.
+     *
+     * @return array<string, mixed>
+     */
+    private function buildSignedClosureSeal(TenantConfig $tenant, string $closedAt, array $invariantReport): array {
+        $board = $this->getPublicBulletinBoard($tenant);
+        $results = $this->getResults();
+        $canonicalTallies = [];
+        foreach ($results['positions'] as $pos) {
+            $pid = (string)$pos['id'];
+            $t = [];
+            foreach ($pos['tallies'] as $name => $votes) {
+                $t[(string)$name] = (int)$votes;
+            }
+            ksort($t, SORT_STRING);
+            $canonicalTallies[$pid] = $t;
+        }
+        ksort($canonicalTallies, SORT_STRING);
+
+        $payload = [
+            'schema'             => 'ee-tally-seal-v1',
+            'tenant_id'          => $tenant->tenantId,
+            'instance_id'        => $tenant->instanceId,
+            'closed_at'          => $closedAt,
+            'ballots_count'      => (int)$board['ballots_count'],
+            'merkle_root'        => (string)$board['merkle_root'],
+            'chain_tip'          => (string)$board['chain_tip'],
+            'runoff_count'       => (int)$board['runoff_count'],
+            'runoff_merkle_root' => (string)$board['runoff_merkle_root'],
+            'tallies_sha256'     => hash('sha256', (string)json_encode($canonicalTallies, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
+            'invariants_ok'      => !empty($invariantReport['ok']),
+            'invariants_checked' => count($invariantReport['checks'] ?? []),
+        ];
+        $canonicalMessage = (string)json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $signature = $tenant->signDigest($canonicalMessage);
+
+        return [
+            'payload'           => $payload,
+            'canonical_message' => $canonicalMessage,
+            'signature'         => $signature,
+            'algorithm'         => $tenant->signingAlgorithm,
+            'public_key'        => $tenant->signingPublicKey,
+            'key_fingerprint'   => $tenant->signingPublicKeyFingerprint(),
+            'signed_at'         => $closedAt,
+        ];
+    }
+
+    /**
+     * Retrieve the stored certified cryptographic closure seal, if polls have been formally closed.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function getCertifiedCryptoSeal(): ?array {
+        try {
+            $raw = $this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'certified_crypto_seal'")->fetchColumn();
+            if (!is_string($raw) || $raw === '') {
+                return null;
+            }
+            $decoded = json_decode($raw, true);
+            return is_array($decoded) ? $decoded : null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Return a self-contained verifiable election bundle for independent third-party verification.
+     *
+     * @return array<string, mixed>
+     */
+    public function getVerificationBundle(bool $includeTallies = true): array {
+        $board = $this->getPublicBulletinBoard();
+        $invariants = $this->verifyElectionInvariants();
+        $seal = $this->getCertifiedCryptoSeal();
+        $signatureVerified = false;
+        if (is_array($seal) && !empty($seal['canonical_message']) && !empty($seal['signature'])) {
+            $signatureVerified = $this->tenant->verifyDigestSignature(
+                (string)$seal['canonical_message'],
+                (string)$seal['signature'],
+                (string)($seal['public_key'] ?? $this->tenant->signingPublicKey),
+                (string)($seal['algorithm'] ?? $this->tenant->signingAlgorithm)
+            );
+        }
+
+        $bundle = [
+            'schema'             => 'ee-verification-bundle-v1',
+            'generated_at'       => gmdate('c'),
+            'tenant_id'          => $this->tenant->tenantId,
+            'organization'       => $this->tenant->orgName,
+            'election_title'     => $this->tenant->electionTitle,
+            'polls_closed'       => $this->isPollsFormallyClosed(),
+            'polls_closed_at'    => $this->getPollsClosedAt(),
+            'algorithm'          => $this->tenant->signingAlgorithm,
+            'public_key'         => $this->tenant->signingPublicKey,
+            'key_fingerprint'    => $this->tenant->signingPublicKeyFingerprint(),
+            'merkle_root'        => $board['merkle_root'],
+            'chain_tip'          => $board['chain_tip'],
+            'runoff_merkle_root' => $board['runoff_merkle_root'],
+            'ballots_count'      => $board['ballots_count'],
+            'runoff_count'       => $board['runoff_count'],
+            'invariants'         => $invariants,
+            'seal'               => $seal,
+            'signature_verified' => $signatureVerified,
+            'bulletin_board'     => [
+                'ballots'        => $board['ballots'],
+                'runoff_ballots' => $board['runoff_ballots'],
+            ],
+        ];
+
+        if ($includeTallies) {
+            $res = $this->getResults();
+            $tallies = [];
+            foreach ($res['positions'] as $pos) {
+                $tallies[(string)$pos['id']] = [
+                    'title'   => (string)$pos['title'],
+                    'seats'   => (int)$pos['seats'],
+                    'tallies' => $pos['tallies'],
+                ];
+            }
+            $bundle['tallies'] = $tallies;
+        }
+        return $bundle;
+    }
+
+    /**
+     * Pre-Flight Election Day Readiness Simulator (#209): verify electorate, slate, media, schedule,
+     * cryptography, and communications readiness before finalizing a portal.
+     *
+     * @return array{ready: bool, errors: int, warnings: int, checks: array<int, array{id: string, label: string, status: string, detail: string}>}
+     */
+    public function runPreFlightDiagnostics(): array {
+        $checks = [];
+        $errors = 0;
+        $warnings = 0;
+        $add = static function (string $id, string $label, string $status, string $detail) use (&$checks, &$errors, &$warnings): void {
+            $checks[] = ['id' => $id, 'label' => $label, 'status' => $status, 'detail' => $detail];
+            if ($status === 'error') {
+                $errors++;
+            } elseif ($status === 'warn') {
+                $warnings++;
+            }
+        };
+
+        // 1. Electorate & Quorum Reachability
+        $eligible = (int)$this->db->query('SELECT COUNT(*) FROM voters WHERE voting_eligible = 1')->fetchColumn();
+        $reqQuorum = $this->tenant->quorumRequired($eligible);
+        if ($eligible <= 0) {
+            $add('electorate', 'Electorate & Quorum Reachability', 'error', 'No voting-eligible members are loaded on the electoral roll.');
+        } elseif ($this->tenant->quorumEnabled && $reqQuorum > $eligible) {
+            $add('electorate', 'Electorate & Quorum Reachability', 'error', "Quorum requires {$reqQuorum} members but only {$eligible} are eligible.");
+        } elseif (!$this->tenant->isDemo && $eligible < 3) {
+            $add('electorate', 'Electorate & Quorum Reachability', 'warn', "Only {$eligible} eligible voter(s) loaded. Confirm full membership roll is uploaded before launch.");
+        } else {
+            $qText = $this->tenant->quorumEnabled ? " (quorum requires {$reqQuorum} of {$eligible})" : ' (quorum disabled)';
+            $add('electorate', 'Electorate & Quorum Reachability', 'pass', "{$eligible} eligible voters loaded{$qText}.");
+        }
+
+        // 2. Positions & Candidate Slate Completeness
+        $pendingPos = $this->tenant->positionsPendingCandidates();
+        if (!empty($pendingPos)) {
+            $add('slate', 'Ballot Positions & Candidates', 'error', 'Missing vetted candidates for: ' . implode(', ', $pendingPos) . '.');
+        } elseif (!empty($this->tenant->ambiguousPositions)) {
+            $add('slate', 'Ballot Positions & Candidates', 'error', 'Duplicate candidate display names detected in: ' . implode(', ', array_keys($this->tenant->ambiguousPositions)) . '.');
+        } else {
+            $totalCands = count($this->tenant->getAllCandidates());
+            $add('slate', 'Ballot Positions & Candidates', 'pass', sprintf('%d position(s) configured with %d vetted candidate(s).', count($this->tenant->positions), $totalCands));
+        }
+
+        // 3. Candidate Portrait Media Verification
+        $missingPhotos = [];
+        foreach ($this->tenant->getAllCandidates() as $cand) {
+            $photo = trim((string)($cand['photo'] ?? ''));
+            if ($photo === '') {
+                continue;
+            }
+            if (str_starts_with($photo, '/media/' . $this->tenant->tenantId . '/')) {
+                $rel = substr($photo, strlen('/media/' . $this->tenant->tenantId . '/'));
+                $diskPath = $this->tenant->tenantDir . '/uploads/' . ltrim($rel, '/');
+                if (!is_file($diskPath)) {
+                    $missingPhotos[] = (string)$cand['name'];
+                }
+            } elseif (str_starts_with($photo, '/assets/')) {
+                $diskPath = EE_ROOT . $photo;
+                if (!is_file($diskPath)) {
+                    $missingPhotos[] = (string)$cand['name'];
+                }
+            }
+        }
+        if (!empty($missingPhotos)) {
+            $add('portraits', 'Candidate Portraits on Disk', 'warn', 'Portrait file missing for: ' . implode(', ', array_slice($missingPhotos, 0, 5)) . '.');
+        } else {
+            $add('portraits', 'Candidate Portraits on Disk', 'pass', 'All referenced candidate portraits are accessible.');
+        }
+
+        // 4. Schedule & Deadlines Sanity
+        $now = time();
+        if ($this->tenant->hasScheduledClose() && $this->tenant->pollsCloseTimestamp <= $this->tenant->pollsOpenTimestamp) {
+            $add('schedule', 'Election Schedule & Deadlines', 'error', 'Scheduled polls close time is not after polls open time.');
+        } elseif ($this->tenant->editDeadlineTimestamp !== null && $this->tenant->editDeadlineTimestamp > $this->tenant->pollsOpenTimestamp) {
+            $add('schedule', 'Election Schedule & Deadlines', 'warn', 'Constitutional edit deadline is set after polls opening time.');
+        } elseif (!$this->tenant->isDemo && $this->tenant->isInReviewMode() && $this->tenant->pollsOpenTimestamp < $now) {
+            $add('schedule', 'Election Schedule & Deadlines', 'warn', 'Scheduled polls opening time is already in the past while portal is still in Review Mode.');
+        } else {
+            $add('schedule', 'Election Schedule & Deadlines', 'pass', 'Opens ' . $this->tenant->pollsOpenLabel() . ($this->tenant->hasScheduledClose() ? ('; closes ' . $this->tenant->pollsCloseLabel()) : '') . '.');
+        }
+
+        // 5. Cryptographic Signing Key & Ledger Health
+        $inv = $this->verifyElectionInvariants();
+        if (empty($inv['ok'])) {
+            $add('crypto', 'Cryptographic Seal & Ledger Invariants', 'error', 'Ledger invariant check failed: ' . implode('; ', $inv['failures']));
+        } elseif ($this->tenant->signingAlgorithm === 'Ed25519' && $this->tenant->signingPublicKey !== '') {
+            $add('crypto', 'Cryptographic Seal & Ledger Invariants', 'pass', 'Ed25519 keypair ready (fingerprint ' . $this->tenant->signingPublicKeyFingerprint() . '); all invariants pass.');
+        } else {
+            $add('crypto', 'Cryptographic Seal & Ledger Invariants', 'warn', 'Using HMAC-SHA256 seal fallback (ext-sodium not active); all ledger invariants pass.');
+        }
+
+        // 6. Voter Communications & Email Readiness
+        $withEmail = (int)$this->db->query("SELECT COUNT(*) FROM voters WHERE voting_eligible = 1 AND email IS NOT NULL AND TRIM(email) != ''")->fetchColumn();
+        $transportMode = class_exists(Mailer::class) ? Mailer::transportMode($this->tenant) : 'unconfigured';
+        $mailerLive = in_array($transportMode, ['smtp', 'resend', 'php_mail'], true);
+        if ($eligible > 0 && $withEmail === 0) {
+            $add('comms', 'Voter Dispatch & Contact Coverage', 'warn', 'None of the eligible voters have an email address recorded (codes must be distributed offline).');
+        } elseif (!$mailerLive) {
+            $modeNote = $transportMode === 'simulated' ? 'simulation mode' : ($transportMode === 'locked_sandbox' ? 'sandbox mode (locked until activation)' : 'CSV-only mode (no SMTP/Resend relay configured)');
+            $add('comms', 'Voter Dispatch & Contact Coverage', 'warn', "{$withEmail} of {$eligible} eligible voters have emails; mail transport is in {$modeNote}.");
+        } else {
+            $add('comms', 'Voter Dispatch & Contact Coverage', 'pass', "{$withEmail} of {$eligible} eligible voters have emails; live {$transportMode} mail transport is configured.");
+        }
+
+        return [
+            'ready'    => $errors === 0,
+            'errors'   => $errors,
+            'warnings' => $warnings,
+            'checks'   => $checks,
+        ];
+    }
+
+    /**
+     * Automated Post-Election PII Retention Anonymizer (#202 — Kenya DPA 2019 s.39).
+     * Scrubs voter contact details (email, telephone, dispatch_log recipient emails, seed_voters.json)
+     * after polls have remained formally closed for at least $retentionDays days, strictly preserving
+     * anonymized ballots, tallies, hash chains, and certified closure snapshots.
+     *
+     * @return array{scrubbed: bool, reason: string, rows_scrubbed: int, dispatch_scrubbed: int, seed_removed: bool, closed_at: string, retention_days: int}
+     */
+    public function anonymizePostElectionPii(?int $retentionDays = null, bool $force = false, ?int $nowTs = null): array {
+        $days = $retentionDays !== null ? max(0, $retentionDays) : $this->tenant->piiRetentionDays;
+        if (!$this->isPollsFormallyClosed()) {
+            return [
+                'scrubbed'          => false,
+                'reason'            => 'polls_open',
+                'rows_scrubbed'     => 0,
+                'dispatch_scrubbed' => 0,
+                'seed_removed'      => false,
+                'closed_at'         => '',
+                'retention_days'    => $days,
+            ];
+        }
+        $closedAt = $this->getPollsClosedAt();
+        $closedTs = $closedAt !== '' ? strtotime($closedAt) : false;
+        $now = $nowTs ?? time();
+        if (!$force && ($closedTs === false || ($now - $closedTs) < ($days * 86400))) {
+            return [
+                'scrubbed'          => false,
+                'reason'            => 'retention_window_active',
+                'rows_scrubbed'     => 0,
+                'dispatch_scrubbed' => 0,
+                'seed_removed'      => false,
+                'closed_at'         => $closedAt,
+                'retention_days'    => $days,
+            ];
+        }
+
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            $vStmt = $this->db->prepare("
+                UPDATE voters
+                SET email = NULL, telephone = NULL
+                WHERE (email IS NOT NULL AND email != '') OR (telephone IS NOT NULL AND telephone != '')
+            ");
+            $vStmt->execute();
+            $rowsScrubbed = $vStmt->rowCount();
+
+            $dispatchScrubbed = 0;
+            try {
+                $dStmt = $this->db->prepare("UPDATE dispatch_log SET recipient_email = '[redacted]' WHERE recipient_email != '[redacted]'");
+                $dStmt->execute();
+                $dispatchScrubbed = $dStmt->rowCount();
+            } catch (\Throwable $ignored) {
+            }
+
+            $seedRemoved = false;
+            $seedFile = $this->tenant->tenantDir . '/seed_voters.json';
+            if (is_file($seedFile)) {
+                $seedRemoved = @unlink($seedFile);
+            }
+
+            if ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved) {
+                $audit = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                $audit->execute([
+                    ':action'  => 'POST_ELECTION_PII_SCRUBBED',
+                    ':details' => json_encode([
+                        'retention_days'    => $days,
+                        'rows_scrubbed'     => $rowsScrubbed,
+                        'dispatch_scrubbed' => $dispatchScrubbed,
+                        'seed_removed'      => $seedRemoved,
+                    ]),
+                    ':at'      => date('Y-m-d H:i:s', $now),
+                ]);
+            }
+
+            $this->commitExclusiveLock($sqliteManual);
+            return [
+                'scrubbed'          => ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved),
+                'reason'            => ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved) ? 'scrubbed' : 'already_clean',
+                'rows_scrubbed'     => $rowsScrubbed,
+                'dispatch_scrubbed' => $dispatchScrubbed,
+                'seed_removed'      => $seedRemoved,
+                'closed_at'         => $closedAt,
+                'retention_days'    => $days,
+            ];
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
     }
 }

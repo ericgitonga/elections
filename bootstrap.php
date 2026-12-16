@@ -237,6 +237,25 @@ function ee_is_ro_session(string $tenantSessionKey, int $idleTimeout = 1800, int
 }
 
 /**
+ * Check whether the current session belongs to an active, non-expired read-only Election Scrutineer (#207).
+ * Strictly isolated from Returning Officer and Super-Admin privileges.
+ */
+function ee_is_scrutineer_session(string $tenantSessionKey, int $idleTimeout = 1800, int $absTimeout = 14400): bool {
+    if (!(bool)ee_session_get($tenantSessionKey, 'scrutineer_authenticated', false)) {
+        return false;
+    }
+    $now = time();
+    $authAt = (int)ee_session_get($tenantSessionKey, 'scrutineer_auth_at', 0);
+    $lastAct = (int)ee_session_get($tenantSessionKey, 'scrutineer_last_activity', 0);
+    if ($authAt <= 0 || ($now - $authAt) > $absTimeout || ($lastAct > 0 && ($now - $lastAct) > $idleTimeout)) {
+        ee_session_unset($tenantSessionKey, 'scrutineer_authenticated', 'scrutineer_auth_at', 'scrutineer_last_activity');
+        return false;
+    }
+    ee_session_set($tenantSessionKey, 'scrutineer_last_activity', $now);
+    return true;
+}
+
+/**
  * Check whether the current session belongs to an active, non-expired Nominations Committee member for a tenant.
  */
 function ee_is_committee_session(string $tenantSessionKey, int $idleTimeout = 1800, int $absTimeout = 14400): bool {

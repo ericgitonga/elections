@@ -2,6 +2,30 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.11.0] - 2026-12-16
+
+### Added & Hardened (Multi-Lens Scrutiny Implementation — #199–#203, #206–#212)
+- **Cryptographic Verifiability, Hash-Chained Ballot Ledger & Public Bulletin Board (`src/Database.php`, `src/TenantConfig.php`, `src/TenantManager.php`, `src/VoteEngine.php`, `src/Pages/verify.php`, `src/Pages/safeguards.php`, `src/Pages/report.php`)** (#206):
+  - Bumped tenant SQLite/MySQL schema to `v4`, adding `chain_seq`, `prev_hash`, and `ballot_hash` to `ballots` and `runoff_ballots` so every cast ballot is linked into an append-only SHA-256 chain.
+  - Generated dedicated per-tenant Ed25519 signing keypairs (`sodium_crypto_sign_keypair()`, with deterministic `HMAC-SHA256` fallback when `ext-sodium` is unavailable), published public keys on `/<slug>/safeguards` and `/<slug>/verify`, and signed immutable poll-closure tally certificates (`certified_crypto_seal`).
+  - Added the public `/<slug>/verify` Cryptographic Verification & Bulletin Board for post-closure receipt inclusion lookup (confirming inclusion without exposing choices) and `?download=verify_bundle` JSON download (strictly respecting seal, publication, and `winners_only` gates).
+- **Mechanical Poll-Closure Accounting Invariant Judge & Provenance-Tagged Reports (`src/VoteEngine.php`, `src/ReportGenerator.php`, `src/PdfBuilder.php`, `src/Pages/report.php`)** (#210, #211):
+  - Added `VoteEngine::verifyElectionInvariants()` mechanically verifying 6 mathematical and cryptographic invariants (ballot conservation, zero orphan primary votes, run-off conservation & zero orphan run-off votes, per-position/per-ballot selection ceilings, primary & run-off SHA-256 hash-chain continuity, and certified closure snapshot parity).
+  - Wired invariant enforcement directly into `VoteEngine::setPollsClosed(true)` so any detected discrepancy blocks closure and logs `INVARIANTS_FAILED` (recording `INVARIANTS_VERIFIED` on clean seal).
+  - Embedded structured `provenance` metadata (source snapshot, Merkle root, chain tip, invariant status, key fingerprint, and verified closure signature) into `ReportGenerator::buildReportData()`, `/<slug>/report`, and `PdfBuilder::renderElectionReportPdf()`.
+- **Independent Read-Only Scrutineer Console, Constitutional Proxy Caps & Pre-Flight Simulator (`bootstrap.php`, `router.php`, `src/TenantConfig.php`, `src/VoteEngine.php`, `src/Pages/scrutineer.php`, `src/Pages/results.php`, `src/Pages/setup.php`)** (#207, #208, #209):
+  - Added `/<slug>/scrutineer` authenticated via per-tenant Scrutineer PIN (`ee_is_scrutineer_session()`, strictly isolated from Returning Officer and Super-Admin roles) displaying live turnout, quorum progress, Merkle root/chain tip, invariant checks, and anonymized audit events with zero interim tallies and zero member PII.
+  - Enforced configurable constitutional proxy mandate caps (`maxProxiesPerHolder`, default `3`, `0` = unlimited) and unconditional self-proxy & blank-holder blocking inside `VoteEngine::setAttendanceStatus()`.
+  - Added `VoteEngine::runPreFlightDiagnostics()` surfaced in Returning Officer Review Mode above **Confirm Design & Finalize Portal** to catch missing candidates, electorate/quorum gaps, missing portraits, schedule mismatches, crypto health, and mail transport status before finalization.
+- **Kenya Data Protection Act, 2019 Compliance (`src/Pages/privacy.php`, `scripts/enforce_retention.php`, `src/Database.php`, `src/PlatformAuth.php`, `src/VoteEngine.php`, `src/Pages/setup.php`, `src/Views/layout_bottom.php`)** (#201, #202, #203):
+  - Added standalone non-collapsed Section 29 Privacy & Data Protection Notice at `/privacy` (platform scope) and `/<slug>/privacy` (organization controller scope) with Controller/Processor split, Sub-Processor & Cross-Border transfer table, per-category retention schedule, and ODPC/data-subject rights timelines — loading zero external CDNs or fonts.
+  - Added automated post-election 30-day voter contact PII anonymization (`VoteEngine::anonymizePostElectionPii()` and standalone CLI sweep `scripts/enforce_retention.php`) scrubbing voter emails, telephones, `dispatch_log` recipient addresses, and `seed_voters.json` while preserving anonymous ballots, tallies, and hash chains.
+  - Bumped platform schema to `v3` (`policy_version`, `consent_accepted_at` on `platform_users`) and required an explicit unbundled privacy & data-processing consent checkbox on `/setup` organizer self-registration.
+- **Security Hardening, CI Extensions & Portfolio Audit Registration (`src/VoteEngine.php`, `src/PlatformAuth.php`, `.github/workflows/*.yml`, `tests/`)** (#199, #200, #212):
+  - Extended `VoteEngine::sanitizeCsvCell()` to neutralize leading DDE pipe (`|`) and carriage-return (`\r`) formula vectors across all CSV exports (#199).
+  - Blocked cross-tenant replay of any `approved` or active `pending` `payment_submissions.transaction_ref` inside `BEGIN IMMEDIATE` in `PlatformAuth::submitPaymentProof()` and `reviewPaymentSubmission()` with a new `idx_payment_ref_status` index (#200).
+  - Enabled `sodium` PHP extension in `unit.yml`, `e2e.yml`, and `deploy-prod.yml`, registered `elections` in the daily automated multi-lens scrutiny portfolio (#212), and expanded unit (`Test 37`–`Test 38`, 38/38 passing), HTTP security (`HTTP 28`, 28/28 passing), and Playwright E2E (`E2E 4j`) test suites.
+
 ## [0.10.9] - 2026-12-16
 
 ### Security, Privacy & Integrity Hardening (Codex 5-Round Pairing Audit — #169, #182–#197)

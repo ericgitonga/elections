@@ -150,6 +150,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
         } elseif ($spamReason !== null) {
             http_response_code(400);
             $authError = $spamReason;
+        } elseif (($_POST['reg_privacy_consent'] ?? '') !== '1') {
+            http_response_code(400);
+            $authError = 'You must acknowledge the Data Protection & Privacy Notice and Data Processing terms before creating an organizer account.';
         } else {
             try {
                 PlatformAuth::createUser(
@@ -158,7 +161,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
                     (string)($_POST['reg_org'] ?? ''),
                     (string)($_POST['reg_password'] ?? ''),
                     'self',
-                    false
+                    false,
+                    PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION,
+                    date('Y-m-d H:i:s')
                 );
                 $authSuccess = 'Account request submitted! Your account is now pending administrator approval. Once approved, sign in under Organizer Sign-In to configure your sandbox election.';
             } catch (\Throwable $e) {
@@ -305,6 +310,7 @@ $captureSetupWizardDraft = static function (array $post, array $files, string $a
         'tally_reveal_delay_min'   => $str('tally_reveal_delay_min', 16),
         'public_report_mode'       => $reportMode,
         'quorum_preset'            => $str('quorum_preset', 16),
+        'max_proxies_per_holder'   => $str('max_proxies_per_holder', 4),
         'polls_status_override'    => $str('polls_status_override', 16),
         'edit_deadline_at'         => $str('edit_deadline_at', 40),
         'edit_deadline_note'       => $str('edit_deadline_note', 220),
@@ -822,6 +828,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 };
 
                 $registrarPin = trim((string)($_POST['registrar_pin'] ?? ''));
+                $scrutineerPin = trim((string)($_POST['scrutineer_pin'] ?? ''));
+                $maxProxiesIn = isset($_POST['max_proxies_per_holder']) && $_POST['max_proxies_per_holder'] !== ''
+                    ? max(0, min(50, (int)$_POST['max_proxies_per_holder']))
+                    : 3;
 
                 $rawPositions = $_POST['positions'] ?? [];
                 if (!is_array($rawPositions) || empty($rawPositions)) {
@@ -962,6 +972,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                         'enableRunoffs'       => !empty($_POST['enable_runoffs']),
                         'allowSelfNomination' => $allowSelfNomIn,
                         'publicReportMode'    => $publicReportModeIn,
+                        'maxProxiesPerHolder' => $maxProxiesIn,
                     ],
                     'modules' => [
                         'nominees'    => !empty($_POST['mod_nominees']),
@@ -979,6 +990,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     ],
                     'positions' => $positions,
                 ];
+                if ($scrutineerPin !== '') {
+                    $configPayload['_scrutineerPin'] = $scrutineerPin;
+                }
 
                 // Security Enforcement: Client Organizers ALWAYS start strictly in 'sandbox' (unpaid demo state)
                 $initialBilling = $isSuperAdmin
@@ -1197,6 +1211,12 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <input id="reg-password" name="reg_password" type="password" required minlength="8" autocomplete="new-password" placeholder="Choose a strong password">
                         <button type="button" class="password-toggle-btn" data-target="reg-password" aria-pressed="false" aria-label="Show password">Show</button>
                     </div>
+                </div>
+                <div class="form-field" style="margin-top:0.4rem;">
+                    <label style="display:flex;align-items:flex-start;gap:0.5rem;font-weight:500;font-size:0.84rem;line-height:1.45;cursor:pointer;">
+                        <input id="reg-privacy-consent" name="reg_privacy_consent" type="checkbox" value="1" required style="margin-top:0.2rem;flex:0 0 auto;">
+                        <span>I confirm I have read the <a href="/privacy" target="_blank" rel="noopener">Data Protection &amp; Privacy Notice</a> (Kenya DPA 2019 s.29) and accept the platform Data Processing terms on behalf of my organization. *</span>
+                    </label>
                 </div>
                 <button type="submit" class="btn btn-primary" style="width:100%;">Submit Account Request &rarr;</button>
             </form>
@@ -1566,6 +1586,19 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <?php if ($draftHadPin): ?>
                             <div id="registrar-pin-reenter-note" class="file-reattach-note" role="note">For security, your Returning Officer PIN is not echoed back &mdash; please re-enter it before submitting again.</div>
                         <?php endif; ?>
+                    </div>
+                    <div class="form-field">
+                        <label for="scrutineer-pin">Independent Scrutineer PIN (Optional, min 6 chars)</label>
+                        <div class="password-input-wrap">
+                            <input id="scrutineer-pin" name="scrutineer_pin" type="password" minlength="6" autocomplete="new-password" placeholder="Optional read-only observer PIN">
+                            <button type="button" class="password-toggle-btn" data-target="scrutineer-pin" aria-pressed="false" aria-label="Show password">Show</button>
+                        </div>
+                        <div class="form-help">Enables the read-only Scrutineer Live Audit Console (<code>/&lt;slug&gt;/scrutineer</code>) for accredited observers with zero access to interim tallies or member emails.</div>
+                    </div>
+                    <div class="form-field">
+                        <label for="max-proxies-per-holder">Constitutional Proxy Cap per Holder (AGM Mode)</label>
+                        <input id="max-proxies-per-holder" name="max_proxies_per_holder" type="number" min="0" max="50" value="<?= $esc($dStr('max_proxies_per_holder', '3')) ?>">
+                        <div class="form-help">Maximum proxy mandates one member may hold (default 3; enter 0 for unlimited). Self-proxy is always blocked.</div>
                     </div>
                     <div class="form-field">
                         <label for="polls-status-override">Initial Poll Activation Mode</label>

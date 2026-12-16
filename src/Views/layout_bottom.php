@@ -48,6 +48,14 @@
         </div>
         <?php endif; ?>
 
+        <div class="footer-links-row" style="margin-top: 0.7rem; display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap;">
+            <a href="<?= htmlspecialchars($tenant->url('privacy')) ?>" style="color: #e2e8f0; text-decoration: underline; font-size: 0.82rem;">Privacy &amp; Data Protection Notice</a>
+            <a href="<?= htmlspecialchars($tenant->url('verify')) ?>" style="color: #e2e8f0; text-decoration: underline; font-size: 0.82rem;">Cryptographic Verification Board</a>
+            <?php if ($tenant->hasScrutineerAccess()): ?>
+                <a href="<?= htmlspecialchars($tenant->url('scrutineer')) ?>" style="color: #e2e8f0; text-decoration: underline; font-size: 0.82rem;">Scrutineer Console</a>
+            <?php endif; ?>
+        </div>
+
         <p style="margin-top: 0.75rem; font-size: 0.74rem; opacity: 0.7;">
             Powered by Societies Elections Engine v<?= htmlspecialchars(EE_APP_VERSION) ?>
             <?php if ($tenant->isDemo): ?>

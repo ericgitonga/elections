@@ -2,6 +2,16 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.11.1] - 2026-12-17
+
+### Security & UX
+- **Persistent 2-Step Super-Admin Purge Confirmation Modal (`bootstrap.php`, `assets/js/purge-confirm-modal.js`, `assets/css/style.css`, `src/Pages/admin.php`, `src/Pages/setup.php`)** (#214):
+  - Replaced the single native `window.confirm()` prompt on Super-Admin instance purge actions across `/admin` and `/setup` with the same GitHub-style persistent 2-step confirmation modal used when deleting a business listing in Busherian Biasharas:
+    - **Step 1:** Prominent danger warning callout (`Unexpected bad things will happen if you don't read this!`) and explicit intent check (`No, Keep Instance` vs. `Yes, I am sure — Proceed`).
+    - **Step 2:** Type-to-confirm exact case-sensitive organization name (`confirm_org_name`) to unlock the final `I understand, purge this instance` submit button, implemented via strict-CSP external JS (`assets/js/purge-confirm-modal.js`, zero inline scripts/handlers) with `Escape` and backdrop dismissal.
+  - Enforced server-side exact organization-name (`confirm_org_name`) and `expected_instance_id` verification on both `/admin` and `/setup` `purge_tenant` POST handlers so missing, wrong, or wrong-case confirmations are rejected without touching the instance.
+  - Added unit (`Test 39`), HTTP security (`HTTP 27`), and Playwright E2E (`E2E 4m`) regression coverage.
+
 ## [0.11.0] - 2026-12-16
 
 ### Added & Hardened (Multi-Lens Scrutiny Implementation — #199–#203, #206–#212)

@@ -551,3 +551,71 @@ function ee_start_session(bool $strictScriptCsp = false): void {
     }
     ee_send_security_headers($strictScriptCsp);
 }
+
+/**
+ * Render GitHub-style persistent 2-step Purge Instance Confirmation Modal (#214):
+ * Step 1: Explicit intent check ("No, Keep Instance" vs "Yes, I am sure — Proceed").
+ * Step 2: Type exact Organization Name to unlock the final Purge submit button.
+ * Strict CSP-compliant (zero inline JS; wired by /assets/js/purge-confirm-modal.js).
+ */
+function ee_render_purge_confirm_modal(
+    string $csrfToken,
+    string $actionUrl = '/admin',
+    string $actionFieldName = 'admin_action',
+    string $actionFieldValue = 'purge_tenant'
+): string {
+    $escCsrf = htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8');
+    $escActionUrl = htmlspecialchars($actionUrl, ENT_QUOTES, 'UTF-8');
+    $escActionField = htmlspecialchars($actionFieldName, ENT_QUOTES, 'UTF-8');
+    $escActionVal = htmlspecialchars($actionFieldValue, ENT_QUOTES, 'UTF-8');
+
+    return <<<HTML
+<div id="ee-purge-confirm-modal" class="purge-modal-overlay" hidden>
+  <div class="purge-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="purge-modal-title">
+    <div class="purge-modal-header">
+      <h3 id="purge-modal-title" class="purge-modal-title">&#9888;&#65039; Purge Election Instance</h3>
+      <button type="button" id="btn-purge-modal-close" class="purge-modal-close" aria-label="Close">&times;</button>
+    </div>
+
+    <div class="purge-modal-body">
+      <div class="purge-modal-warning">
+        <strong>Unexpected bad things will happen if you don't read this!</strong><br>
+        This will permanently purge <strong id="purge-modal-org-label"></strong> (<code id="purge-modal-slug-label"></code>), all of its election records, ballots, voter codes, and uploaded media. This action cannot be undone.
+      </div>
+
+      <!-- STEP 1: Explicit intent confirmation -->
+      <div id="purge-modal-step-1">
+        <p class="purge-modal-step1-question">
+          Are you sure you know what you are doing and want to permanently purge this election instance?
+        </p>
+        <div class="purge-modal-actions purge-modal-actions-end">
+          <button type="button" id="btn-purge-step1-cancel" class="btn btn-secondary">No, Keep Instance</button>
+          <button type="button" id="btn-purge-step1-yes" class="btn btn-danger-solid">Yes, I am sure &mdash; Proceed</button>
+        </div>
+      </div>
+
+      <!-- STEP 2: Type exact organization name to unlock final purge button -->
+      <form id="purge-modal-step-2" method="POST" action="{$escActionUrl}" class="purge-modal-step2-form" hidden>
+        <input type="hidden" name="csrf_token" value="{$escCsrf}">
+        <input type="hidden" name="{$escActionField}" id="purge-modal-action-field" value="{$escActionVal}">
+        <input type="hidden" name="slug" id="purge-modal-slug-input" value="">
+        <input type="hidden" name="expected_instance_id" id="purge-modal-instance-id-input" value="">
+
+        <label for="purge-confirm-name-input" class="purge-modal-input-label">
+          To confirm purge, type <strong id="purge-modal-expected-name" class="purge-modal-expected-name"></strong> in the box below:
+        </label>
+        <input type="text" id="purge-confirm-name-input" name="confirm_org_name" class="purge-modal-input"
+          autocomplete="off" spellcheck="false" placeholder="Type the exact organization name..." required>
+
+        <div class="purge-modal-actions">
+          <button type="button" id="btn-purge-step2-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="submit" id="btn-purge-final-submit" class="btn btn-danger-solid purge-modal-submit-btn" disabled>
+            &#128465;&#65039; I understand, purge this instance
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+HTML;
+}

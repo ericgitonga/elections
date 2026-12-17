@@ -2645,7 +2645,7 @@ PHP;
     test_case('Zero-write SQLite read reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit pruning', function () {
         $demo = TenantManager::loadDemo('');
         $pdo = Database::forTenant($demo);
-        assert_eq(4, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=4');
+        assert_eq(5, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=5');
         assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
         assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
         assert_eq(2, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=FULL (2) for acknowledged ballot durability');
@@ -3307,6 +3307,87 @@ PHP;
 
         $setupModal = ee_render_purge_confirm_modal('csrf-setup-456', '/setup', 'setup_action', 'purge_tenant');
         assert_true(str_contains($setupModal, 'action="/setup"') && str_contains($setupModal, 'name="setup_action"'), '#214: Supports /setup action target cleanly');
+    });
+
+    // 40. Returning Officer Nominee Congratulation, Accept/Decline & Write-Up/Photo Email (#216)
+    test_case('Returning Officer nominee congratulation, accept/decline & photo/write-up email (#216)', function () {
+        $demoTenant = TenantManager::loadDemo('');
+
+        // Build standard email & verify content + HTML escaping
+        $built = \ElectionEngine\Mailer::buildNomineeNotificationEmail($demoTenant, [
+            'member_name'    => 'Amina <Ochieng>',
+            'email'          => 'amina@example.org',
+            'position_title' => 'Chairperson',
+        ]);
+        assert_true(str_contains($built['subject'], 'Congratulations on Your Nomination') && str_contains($built['subject'], 'Chairperson'), '#216: Subject congratulates nominee and names position');
+        assert_true(str_contains($built['text'], 'Congratulations! You have been nominated for the position of Chairperson'), '#216: Plain-text body congratulates nominee');
+        assert_true(str_contains($built['text'], 'ACCEPT or DECLINE'), '#216: Plain-text body asks nominee to accept or decline');
+        assert_true(str_contains($built['text'], 'write-up') && str_contains($built['text'], 'passport-style photograph'), '#216: Plain-text body requests write-up and photograph if accepting');
+        assert_true(str_contains($built['html'], 'Amina &lt;Ochieng&gt;') && !str_contains($built['html'], '<Ochieng>'), '#216: HTML body escapes nominee name');
+
+        // Send on Demo simulates cleanly; missing email fails validation
+        $sim = \ElectionEngine\Mailer::sendNomineeNotification($demoTenant, [
+            'member_name'    => 'Amina Ochieng',
+            'email'          => 'amina@example.org',
+            'position_title' => 'Chairperson',
+        ]);
+        assert_true($sim['ok'] === true && $sim['status'] === 'simulated', '#216: Demo nominee notification simulates cleanly');
+
+        $noEmail = \ElectionEngine\Mailer::sendNomineeNotification($demoTenant, [
+            'member_name'    => 'No Mail Member',
+            'email'          => '',
+            'position_title' => 'Chairperson',
+        ]);
+        assert_true($noEmail['ok'] === false && $noEmail['status'] === 'failed', '#216: Missing email fails validation cleanly');
+
+        // Unpaid sandbox tenant blocks outbound nominee notification
+        $futureOpen = (new DateTimeImmutable('+10 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $sbSlug = 'nom-mail-sb-' . bin2hex(random_bytes(3));
+        $sbCreated = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $sbSlug,
+                'organization' => ['name' => 'Sandbox Mail Org', 'shortCode' => 'SMO', 'electionTitle' => 'SMO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'SMO-PIN-2027',
+            "Wanjiku N,wanjiku@smo.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox',
+            null,
+            'super-admin'
+        );
+        $sbTenant = $sbCreated['tenant'];
+        $lockedRes = \ElectionEngine\Mailer::sendNomineeNotification($sbTenant, [
+            'member_name'    => 'Wanjiku N',
+            'email'          => 'wanjiku@smo.org',
+            'position_title' => 'Chair',
+        ]);
+        assert_true($lockedRes['ok'] === false && $lockedRes['status'] === 'locked', '#216: Unpaid Sandbox locks nominee notification email');
+
+        // NominationEngine notified_at persistence & audit log
+        $sbNom = new NominationEngine($sbTenant);
+        $members = $sbNom->getGoodStandingMembers(false);
+        assert_true(count($members) === 1, '#216: Good-standing member present');
+        $vid = (int)$members[0]['id'];
+        $sbNom->submitNominationForm(0, ['chair' => [$vid]], 'committee');
+        $regBefore = $sbNom->getCommitteeNominationsByPosition();
+        assert_eq('', (string)$regBefore['positions'][0]['nominees'][0]['notified_at'], '#216: notified_at starts blank');
+        assert_eq(0, (int)$regBefore['summary']['notified_count'], '#216: notified_count starts at 0');
+
+        assert_true($sbNom->recordNomineeNotifiedAfterDispatch('chair', $vid), '#216: recordNomineeNotifiedAfterDispatch records timestamp');
+        $regAfter = $sbNom->getCommitteeNominationsByPosition();
+        assert_true($regAfter['positions'][0]['nominees'][0]['notified_at'] !== '', '#216: notified_at populated after dispatch');
+        assert_eq(1, (int)$regAfter['summary']['notified_count'], '#216: notified_count increments to 1');
+
+        $sbPdo = Database::forTenant($sbTenant);
+        $notifiedAudit = (int)$sbPdo->query("SELECT COUNT(*) FROM audit_log WHERE action = 'NOMINEE_NOTIFIED'")->fetchColumn();
+        assert_eq(1, $notifiedAudit, '#216: NOMINEE_NOTIFIED audit log entry recorded');
+
+        TenantManager::purgeTenant($sbSlug, $sbTenant->instanceId);
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

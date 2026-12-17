@@ -49,12 +49,23 @@ class NominationEngine {
                     status TEXT NOT NULL DEFAULT 'pending',
                     photo_url TEXT DEFAULT '',
                     writeup_text TEXT DEFAULT '',
+                    notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE(position_id, nominee_voter_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_nom_decisions_pos_status ON nomination_decisions(position_id, status);
             ");
+            $ndCols = array_column($this->db->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (!in_array('notified_at', $ndCols, true)) {
+                try {
+                    $this->db->exec('ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL');
+                } catch (\Throwable $e) {
+                    if (stripos($e->getMessage(), 'duplicate column') === false) {
+                        throw $e;
+                    }
+                }
+            }
             $stmt = $this->db->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
             $stmt->execute([':at' => date('Y-m-d H:i:s')]);
         } else {
@@ -78,6 +89,7 @@ class NominationEngine {
                     status VARCHAR(20) NOT NULL DEFAULT 'pending',
                     photo_url VARCHAR(255) DEFAULT '',
                     writeup_text TEXT NULL,
+                    notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
@@ -537,6 +549,7 @@ class NominationEngine {
                 d.status,
                 d.photo_url,
                 d.writeup_text,
+                d.notified_at,
                 d.request_sent_at,
                 d.updated_at,
                 v.member_name,
@@ -567,6 +580,7 @@ class NominationEngine {
             'accepted_count'       => 0,
             'declined_count'       => 0,
             'pending_count'        => 0,
+            'notified_count'       => 0,
             'photos_ready_count'   => 0,
             'writeups_ready_count' => 0,
         ];
@@ -577,6 +591,9 @@ class NominationEngine {
             $count = (int)$r['nomination_count'];
             $summary['total_entries']++;
             $summary['total_submissions'] += $count;
+            if (trim((string)($r['notified_at'] ?? '')) !== '') {
+                $summary['notified_count']++;
+            }
             if ($st === 'accepted') {
                 $summary['accepted_count']++;
                 if (trim((string)$r['photo_url']) !== '') {
@@ -590,17 +607,23 @@ class NominationEngine {
             } else {
                 $summary['pending_count']++;
             }
+            $nomEmail = trim((string)($r['email'] ?? ''));
+            if ($nomEmail === '' && $this->tenant->isDemo) {
+                $slugEmail = strtolower(trim((string)preg_replace('/[^a-zA-Z0-9]+/', '.', (string)$r['member_name']), '.'));
+                $nomEmail = ($slugEmail !== '' ? $slugEmail : ('voter' . (int)$r['nominee_voter_id'])) . '@demo.example';
+            }
             $byPos[$posId][] = [
                 'position_id'      => $posId,
                 'nominee_voter_id' => (int)$r['nominee_voter_id'],
                 'member_name'      => (string)$r['member_name'],
                 'member_group'     => (string)($r['member_group'] ?? 'Member'),
-                'email'            => trim((string)($r['email'] ?? '')),
+                'email'            => $nomEmail,
                 'telephone'        => trim((string)($r['telephone'] ?? '')),
                 'nomination_count' => $count,
                 'status'           => $st,
                 'photo_url'        => trim((string)($r['photo_url'] ?? '')),
                 'writeup_text'     => trim((string)($r['writeup_text'] ?? '')),
+                'notified_at'      => (string)($r['notified_at'] ?? ''),
                 'request_sent_at'  => (string)($r['request_sent_at'] ?? ''),
                 'updated_at'       => (string)($r['updated_at'] ?? ''),
             ];
@@ -761,6 +784,34 @@ class NominationEngine {
             ':vid' => $nomineeVoterId,
         ]);
         return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Record nomination congratulation/acceptance notice timestamp after outbound mail succeeds.
+     * Decoupled from assertNominationsMutable() so mail already transmitted is always accounted for
+     * even if the nomination window froze or closed concurrently during SMTP/Resend delivery.
+     */
+    public function recordNomineeNotifiedAfterDispatch(string $positionId, int $nomineeVoterId): bool {
+        $now = date('Y-m-d H:i:s');
+        $stmt = $this->db->prepare('
+            UPDATE nomination_decisions
+            SET notified_at = :at, updated_at = :at
+            WHERE position_id = :pos AND nominee_voter_id = :vid
+        ');
+        $stmt->execute([
+            ':at'  => $now,
+            ':pos' => $positionId,
+            ':vid' => $nomineeVoterId,
+        ]);
+        if ($stmt->rowCount() > 0) {
+            $this->recordAudit('NOMINEE_NOTIFIED', [
+                'position_id'      => $positionId,
+                'nominee_voter_id' => $nomineeVoterId,
+                'notified_at'      => $now,
+            ]);
+            return true;
+        }
+        return false;
     }
 
     /**

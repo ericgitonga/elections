@@ -8,7 +8,7 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
-    private const TENANT_SCHEMA_VERSION = 4;
+    private const TENANT_SCHEMA_VERSION = 5;
     private const PLATFORM_SCHEMA_VERSION = 3;
 
     /** @var array<string, PDO> */
@@ -372,6 +372,7 @@ class Database {
                     status TEXT NOT NULL DEFAULT 'pending',
                     photo_url TEXT DEFAULT '',
                     writeup_text TEXT DEFAULT '',
+                    notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE(position_id, nominee_voter_id)
@@ -506,6 +507,25 @@ class Database {
             // Backfill ballots & runoff_ballots header tables for any legacy cast ballots
             $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
             $pdo->exec('INSERT OR IGNORE INTO runoff_ballots (round_id, ballot_id, cast_date) SELECT round_id, ballot_id, MIN(cast_date) FROM runoff_votes GROUP BY round_id, ballot_id');
+
+            // Safe migration: add notified_at column to nomination_decisions for RO nomination notice tracking
+            $nomDecCols = array_column($pdo->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            if (!in_array('notified_at', $nomDecCols, true)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $ndColsLocked = array_column($pdo->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                    if (!in_array('notified_at', $ndColsLocked, true)) {
+                        $pdo->exec('ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL');
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $ndMigErr) {
+                    @$pdo->exec('ROLLBACK');
+                    if (stripos($ndMigErr->getMessage(), 'duplicate column') === false) {
+                        throw $ndMigErr;
+                    }
+                }
+            }
+
             $pdo->exec('PRAGMA user_version = ' . self::TENANT_SCHEMA_VERSION);
         } else {
             $pdo->exec("
@@ -646,6 +666,7 @@ class Database {
                     status VARCHAR(20) NOT NULL DEFAULT 'pending',
                     photo_url VARCHAR(255) DEFAULT '',
                     writeup_text TEXT NULL,
+                    notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),

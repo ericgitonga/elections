@@ -1073,6 +1073,42 @@ def main() -> int:
             purge_ctx.close()
             print("PASSED")
 
+            # 4n. Returning Officer nominee congratulation, accept/decline & write-up/photo email button (#216)
+            print("[E2E 4n] Returning Officer — Email Nominee congratulation, accept/decline & photo/write-up button... ", end="", flush=True)
+            nom_mail_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            nom_mail_page = nom_mail_ctx.new_page()
+            nom_mail_errors = []
+            nom_mail_page.on("pageerror", lambda err: nom_mail_errors.append(str(err)))
+
+            nom_mail_page.goto(f"{base_url}/nominations", wait_until="domcontentloaded")
+            nom_mail_page.fill("#committee-pin-input", "246810")
+            nom_mail_page.click("button:has-text('Unlock Electoral Committee Console')")
+            nom_mail_page.wait_for_selector("#nominations-register", timeout=8000)
+
+            # Ensure at least one nominee exists in Section 1 via floor nomination
+            if nom_mail_page.locator("button.nom-notice-btn:not([disabled])").count() == 0:
+                first_member_val = nom_mail_page.eval_on_selector(
+                    "#comm-add-member",
+                    "sel => { const opt = Array.from(sel.options).find(o => o.value !== ''); return opt ? opt.value : ''; }"
+                )
+                assert first_member_val != "", "Expected a good-standing member for Demo floor nomination"
+                nom_mail_page.select_option("#comm-add-member", first_member_val)
+                nom_mail_page.click("button:has-text('+ Add Nomination')")
+                nom_mail_page.wait_for_selector("button.nom-notice-btn:not([disabled])", timeout=8000)
+
+            nom_mail_page.locator("button.nom-notice-btn:not([disabled])").first.click()
+            nom_mail_page.wait_for_selector("text=Last Nomination Notice Email", timeout=8000)
+            reg_text = nom_mail_page.inner_text("#nominations-register")
+            assert "Congratulations! You have been nominated" in reg_text
+            assert "ACCEPT or DECLINE" in reg_text
+            assert "write-up" in reg_text and "passport-style photograph" in reg_text
+            assert "Resend Notice" in reg_text
+            assert "Sent " in reg_text
+            assert len(nom_mail_errors) == 0, f"Unexpected JS errors: {nom_mail_errors}"
+
+            nom_mail_ctx.close()
+            print("PASSED")
+
             browser.close()
 
             # 5. Firefox Desktop (skip ONLY if browser binary is not installed; never swallow assertion failures, #193 R1-02)

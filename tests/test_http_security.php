@@ -166,6 +166,13 @@ function extract_input(string $html, string $name): string {
     return '';
 }
 
+function extract_purge_instance_id(string $html, string $slug): string {
+    if (preg_match('/data-purge-slug="' . preg_quote($slug, '/') . '"[^>]*data-purge-instance-id="([^"]+)"/i', $html, $m)) {
+        return html_entity_decode($m[1], ENT_QUOTES, 'UTF-8');
+    }
+    return '';
+}
+
 function assert_ok(bool $cond, string $msg): void {
     if (!$cond) {
         throw new RuntimeException("HTTP Security Assertion Failed: {$msg}");
@@ -1406,10 +1413,14 @@ try {
         assert_ok(str_contains($afterCreate['body'], 'Adjust Freeze'), 'Setup shows Adjust Freeze button for early-frozen unfinalized tenant');
 
         // 14b. Purge tenant via /setup -> stale green banner is gone & portal 404s
+        $setupInst = extract_purge_instance_id($afterCreate['body'], 'agaa-repro');
+        assert_ok($setupInst !== '', 'Setup purge button embeds non-empty data-purge-instance-id for agaa-repro');
         $purgeRes = http_req('POST', "{$baseUrl}/setup", [
-            'csrf_token'   => $setupCsrf,
-            'setup_action' => 'purge_tenant',
-            'slug'         => 'agaa-repro',
+            'csrf_token'           => $setupCsrf,
+            'setup_action'         => 'purge_tenant',
+            'slug'                 => 'agaa-repro',
+            'expected_instance_id' => $setupInst,
+            'confirm_org_name'     => 'AGAA Repro Test',
         ], $adminC);
         assert_ok($purgeRes['status'] === 303, 'Purge tenant returned 303');
 
@@ -1489,17 +1500,15 @@ try {
             'Super-Admin Adjust Freeze unlocked Review Mode and restored + Add Voters drawer'
         );
 
-        // 14e. Purge via /admin also clears /setup cached banner (binding real expected_instance_id)
-        $reproInst = '';
-        if (preg_match('/name="slug" value="agaa-repro">\s*<input type="hidden" name="expected_instance_id" value="([^"]+)"/', $adminAfter['body'], $mInst)) {
-            $reproInst = $mInst[1];
-        }
-        assert_ok($reproInst !== '', 'Admin purge form renders non-empty expected_instance_id for agaa-repro');
+        // 14e. Purge via /admin also clears /setup cached banner (binding real expected_instance_id & exact org name)
+        $reproInst = extract_purge_instance_id($adminAfter['body'], 'agaa-repro');
+        assert_ok($reproInst !== '', 'Admin purge button renders non-empty data-purge-instance-id for agaa-repro');
         http_req('POST', "{$baseUrl}/admin", [
             'csrf_token'           => $adminCsrf,
             'admin_action'         => 'purge_tenant',
             'slug'                 => 'agaa-repro',
             'expected_instance_id' => $reproInst,
+            'confirm_org_name'     => 'AGAA Repro Test',
         ], $adminC);
         $setupFinal = http_req('GET', "{$baseUrl}/setup", [], $adminC);
         assert_ok(!str_contains($setupFinal['body'], 'Live Election Ready'), 'Purging via /admin also clears stale /setup banner');
@@ -2012,7 +2021,16 @@ try {
         assert_ok($rAuth['status'] === 200 && str_contains($rAuth['body'], 'Accredited Voters'), 'RO authenticated on first instance of audit-sec-org');
 
         // Purge and recreate /audit-sec-org/ with a new instanceId
-        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'audit-sec-org'], $adminC);
+        $asoSetup1 = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $asoInst1 = extract_purge_instance_id($asoSetup1['body'], 'audit-sec-org');
+        assert_ok($asoInst1 !== '', 'Extracted instanceId for audit-sec-org v1');
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'           => $setupCsrf,
+            'setup_action'         => 'purge_tenant',
+            'slug'                 => 'audit-sec-org',
+            'expected_instance_id' => $asoInst1,
+            'confirm_org_name'     => 'Audit Sec Org',
+        ], $adminC);
         http_req('POST', "{$baseUrl}/setup", [
             'csrf_token'             => $setupCsrf,
             'setup_action'           => 'instantiate_tenant',
@@ -2033,7 +2051,16 @@ try {
         assert_ok(str_contains($oldRoCheck['body'], 'Returning Officer Sign-In'), 'Old RO session invalidated when slug is purged and recreated (instanceId scoping)');
 
         // Clean up
-        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'audit-sec-org'], $adminC);
+        $asoSetup2 = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $asoInst2 = extract_purge_instance_id($asoSetup2['body'], 'audit-sec-org');
+        assert_ok($asoInst2 !== '', 'Extracted instanceId for audit-sec-org v2');
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'           => $setupCsrf,
+            'setup_action'         => 'purge_tenant',
+            'slug'                 => 'audit-sec-org',
+            'expected_instance_id' => $asoInst2,
+            'confirm_org_name'     => 'Audit Sec Org v2',
+        ], $adminC);
     });
 
     // =========================================================================
@@ -2177,7 +2204,16 @@ try {
         assert_ok(http_req('GET', "{$baseUrl}/no-practice-org/practice", [], $pub)['status'] === 404, 'Disabled /practice returns 404');
         assert_ok(http_req('POST', "{$baseUrl}/no-practice-org/practice/submit", [], $pub)['status'] === 404, 'Disabled /practice/submit returns 404');
         assert_ok(http_req('GET', "{$baseUrl}/no-practice-org/practice/receipt", [], $pub)['status'] === 404, 'Disabled /practice/receipt returns 404');
-        http_req('POST', "{$baseUrl}/setup", ['csrf_token' => $setupCsrf, 'setup_action' => 'purge_tenant', 'slug' => 'no-practice-org'], $adminC);
+        $npoSetup = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $npoInst = extract_purge_instance_id($npoSetup['body'], 'no-practice-org');
+        assert_ok($npoInst !== '', 'Extracted instanceId for no-practice-org');
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'           => $setupCsrf,
+            'setup_action'         => 'purge_tenant',
+            'slug'                 => 'no-practice-org',
+            'expected_instance_id' => $npoInst,
+            'confirm_org_name'     => 'No Practice Org',
+        ], $adminC);
 
         // 19b. Signed invite presented on /practice is rejected (R2-HIGH-06)
         $ag10Csv = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug=agaa-v010-http", [], $adminC);
@@ -2856,17 +2892,30 @@ try {
         );
 
         $admPage = http_req('GET', "{$baseUrl}/admin", [], $adminC);
-        $sbInst = '';
-        if (preg_match('/name="slug" value="' . preg_quote($sbSlug, '/') . '">\s*<input type="hidden" name="expected_instance_id" value="([^"]+)"/', $admPage['body'], $mSbInst)) {
-            $sbInst = $mSbInst[1];
-        }
-        assert_ok($sbInst !== '', 'R7-A5: /admin purge form embeds non-empty expected_instance_id for tenant');
+        $sbInst = extract_purge_instance_id($admPage['body'], $sbSlug);
+        assert_ok($sbInst !== '', 'R7-A5/#214: /admin purge trigger embeds non-empty data-purge-instance-id for tenant');
+        assert_ok(
+            str_contains($admPage['body'], 'id="ee-purge-confirm-modal"')
+            && str_contains($admPage['body'], 'id="purge-modal-step-1"')
+            && str_contains($admPage['body'], 'id="purge-confirm-name-input"')
+            && str_contains($admPage['body'], 'data-open-purge-modal="1"')
+            && str_contains($admPage['body'], '/assets/js/purge-confirm-modal.js'),
+            '#214: /admin renders persistent 2-step purge confirmation modal and external strict-CSP script'
+        );
+        $setupPurgePage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            str_contains($setupPurgePage['body'], 'id="ee-purge-confirm-modal"')
+            && extract_purge_instance_id($setupPurgePage['body'], $sbSlug) === $sbInst,
+            '#214: /setup also renders persistent 2-step purge confirmation modal with matching instanceId'
+        );
+
         $admCsrf2 = extract_input($admPage['body'], 'csrf_token');
         $emptyPurge = http_req('POST', "{$baseUrl}/admin", [
             'csrf_token'           => $admCsrf2,
             'admin_action'         => 'purge_tenant',
             'slug'                 => $sbSlug,
             'expected_instance_id' => '',
+            'confirm_org_name'     => 'Sandbox Guide Org',
         ], $adminC);
         assert_ok($emptyPurge['status'] === 303, 'Empty expected_instance_id purge redirects back');
         assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 200, 'R7-A5: Organization intact when expected_instance_id is empty');
@@ -2876,19 +2925,54 @@ try {
             'admin_action'         => 'purge_tenant',
             'slug'                 => $sbSlug,
             'expected_instance_id' => 'stale-instance-id-mismatch',
+            'confirm_org_name'     => 'Sandbox Guide Org',
         ], $adminC);
         assert_ok($badPurge['status'] === 303, 'Stale purge redirects back');
         $stillExists = http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC);
         assert_ok($stillExists['status'] === 200, 'R7-A5: Organization remains intact when /admin purge receives mismatched expected_instance_id');
+
+        // #214: Missing, wrong, or wrong-case confirm_org_name MUST be rejected server-side on both /admin and /setup
+        $missingConfirm = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf2,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => $sbInst,
+        ], $adminC);
+        assert_ok($missingConfirm['status'] === 303, '#214: Missing confirm_org_name redirects back');
+        $admErrPage = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($admErrPage['body'], 'Purge cancelled: You must type the exact organization name'), '#214: Flash error explains exact org-name confirmation requirement');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 200, '#214: Organization intact when confirm_org_name is missing');
+
+        $wrongCaseConfirm = http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf2,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => $sbInst,
+            'confirm_org_name'     => 'sandbox guide org',
+        ], $adminC);
+        assert_ok($wrongCaseConfirm['status'] === 303, '#214: Wrong-case confirm_org_name redirects back');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 200, '#214: Organization intact when confirm_org_name case does not match exactly');
+
+        $setupCsrfPurge = extract_input($setupPurgePage['body'], 'csrf_token');
+        $setupWrongConfirm = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'           => $setupCsrfPurge,
+            'setup_action'         => 'purge_tenant',
+            'slug'                 => $sbSlug,
+            'expected_instance_id' => $sbInst,
+            'confirm_org_name'     => 'Wrong Org Name',
+        ], $adminC);
+        assert_ok($setupWrongConfirm['status'] === 303, '#214: /setup purge with wrong confirm_org_name redirects back');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 200, '#214: Organization intact after /setup purge with wrong confirm_org_name');
 
         $goodPurge = http_req('POST', "{$baseUrl}/admin", [
             'csrf_token'           => $admCsrf2,
             'admin_action'         => 'purge_tenant',
             'slug'                 => $sbSlug,
             'expected_instance_id' => $sbInst,
+            'confirm_org_name'     => 'Sandbox Guide Org',
         ], $adminC);
-        assert_ok($goodPurge['status'] === 303, 'Matching expected_instance_id purge redirects cleanly');
-        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 404, 'R7-A5: Organization purged cleanly when expected_instance_id matches');
+        assert_ok($goodPurge['status'] === 303, 'Matching expected_instance_id and confirm_org_name purge redirects cleanly');
+        assert_ok(http_req('GET', "{$baseUrl}/{$sbSlug}/guide", [], $adminC)['status'] === 404, 'R7-A5/#214: Organization purged cleanly when expected_instance_id and exact org name match');
     });
 
     // =========================================================================

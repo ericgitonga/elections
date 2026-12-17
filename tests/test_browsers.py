@@ -1008,6 +1008,71 @@ def main() -> int:
             priv_ctx.close()
             print("PASSED")
 
+            # 4m. Super-Admin persistent 2-step purge confirmation modal on /admin & /setup (#214)
+            print("[E2E 4m] Super-Admin persistent 2-step purge modal (Step 1 intent + Step 2 exact name)... ", end="", flush=True)
+            purge_ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            purge_page = purge_ctx.new_page()
+            purge_errors = []
+            purge_page.on("pageerror", lambda err: purge_errors.append(str(err)))
+
+            purge_page.goto(f"{base_url}/admin", wait_until="domcontentloaded")
+            purge_page.fill("#admin-platform-password", admin_pass)
+            purge_page.click("button[type='submit']")
+            purge_page.wait_for_selector("#orgs-directory-table", timeout=8000)
+
+            # Verify /setup also wires the 2-step purge modal for Super-Admin
+            purge_page.goto(f"{base_url}/setup", wait_until="domcontentloaded")
+            setup_purge_btn = purge_page.locator("button[data-open-purge-modal='1'][data-purge-slug='nairobi-books']")
+            assert setup_purge_btn.count() == 1
+            setup_purge_btn.click()
+            assert purge_page.is_visible("#ee-purge-confirm-modal")
+            assert purge_page.is_visible("#purge-modal-step-1")
+            assert not purge_page.is_visible("#purge-modal-step-2")
+            assert "Unexpected bad things will happen if you don't read this!" in purge_page.inner_text("#ee-purge-confirm-modal")
+            purge_page.keyboard.press("Escape")
+            assert not purge_page.is_visible("#ee-purge-confirm-modal")
+
+            # Exercise full 2-step purge flow on /admin for Nairobi Book Club
+            purge_page.goto(f"{base_url}/admin", wait_until="domcontentloaded")
+            admin_purge_btn = purge_page.locator("button[data-open-purge-modal='1'][data-purge-slug='nairobi-books']")
+            assert admin_purge_btn.count() == 1
+            admin_purge_btn.click()
+            assert purge_page.is_visible("#ee-purge-confirm-modal")
+            assert purge_page.is_visible("#purge-modal-step-1")
+            assert not purge_page.is_visible("#purge-modal-step-2")
+            assert "Nairobi Book Club" in purge_page.inner_text("#purge-modal-org-label")
+            assert "/nairobi-books/" in purge_page.inner_text("#purge-modal-slug-label")
+
+            # Cancel on Step 1 -> modal closes and instance stays listed
+            purge_page.click("#btn-purge-step1-cancel")
+            assert not purge_page.is_visible("#ee-purge-confirm-modal")
+            assert "Nairobi Book Club" in purge_page.inner_text("#orgs-directory-table")
+
+            # Re-open -> Step 1 Proceed -> Step 2 type-to-confirm unlocks strictly on exact case-sensitive match
+            admin_purge_btn.click()
+            purge_page.click("#btn-purge-step1-yes")
+            assert not purge_page.is_visible("#purge-modal-step-1")
+            assert purge_page.is_visible("#purge-modal-step-2")
+            assert purge_page.is_disabled("#btn-purge-final-submit")
+
+            purge_page.fill("#purge-confirm-name-input", "Wrong Club Name")
+            assert purge_page.is_disabled("#btn-purge-final-submit")
+            purge_page.fill("#purge-confirm-name-input", "nairobi book club")
+            assert purge_page.is_disabled("#btn-purge-final-submit")
+
+            purge_page.fill("#purge-confirm-name-input", "Nairobi Book Club")
+            assert not purge_page.is_disabled("#btn-purge-final-submit")
+            purge_page.click("#btn-purge-final-submit")
+            purge_page.wait_for_selector("text=permanently purged", timeout=8000)
+
+            assert purge_page.locator("button[data-open-purge-modal='1'][data-purge-slug='nairobi-books']").count() == 0
+            gone_resp = purge_page.goto(f"{base_url}/nairobi-books/", wait_until="domcontentloaded")
+            assert gone_resp is not None and gone_resp.status == 404
+            assert len(purge_errors) == 0, f"Unexpected JS errors during purge flow: {purge_errors}"
+
+            purge_ctx.close()
+            print("PASSED")
+
             browser.close()
 
             # 5. Firefox Desktop (skip ONLY if browser binary is not installed; never swallow assertion failures, #193 R1-02)

@@ -421,6 +421,14 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
             if ($expectedInstanceId === '') {
                 throw new \RuntimeException("Missing instance verification token for '{$slug}'. Please refresh the dashboard and try again.");
             }
+            $liveTenant = TenantManager::loadTenant($slug);
+            if ($liveTenant === null || $liveTenant->instanceId === '' || !hash_equals($liveTenant->instanceId, $expectedInstanceId)) {
+                throw new \RuntimeException("Organization '{$slug}' could not be found, has changed, or could not be purged.");
+            }
+            $typedConfirm = trim((string)($_POST['confirm_org_name'] ?? ''));
+            if ($typedConfirm === '' || !hash_equals(trim($liveTenant->orgName), $typedConfirm)) {
+                throw new \RuntimeException('Purge cancelled: You must type the exact organization name to confirm permanent purge.');
+            }
             if (!TenantManager::purgeTenant($slug, $expectedInstanceId)) {
                 throw new \RuntimeException("Organization '{$slug}' could not be found, has changed, or could not be purged.");
             }
@@ -1000,13 +1008,12 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                             <input type="hidden" name="target_status" value="<?= $bStatus === 'active' ? 'sandbox' : 'active' ?>">
                                             <button type="submit" class="btn btn-secondary admin-btn-xs"><?= $bStatus === 'active' ? 'Set Sandbox' : 'Activate Live' ?></button>
                                         </form>
-                                        <form method="POST" action="/admin" data-confirm="Permanently purge all election records and media for <?= htmlspecialchars((string)$t['orgName']) ?>?" style="display:inline;margin:0;">
-                                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
-                                            <input type="hidden" name="admin_action" value="purge_tenant">
-                                            <input type="hidden" name="slug" value="<?= htmlspecialchars($slugSafe) ?>">
-                                            <input type="hidden" name="expected_instance_id" value="<?= htmlspecialchars((string)($t['instanceId'] ?? '')) ?>">
-                                            <button type="submit" class="btn btn-secondary admin-btn-xs" style="color:#b91c1c;border-color:#fca5a5;">Purge</button>
-                                        </form>
+                                        <button type="button" class="btn btn-secondary admin-btn-xs" style="color:#b91c1c;border-color:#fca5a5;"
+                                            data-open-purge-modal="1"
+                                            data-purge-slug="<?= htmlspecialchars($slugSafe) ?>"
+                                            data-purge-org-name="<?= htmlspecialchars((string)$t['orgName']) ?>"
+                                            data-purge-instance-id="<?= htmlspecialchars((string)($t['instanceId'] ?? '')) ?>"
+                                            data-purge-action-url="/admin">Purge</button>
                                     </div>
                                     <?php if ($dEditable): ?>
                                     <div id="voter-drawer-<?= htmlspecialchars($slugSafe) ?>" class="admin-doc-drawer" hidden>
@@ -1295,9 +1302,12 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
         <?php endif; ?>
     </section>
 
+    <?= ee_render_purge_confirm_modal($adminCsrf, '/admin', 'admin_action', 'purge_tenant') ?>
+
 <?php endif; ?>
 
 <script src="/assets/js/password-toggle.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
+<script src="/assets/js/purge-confirm-modal.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 <script src="/assets/js/admin.js?v=<?= htmlspecialchars(EE_APP_VERSION) ?>"></script>
 </main>
 </body>

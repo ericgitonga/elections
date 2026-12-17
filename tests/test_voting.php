@@ -3290,6 +3290,25 @@ PHP;
         TenantManager::purgeTenant($cSlug, $cTenant->instanceId);
     });
 
+    // 39. Persistent 2-Step Super-Admin Purge Confirmation Modal Markup & Strict CSP Compliance (#214)
+    test_case('Persistent 2-step Super-Admin purge confirmation modal markup & CSP compliance (#214)', function () {
+        $adminModal = ee_render_purge_confirm_modal('csrf-tok-123', '/admin', 'admin_action', 'purge_tenant');
+        assert_true(str_contains($adminModal, 'id="ee-purge-confirm-modal"'), '#214: Renders modal container');
+        assert_true(str_contains($adminModal, 'Unexpected bad things will happen if you don\'t read this!'), '#214: Renders Busherian-Biasharas-style danger warning');
+        assert_true(str_contains($adminModal, 'id="purge-modal-step-1"'), '#214: Renders Step 1 intent check');
+        assert_true(str_contains($adminModal, 'id="btn-purge-step1-cancel"') && str_contains($adminModal, 'No, Keep Instance'), '#214: Renders Step 1 cancel button');
+        assert_true(str_contains($adminModal, 'id="btn-purge-step1-yes"') && str_contains($adminModal, 'Yes, I am sure'), '#214: Renders Step 1 proceed button');
+        assert_true(str_contains($adminModal, 'id="purge-modal-step-2"') && str_contains($adminModal, 'action="/admin"'), '#214: Renders Step 2 form targeting /admin');
+        assert_true(str_contains($adminModal, 'name="admin_action" id="purge-modal-action-field" value="purge_tenant"'), '#214: Embeds admin_action=purge_tenant');
+        assert_true(str_contains($adminModal, 'name="expected_instance_id"'), '#214: Embeds expected_instance_id hidden input');
+        assert_true(str_contains($adminModal, 'id="purge-confirm-name-input" name="confirm_org_name"'), '#214: Renders exact org-name text input');
+        assert_true(str_contains($adminModal, 'id="btn-purge-final-submit"') && str_contains($adminModal, 'disabled>'), '#214: Final purge submit starts disabled');
+        assert_true(!str_contains(strtolower($adminModal), '<script') && !str_contains(strtolower($adminModal), 'onclick='), '#214: Modal markup has zero inline scripts/handlers (strict CSP)');
+
+        $setupModal = ee_render_purge_confirm_modal('csrf-setup-456', '/setup', 'setup_action', 'purge_tenant');
+        assert_true(str_contains($setupModal, 'action="/setup"') && str_contains($setupModal, 'name="setup_action"'), '#214: Supports /setup action target cleanly');
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

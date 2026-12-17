@@ -1160,6 +1160,13 @@ class NominationEngine {
                 // If previously published nominees were all declined/withdrawn, still reconcile stale nomination-sourced candidates out of config.json
                 if (!$this->tenant->isDemo) {
                     TenantManager::applyNominatedCandidatesToTenant($this->tenant->tenantId, [], true, true);
+                    $pruneEmptyRes = TenantManager::pruneUnreferencedNomineeMedia($this->tenant->tenantId);
+                    if (!empty($pruneEmptyRes['failed'])) {
+                        $this->recordAudit('MEDIA_PRUNE_INCOMPLETE', [
+                            'actor'        => $actorLabel,
+                            'failed_count' => count($pruneEmptyRes['failed']),
+                        ]);
+                    }
                 }
                 throw new ElectionRuleException('No accepted nominations with valid support were found (any previously published nominees without active acceptance have been cleared). Mark at least one nominated member as Accepted before pressing Submit.');
             }
@@ -1224,23 +1231,38 @@ class NominationEngine {
                 $this->tenant = $applied['tenant'];
             }
 
+            // Prune any withdrawn/unlisted/replaced nominee photos left in uploads/ (#219 H-02)
+            $mediaPruneFailedCount = 0;
+            if (!$this->tenant->isDemo) {
+                $pruneRes = TenantManager::pruneUnreferencedNomineeMedia($this->tenant->tenantId);
+                if (!empty($pruneRes['failed'])) {
+                    $mediaPruneFailedCount = count($pruneRes['failed']);
+                    $this->recordAudit('MEDIA_PRUNE_INCOMPLETE', [
+                        'actor'        => $actorLabel,
+                        'failed_count' => $mediaPruneFailedCount,
+                    ]);
+                }
+            }
+
             $this->recordAudit('NOMINATIONS_PROCESSED', [
-                'actor'                => $actorLabel,
-                'populated_positions'  => $applied['populated_positions'],
-                'populated_candidates' => $applied['populated_candidates'],
-                'photos_attached'      => $photosAttached,
-                'writeups_attached'    => $writeupsAttached,
-                'cleared_positions'    => $applied['cleared_positions'] ?? [],
-                'unchanged_positions'  => $applied['unchanged_positions'],
+                'actor'                   => $actorLabel,
+                'populated_positions'     => $applied['populated_positions'],
+                'populated_candidates'    => $applied['populated_candidates'],
+                'photos_attached'         => $photosAttached,
+                'writeups_attached'       => $writeupsAttached,
+                'cleared_positions'       => $applied['cleared_positions'] ?? [],
+                'unchanged_positions'     => $applied['unchanged_positions'],
+                'media_prune_failed_count'=> $mediaPruneFailedCount,
             ]);
 
             return [
-                'populated_positions'  => $applied['populated_positions'],
-                'populated_candidates' => $applied['populated_candidates'],
-                'photos_attached'      => $photosAttached,
-                'writeups_attached'    => $writeupsAttached,
-                'cleared_positions'    => $applied['cleared_positions'] ?? [],
-                'unchanged_positions'  => $applied['unchanged_positions'],
+                'populated_positions'      => $applied['populated_positions'],
+                'populated_candidates'     => $applied['populated_candidates'],
+                'photos_attached'          => $photosAttached,
+                'writeups_attached'        => $writeupsAttached,
+                'cleared_positions'        => $applied['cleared_positions'] ?? [],
+                'unchanged_positions'      => $applied['unchanged_positions'],
+                'media_prune_failed_count' => $mediaPruneFailedCount,
             ];
         });
     }

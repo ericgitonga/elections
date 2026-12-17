@@ -33,6 +33,7 @@ class TenantConfig {
     public string $ownerEmail;
     public string $paymentReference;
     public string $paymentVerifiedAt;
+    public int $approvedPaymentId;
 
     // Portal Design Review & Constitutional Freeze Lifecycle ('demo' | 'review' | 'finalized')
     public string $designStatus;
@@ -380,6 +381,7 @@ class TenantConfig {
         $cfg->ownerEmail = trim((string)($billing['ownerEmail'] ?? ''));
         $cfg->paymentReference = trim((string)($billing['paymentReference'] ?? ''));
         $cfg->paymentVerifiedAt = trim((string)($billing['verifiedAt'] ?? ''));
+        $cfg->approvedPaymentId = isset($billing['approvedPaymentId']) && is_numeric($billing['approvedPaymentId']) ? max(0, (int)$billing['approvedPaymentId']) : 0;
 
         $gov = is_array($data['governance'] ?? null) ? $data['governance'] : [];
         $rawMode = strtolower(trim((string)($gov['electionMode'] ?? 'agm')));
@@ -1117,5 +1119,53 @@ class TenantConfig {
             '--brand-accent-subtle' => self::adjustHexLuminance($this->accentColor, 0.88),
             '--brand-accent-border' => self::adjustHexLuminance($this->accentColor, 0.45),
         ];
+    }
+
+    /**
+     * Extract a normalized basename if $url references this tenant's /media/<filename> route (#219 H-02).
+     */
+    public static function extractMediaFilename(string $url): ?string {
+        $raw = trim($url);
+        if ($raw === '') {
+            return null;
+        }
+        $path = (string)(parse_url($raw, PHP_URL_PATH) ?? '');
+        if ($path === '') {
+            return null;
+        }
+        if (preg_match('#/media/([a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp|pdf|docx|txt))$#i', $path, $m)) {
+            return strtolower($m[1]);
+        }
+        return null;
+    }
+
+    /**
+     * Return a lookup set of all media filenames currently published in live config.json (#219 H-02).
+     *
+     * @return array<string, bool>
+     */
+    public function getPublishedMediaFilenames(): array {
+        $published = [];
+        foreach ([$this->logoUrl, $this->governingDocumentUrl] as $u) {
+            $fname = self::extractMediaFilename((string)$u);
+            if ($fname !== null) {
+                $published[$fname] = true;
+            }
+        }
+        foreach ($this->positions as $pos) {
+            if (!is_array($pos) || !is_array($pos['candidates'] ?? null)) {
+                continue;
+            }
+            foreach ($pos['candidates'] as $cand) {
+                if (!is_array($cand)) {
+                    continue;
+                }
+                $fname = self::extractMediaFilename((string)($cand['photo'] ?? ''));
+                if ($fname !== null) {
+                    $published[$fname] = true;
+                }
+            }
+        }
+        return $published;
     }
 }

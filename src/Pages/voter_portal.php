@@ -108,9 +108,12 @@ if ($isAuthPost) {
                 if ($isPractice) {
                     $errorMessage = 'Personal voting invitation links are for official ballots only. Use the Practice Ballot code below to rehearse.';
                 } else {
-                    $verified = $engine->verifySignedInviteToken($incomingPostInvite);
+                    // Atomically consume single-use signed invite token on confirmed POST (#218 H-01)
+                    $verified = $engine->consumeSignedInviteToken($incomingPostInvite);
                     if (is_array($verified) && !empty($verified['token_hash'])) {
                         $verifiedHash = (string)$verified['token_hash'];
+                    } else {
+                        $errorMessage = 'This personal voting invitation link has already been used, revoked, or expired. Please enter your personal access code below or contact ' . $tenant->contactLabel . ' for a fresh invitation link.';
                     }
                 }
             } elseif ($incomingPostToken !== '') {
@@ -166,7 +169,7 @@ if ($isAuthPost) {
             $pendingConfirmName = (string)($previewVoter['member_name'] ?? 'Accredited Member');
         } else {
             $tokenInvalid = true;
-            $errorMessage = 'This personal voting invitation link is invalid or has expired. Please enter your personal access code below or contact ' . $tenant->contactLabel . '.';
+            $errorMessage = 'This personal voting invitation link has already been used, revoked, or has expired. Please enter your personal access code below or contact ' . $tenant->contactLabel . '.';
         }
     }
 } elseif ($incomingGetToken !== '') {

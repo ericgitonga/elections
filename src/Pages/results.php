@@ -375,7 +375,7 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if ($tenant->isSandbox()) {
                     throw new ElectionRuleException('Voter email dispatch is locked while this organization is in Unpaid Sandbox mode. Activate the organization to unlock live dispatch.');
                 }
-                $dispatchRows = TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin);
+                $dispatchRows = TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin, false);
                 if (empty($dispatchRows)) {
                     throw new ElectionRuleException('No accredited voter dispatch roster found for this organization.');
                 }
@@ -420,6 +420,12 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                             break;
                         }
                         continue;
+                    }
+                    // Mint a fresh single-use revocable invite strictly for this dispatched voter (#218 H-01)
+                    if (!empty($dr['token_hash'])) {
+                        $inviteBase = rtrim(ee_canonical_base_url(), '/') . ($tenant->baseUrlPath !== '' ? $tenant->baseUrlPath : '');
+                        $freshInvite = $engine->mintSignedInviteToken($vid, (string)$dr['token_hash'], true);
+                        $dr['voting_link'] = $inviteBase . '/?invite=' . rawurlencode($freshInvite);
                     }
                     $res = Mailer::sendInvitation($tenant, $dr);
                     $engine->finalizeDispatchSlot($slotId, $res['status'], $res['transport'], $res['message']);
@@ -1490,7 +1496,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <?php
         $mailMode = Mailer::transportMode($tenant);
         $mailModeLabel = Mailer::transportLabel($mailMode);
-        $dispatchRowsForUi = !$tenant->isSandbox() ? TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin) : [];
+        $dispatchRowsForUi = !$tenant->isSandbox() ? TenantManager::buildDispatchRowsForInstance($tenant, $portalOrigin, false) : [];
         $dispatchById = [];
         foreach ($dispatchRowsForUi as $dr) {
             if (!empty($dr['voter_id'])) {

@@ -329,6 +329,7 @@ try {
             'enable_runoffs' => '1',
             'mod_nominees' => '1',
             'mod_register' => '1',
+            'controller_adult_eligibility' => '1',
             'mod_safeguards' => '1',
             'mod_practice' => '1',
             'voter_csv_text' => "Name,Email,Phone,Group,Eligible\nWanjiku Mwangi,w@kra.org,+254700000101,Homeowner,Y\nOtieno Owuor,o@kra.org,+254700000102,Homeowner,Y",
@@ -423,11 +424,28 @@ try {
         ], $cc);
         assert_ok($noConsentResp['status'] === 400 && str_contains($noConsentResp['body'], 'Data Protection'), '#203: Missing privacy consent checkbox rejected with HTTP 400');
 
-        // Re-extract fresh single-use reg_trap & human proof after the rejected form re-renders
-        $regTrap2 = extract_input($noConsentResp['body'], 'reg_trap');
-        preg_match('/data-human-proof="([0-9a-f]{64})"/', $noConsentResp['body'], $hm2);
-        $regResp = http_req('POST', "{$baseUrl}/setup", [
+        // 5a-1. Missing Data Processing Terms checkbox (reg_dpa_terms) must also be rejected (HTTP 400 — #224 M-02)
+        $regTrap1b = extract_input($noConsentResp['body'], 'reg_trap');
+        preg_match('/data-human-proof="([0-9a-f]{64})"/', $noConsentResp['body'], $hm1b);
+        $noTermsResp = http_req('POST', "{$baseUrl}/setup", [
             'login_csrf_token'    => extract_input($noConsentResp['body'], 'login_csrf_token'),
+            'auth_action'         => 'self_register',
+            'reg_trap'            => $regTrap1b,
+            'reg_human'           => $hm1b[1] ?? $hm[1],
+            'website'             => '',
+            'reg_name'            => 'Wanjiru Kamau',
+            'reg_org'             => 'Karen Golf Society',
+            'reg_email'           => 'wanjiru@karengolf.ke',
+            'reg_password'        => 'KarenPass#2027',
+            'reg_privacy_consent' => '1',
+        ], $cc);
+        assert_ok($noTermsResp['status'] === 400 && str_contains($noTermsResp['body'], 'Data Processing Terms'), '#224: Missing contractual Data Processing Terms checkbox rejected with HTTP 400');
+
+        // Re-extract fresh single-use reg_trap & human proof after the rejected form re-renders
+        $regTrap2 = extract_input($noTermsResp['body'], 'reg_trap');
+        preg_match('/data-human-proof="([0-9a-f]{64})"/', $noTermsResp['body'], $hm2);
+        $regResp = http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'    => extract_input($noTermsResp['body'], 'login_csrf_token'),
             'auth_action'         => 'self_register',
             'reg_trap'            => $regTrap2,
             'reg_human'           => $hm2[1] ?? $hm[1],
@@ -437,6 +455,7 @@ try {
             'reg_email'           => 'wanjiru@karengolf.ke',
             'reg_password'        => 'KarenPass#2027',
             'reg_privacy_consent' => '1',
+            'reg_dpa_terms'       => '1',
         ], $cc);
         assert_ok($regResp['status'] === 200 && str_contains($regResp['body'], 'pending administrator approval'), 'Self-registration enters pending approval state');
 
@@ -649,6 +668,7 @@ try {
             'enable_runoffs' => '1',
             'mod_nominees' => '1',
             'mod_register' => '1',
+            'controller_adult_eligibility' => '1',
             'mod_safeguards' => '1',
             'mod_practice' => '1',
             'voter_csv_text' => "Name,Email,Phone,Group,Eligible\nDaniel Kip,d@ngc.org,+254700201,Member,Y\nLucy Wairimu,l@ngc.org,+254700202,Member,Y",
@@ -1012,6 +1032,7 @@ try {
             'voter_csv_text'         => "C.N.,cnyabz@gmail.com,Y\nA.K.,angelakiriga@gmail.com,Y",
             'mod_nominees'           => '1',
             'mod_register'           => '1',
+            'controller_adult_eligibility' => '1',
             'mod_safeguards'         => '1',
             'mod_practice'           => '1',
             'positions'              => [
@@ -1133,6 +1154,7 @@ try {
             'mod_nominees'           => '1',
             'mod_nominations'        => '1',
             'mod_register'           => '1',
+            'controller_adult_eligibility' => '1',
             'mod_safeguards'         => '1',
             'mod_practice'           => '1',
             'positions'              => [
@@ -1757,6 +1779,7 @@ try {
             'mod_nominees'                  => '1',
             'mod_nominations'               => '1',
             'mod_register'                  => '1',
+            'controller_adult_eligibility'  => '1',
             'mod_safeguards'                => '1',
             'mod_practice'                  => '1',
             'registrar_pin'                 => 'AG10-RO-2027',
@@ -2588,6 +2611,7 @@ try {
                 'mod_nominees'                  => '1',
                 'mod_nominations'               => '1',
                 'mod_register'                  => '1',
+                'controller_adult_eligibility'  => '1',
                 'allow_self_nomination_present' => '1',
                 'mod_guide_present'             => '1',
                 'mod_guide'                     => '1',
@@ -3611,6 +3635,297 @@ try {
             'expected_instance_id' => $instId,
             'confirm_org_name'     => 'Codex HTTP Hardening Org',
         ], $adminC);
+    });
+
+    // 31. Codex-Pair MEDIUM HTTP Regressions (#224 M-02, #225 M-03/M-09/L-03, #226 M-04, #227 M-05, #229 M-07, #231 M-10)
+    http_test('Codex-Pair MEDIUM HTTP Hardening: /privacy zero telemetry + disclosures, DPA s.33 register gate, missing DB 503, nominee outbox & purge inventory', function () use ($baseUrl, $adminPass, $tmpBase) {
+        $adminC = [];
+        $setupGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $loginCsrf = extract_input($setupGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $loginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+
+        $wizardGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $wizCsrf = extract_input($wizardGet['body'], 'csrf_token');
+        $slug = 'codex-med-http-org';
+        $openIso = date('Y-m-d\TH:i', time() + 86400 * 3);
+
+        // #229 M-07: Enabling mod_register WITHOUT controller_adult_eligibility must be rejected
+        $missingDecl = http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $wizCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'org_name'               => 'Codex Med HTTP Org',
+            'tenant_slug'            => $slug,
+            'short_code'             => 'CMH',
+            'election_title'         => 'CMH AGM',
+            'timezone'               => 'Africa/Nairobi',
+            'election_mode'          => 'standalone',
+            'polls_open_at'          => $openIso,
+            'polls_status_override'  => '',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'CMH-PIN-2027',
+            'initial_billing_status' => 'active',
+            'mod_nominations'        => '1',
+            'mod_nominees'           => '1',
+            'mod_register'           => '1',
+            'voter_csv_text'         => "Name,Email,Phone,Group,Eligible\nAlice One,alice@cmh.org,+254700001,Member,Y\nBob Two,bob@cmh.org,+254700002,Member,Y",
+            'positions'              => [[
+                'title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1',
+                'candidates' => [
+                    ['name' => 'Alice One', 'manifesto' => 'Governance'],
+                    ['name' => 'Bob Two', 'manifesto' => 'Transparency'],
+                ],
+            ]],
+        ], $adminC);
+        $afterMissingDecl = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        assert_ok(
+            !is_dir("{$tmpBase}/tenants/{$slug}")
+            && str_contains($afterMissingDecl['body'], 'DPA s.33'),
+            '#229: Public Register creation without DPA s.33 adult-eligibility declaration is rejected'
+        );
+
+        // Re-submit WITH controller_adult_eligibility=1 -> succeeds
+        $wizCsrf2 = extract_input($afterMissingDecl['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'                   => $wizCsrf2,
+            'setup_action'                 => 'instantiate_tenant',
+            'org_name'                     => 'Codex Med HTTP Org',
+            'tenant_slug'                  => $slug,
+            'short_code'                   => 'CMH',
+            'election_title'               => 'CMH AGM',
+            'timezone'                     => 'Africa/Nairobi',
+            'election_mode'                => 'standalone',
+            'polls_open_at'                => $openIso,
+            'polls_status_override'        => '',
+            'quorum_preset'                => 'none',
+            'registrar_pin'                => 'CMH-PIN-2027',
+            'initial_billing_status'       => 'active',
+            'mod_nominations'              => '1',
+            'mod_nominees'                 => '1',
+            'mod_register'                 => '1',
+            'controller_adult_eligibility' => '1',
+            'voter_csv_text'               => "Name,Email,Phone,Group,Eligible\nAlice One,alice@cmh.org,+254700001,Member,Y\nBob Two,bob@cmh.org,+254700002,Member,Y",
+            'positions'                    => [[
+                'title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1',
+                'candidates' => [
+                    ['name' => 'Alice One', 'manifesto' => 'Governance'],
+                    ['name' => 'Bob Two', 'manifesto' => 'Transparency'],
+                ],
+            ]],
+        ], $adminC);
+        $cfgData = json_decode((string)file_get_contents("{$tmpBase}/tenants/{$slug}/config.json"), true);
+        assert_ok(
+            is_array($cfgData)
+            && !empty($cfgData['governance']['controllerAdultEligibilityConfirmed'])
+            && !empty($cfgData['modules']['register']),
+            '#229: Public Register creation succeeds with controllerAdultEligibilityConfirmed=true stored in config.json'
+        );
+
+        // #225 M-03/M-09/L-03: GET /<slug>/privacy logs ZERO page_visits and contains Cookie Inventory + accurate disclosures
+        $dbPath = "{$tmpBase}/tenants/{$slug}/election.sqlite";
+        $tDb = new PDO('sqlite:' . $dbPath);
+        $visitsBefore = (int)$tDb->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
+        $pubC = [];
+        $privResp = http_req('GET', "{$baseUrl}/{$slug}/privacy", [], $pubC);
+        $visitsAfter = (int)$tDb->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
+        assert_ok(
+            $privResp['status'] === 200
+            && $visitsAfter === $visitsBefore
+            && str_contains($privResp['body'], 'Cookies &amp; Session Storage Inventory')
+            && str_contains($privResp['body'], 'PHPSESSID')
+            && str_contains($privResp['body'], 'SameSite=Lax')
+            && str_contains($privResp['body'], 'scheduled poll-closing time')
+            && str_contains($privResp['body'], 'id="data-processing-terms"')
+            && str_contains($privResp['body'], 'php_mail')
+            && str_contains($privResp['body'], 'offline copies'),
+            '#225: /<slug>/privacy logs 0 telemetry visits and displays Cookie Inventory, DPA terms, php_mail, accurate retention, and transfer/offline caveats'
+        );
+
+        // #229 M-07: /<slug>/register enforces controllerAdultEligibilityConfirmed at runtime (returns 404 when false)
+        $regOkResp = http_req('GET', "{$baseUrl}/{$slug}/register", [], $pubC);
+        assert_ok($regOkResp['status'] === 200 && str_contains($regOkResp['body'], 'Alice One'), '#229: /<slug>/register renders when controllerAdultEligibilityConfirmed=true');
+        $cfgFile = "{$tmpBase}/tenants/{$slug}/config.json";
+        $origCfgJson = (string)file_get_contents($cfgFile);
+        $unconfirmedCfg = json_decode($origCfgJson, true);
+        $unconfirmedCfg['governance']['controllerAdultEligibilityConfirmed'] = false;
+        file_put_contents($cfgFile, json_encode($unconfirmedCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        $regBlockedResp = http_req('GET', "{$baseUrl}/{$slug}/register", [], $pubC);
+        file_put_contents($cfgFile, $origCfgJson);
+        assert_ok(
+            $regBlockedResp['status'] === 404 && str_contains($regBlockedResp['body'], 'DPA s.33'),
+            '#229: /<slug>/register returns HTTP 404 when controllerAdultEligibilityConfirmed is false'
+        );
+
+        // #225 L-03 HTTP: Recorded certified_crypto_seal algorithm overrides prospective runtime Ed25519 on /<slug>/privacy
+        $tDb->exec("INSERT OR REPLACE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('certified_crypto_seal', '{\"algorithm\":\"HMAC-SHA256\",\"signature\":\"deadbeef\"}', datetime('now'))");
+        $privRecordedResp = http_req('GET', "{$baseUrl}/{$slug}/privacy", [], $pubC);
+        assert_ok(
+            $privRecordedResp['status'] === 200
+            && str_contains($privRecordedResp['body'], 'recorded HMAC-SHA256 keyed authentication seal'),
+            '#225 L-03: /<slug>/privacy discloses recorded certified_crypto_seal algorithm (HMAC-SHA256) even when host supports Ed25519'
+        );
+        $tDb->exec("DELETE FROM election_settings WHERE setting_key = 'certified_crypto_seal'");
+
+        // #226 M-04 HTTP: both send_nominee_notice AND request_nominee_profile write structured non-PII note (zero '@' in note)
+        $tDb->exec("INSERT INTO nominations (position_id, nominee_voter_id, nominator_voter_id, source, submitted_at) VALUES ('chair', 1, 2, 'online', datetime('now'))");
+        $tDb->exec("INSERT INTO nomination_decisions (position_id, nominee_voter_id, status, consent_confirmed_at, consent_basis, updated_at) VALUES ('chair', 1, 'accepted', datetime('now'), 'committee_verified_acceptance', datetime('now'))");
+        $roC = [];
+        $nomLoginGet = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        $nomLoginCsrf = extract_input($nomLoginGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'login_csrf_token' => $nomLoginCsrf,
+            'pin'              => 'CMH-PIN-2027',
+        ], $roC);
+        $nomDash = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        $nomCsrf = extract_input($nomDash['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nomCsrf,
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'single',
+            'position_id'      => 'chair',
+            'nominee_voter_id' => '1',
+        ], $roC);
+        $nomDash2 = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        $nomCsrf2 = extract_input($nomDash2['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nomCsrf2,
+            'committee_action' => 'request_nominee_profile',
+            'request_scope'    => 'single',
+            'position_id'      => 'chair',
+            'nominee_voter_id' => '1',
+        ], $roC);
+        $logRows = $tDb->query('SELECT email_type, status, note FROM nominee_dispatch_log ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        assert_ok(
+            count($logRows) >= 2
+            && str_starts_with((string)($logRows[0]['note'] ?? ''), 'result=')
+            && !str_contains((string)($logRows[0]['note'] ?? ''), '@')
+            && str_starts_with((string)($logRows[1]['note'] ?? ''), 'result=')
+            && !str_contains((string)($logRows[1]['note'] ?? ''), '@'),
+            '#226: Both send_nominee_notice and request_nominee_profile store structured non-identifying result codes in nominee_dispatch_log.note (zero email leak)'
+        );
+
+        // #231 M-10: Removing election.sqlite causes GET /<slug>/ to return HTTP 503 WITHOUT recreating election.sqlite,
+        // while /<slug>/privacy still returns 200 and does NOT create election.sqlite
+        $tDb = null;
+        $bakPath = $dbPath . '.bak';
+        rename($dbPath, $bakPath);
+        @unlink($dbPath . '-wal');
+        @unlink($dbPath . '-shm');
+        $downResp = http_req('GET', "{$baseUrl}/{$slug}/", [], $pubC);
+        clearstatcache(true, $dbPath);
+        assert_ok(
+            $downResp['status'] === 503
+            && str_contains($downResp['body'], 'Election Store Unavailable')
+            && !is_file($dbPath),
+            '#231: Missing election.sqlite returns HTTP 503 and NEVER auto-creates a blank replacement database'
+        );
+        $privWhileDown = http_req('GET', "{$baseUrl}/{$slug}/privacy", [], $pubC);
+        clearstatcache(true, $dbPath);
+        assert_ok(
+            $privWhileDown['status'] === 200 && !is_file($dbPath),
+            '#231/#225: /<slug>/privacy stays readable when DB is missing and does not create election.sqlite'
+        );
+
+        // Explicit CLI provisioner rejects empty, object-typed, bad-hash, and invalid-eligibility seed_voters.json without leaving a partial DB file
+        $seedFile = "{$tmpBase}/tenants/{$slug}/seed_voters.json";
+        $origSeed = (string)file_get_contents($seedFile);
+        $initCmd = sprintf(
+            'EE_TENANTS_DIR=%s EE_DATA_DIR=%s php %s %s 2>&1',
+            escapeshellarg($tmpBase . '/tenants'),
+            escapeshellarg($tmpBase . '/data'),
+            escapeshellarg(realpath(__DIR__ . '/../scripts/init_tenant_db.php')),
+            escapeshellarg($slug)
+        );
+        $malformedSeeds = [
+            '[]',
+            '{"token_hash":"' . str_repeat('a', 64) . '","member_name":"Obj"}',
+            '{"0":{"token_hash":"' . str_repeat('a', 64) . '","member_name":"Numeric Key Obj"}}',
+            '[{"token_hash":"not-hex","member_name":"Bad Hash"}]',
+            '[{"token_hash":"' . str_repeat('a', 64) . '","member_name":"Bad Elig","voting_eligible":"maybe"}]',
+            '[{"token_hash":"' . str_repeat('a', 64) . '","member_name":"Bad Email","email":"not-an-email"}]',
+        ];
+        foreach ($malformedSeeds as $msIdx => $badJson) {
+            file_put_contents($seedFile, $badJson);
+            $badInitOut = [];
+            $badInitCode = 0;
+            exec($initCmd, $badInitOut, $badInitCode);
+            clearstatcache(true, $dbPath);
+            assert_ok(
+                $badInitCode !== 0 && !is_file($dbPath),
+                "#231: CLI init_tenant_db.php rejects malformed seed_voters.json case {$msIdx} and leaves no partial election.sqlite"
+            );
+        }
+        file_put_contents($seedFile, $origSeed);
+
+        // Explicit CLI provisioner scripts/init_tenant_db.php initializes a missing DB atomically when seed is valid
+        $initOut = [];
+        $initCode = 0;
+        exec($initCmd, $initOut, $initCode);
+        clearstatcache(true, $dbPath);
+        assert_ok(
+            $initCode === 0 && is_file($dbPath) && str_contains(implode("\n", $initOut), '2 seeded voters'),
+            '#231: Explicit CLI scripts/init_tenant_db.php atomically provisions missing election.sqlite cleanly'
+        );
+        @unlink($bakPath);
+
+        // #227 M-05: Purging tenant on /admin deletes unapproved payment receipts and surfaces copy-custody inventory
+        $proofsDir = "{$tmpBase}/data/payment_proofs";
+        if (!is_dir($proofsDir)) {
+            mkdir($proofsDir, 0750, true);
+        }
+        $pendFile = 'cmh_http_unapproved.pdf';
+        file_put_contents("{$proofsDir}/{$pendFile}", "%PDF-1.4\n%%EOF\n");
+        $platDb = new PDO('sqlite:' . "{$tmpBase}/data/platform.sqlite");
+        $admPage = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $instId = extract_purge_instance_id($admPage['body'], $slug);
+        $platDb->prepare("
+            INSERT INTO payment_submissions (tenant_slug, tenant_instance_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, receipt_filename, status, submitted_at)
+            VALUES (:slug, :inst, 'admin@cmh.org', 'M-Pesa', 'MPESA-HTTP-227', '15000', 'CMH', :rf, 'pending', :at)
+        ")->execute([':slug' => $slug, ':inst' => $instId, ':rf' => $pendFile, ':at' => date('Y-m-d H:i:s')]);
+        $admCsrf = extract_input($admPage['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrf,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $slug,
+            'expected_instance_id' => $instId,
+            'confirm_org_name'     => 'Codex Med HTTP Org',
+        ], $adminC);
+        $admAfterPurge = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        clearstatcache(true, "{$proofsDir}/{$pendFile}");
+        assert_ok(
+            !is_file("{$proofsDir}/{$pendFile}")
+            && str_contains($admAfterPurge['body'], '1 unapproved receipt file(s) deleted')
+            && str_contains($admAfterPurge['body'], 'minimized')
+            && str_contains($admAfterPurge['body'], 'offline custody'),
+            '#227: /admin purge deletes unapproved receipt file, minimizes unapproved metadata, and displays copy-custody completion inventory'
+        );
+
+        // #227 M-05 durable retry: orphaned receipt on an already-purged tenant is surfaced on /admin and cleaned via retry_receipt_cleanup
+        $orphanFile = 'cmh_http_orphan_retry.pdf';
+        file_put_contents("{$proofsDir}/{$orphanFile}", "%PDF-1.4\n%%EOF\n");
+        $platDb->prepare("
+            INSERT INTO payment_submissions (tenant_slug, tenant_instance_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, receipt_filename, status, submitted_at)
+            VALUES (:slug, 'purged-inst', '[redacted]', 'M-Pesa', '[redacted]', '15000', '[redacted]', :rf, 'superseded', :at)
+        ")->execute([':slug' => $slug, ':rf' => $orphanFile, ':at' => date('Y-m-d H:i:s')]);
+        $admWithOrphan = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(
+            str_contains($admWithOrphan['body'], 'retry_receipt_cleanup') && str_contains($admWithOrphan['body'], 'Orphaned Receipt'),
+            '#227: /admin surfaces Retry Cleanup button for orphaned receipts on already-purged tenants'
+        );
+        $admCsrfOrphan = extract_input($admWithOrphan['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $admCsrfOrphan,
+            'admin_action' => 'retry_receipt_cleanup',
+        ], $adminC);
+        $admAfterRetry = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        clearstatcache(true, "{$proofsDir}/{$orphanFile}");
+        assert_ok(
+            !is_file("{$proofsDir}/{$orphanFile}") && str_contains($admAfterRetry['body'], 'Orphaned payment receipt cleanup complete'),
+            '#227: /admin retry_receipt_cleanup deletes orphaned receipt after tenant directory is gone'
+        );
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

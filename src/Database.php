@@ -8,8 +8,8 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
-    private const TENANT_SCHEMA_VERSION = 6;
-    private const PLATFORM_SCHEMA_VERSION = 4;
+    private const TENANT_SCHEMA_VERSION = 7;
+    private const PLATFORM_SCHEMA_VERSION = 5;
 
     /** @var array<string, PDO> */
     private static array $instances = [];
@@ -41,16 +41,36 @@ class Database {
         if (!isset(self::$instances[$key])) {
             $pdo = self::createTenantConnection($tenant, $allowProvision);
             self::initTenantSchema($pdo);
-            self::autoSeedTenant($pdo, $tenant);
+            // Only seed voter rosters during explicit provisioning or bundled Demo bootstrap (#231 M-10)
+            if ($tenant->isDemo || $allowProvision) {
+                self::autoSeedTenant($pdo, $tenant);
+            }
             self::$instances[$key] = $pdo;
         }
         return self::$instances[$key];
     }
 
     /**
-     * Open an existing tenant database in strict read-only inspection mode (#221 H-04).
-     * Never creates a missing database file, never runs schema migrations, and never auto-seeds voters.
-     * Returns null when the tenant database file does not exist.
+     * Validate that an existing SQLite database file is present, readable, non-empty, and starts with
+     * the SQLite 3 magic header before opening it in no-create mode (#231 M-10).
+     */
+    private static function isValidExistingSqliteFile(string $path): bool {
+        clearstatcache(true, $path);
+        if (!is_file($path) || !is_readable($path)) {
+            return false;
+        }
+        $sz = filesize($path);
+        if ($sz === false || $sz < 100) {
+            return false;
+        }
+        $hdr = @file_get_contents($path, false, null, 0, 16);
+        return $hdr === "SQLite format 3\0";
+    }
+
+    /**
+     * Open an existing tenant database in strict read-only inspection mode (#221 H-04, #231 M-10).
+     * Uses SQLite URI mode=ro (genuine C-library read-only + no-create), never runs schema migrations,
+     * and never auto-seeds voters. Returns null when the tenant database file is missing, empty, or invalid.
      */
     public static function openTenantReadOnly(TenantConfig $tenant): ?PDO {
         if ($tenant->dbType === 'mysql') {
@@ -71,10 +91,10 @@ class Database {
             return $pdo;
         }
 
-        if (!is_file($tenant->sqlitePath) || !is_readable($tenant->sqlitePath)) {
+        if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
             return null;
         }
-        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+        $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=ro');
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
         $pdo->exec('PRAGMA busy_timeout = 5000;');
@@ -83,9 +103,9 @@ class Database {
     }
 
     /**
-     * Open an existing tenant database for maintenance operations (e.g., post-election PII retention) (#221 H-04).
-     * Strictly requires the database file to already exist — never creates a replacement database, never runs
-     * schema migrations, and never auto-seeds voters. Returns null if the database file is missing/unreadable.
+     * Open an existing tenant database for maintenance operations (e.g., post-election PII retention) (#221 H-04, #231 M-10).
+     * Uses SQLite URI mode=rw (strictly existing-file-only, no-create), verifies initialized schema (`voters`),
+     * never runs schema migrations, and never auto-seeds voters. Returns null if missing/unreadable/invalid.
      */
     public static function openTenantExistingForMaintenance(TenantConfig $tenant): ?PDO {
         if ($tenant->dbType === 'mysql') {
@@ -105,11 +125,15 @@ class Database {
             );
         }
 
-        if (!is_file($tenant->sqlitePath) || !is_readable($tenant->sqlitePath)) {
+        if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
             return null;
         }
-        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+        $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=rw');
         self::configureSqliteConnection($pdo, true);
+        $hasVoters = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voters' LIMIT 1")->fetchColumn();
+        if ($hasVoters === false) {
+            return null;
+        }
         return $pdo;
     }
 
@@ -149,7 +173,9 @@ class Database {
                     approved_at DATETIME NULL,
                     session_version INTEGER NOT NULL DEFAULT 1,
                     policy_version TEXT NOT NULL DEFAULT '',
-                    consent_accepted_at DATETIME NULL
+                    consent_accepted_at DATETIME NULL,
+                    dpa_terms_version TEXT NOT NULL DEFAULT '',
+                    dpa_terms_accepted_at DATETIME NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_platform_users_status ON platform_users(status);
 
@@ -183,6 +209,8 @@ class Database {
                     !in_array('session_version', $userCols, true)
                     || !in_array('policy_version', $userCols, true)
                     || !in_array('consent_accepted_at', $userCols, true)
+                    || !in_array('dpa_terms_version', $userCols, true)
+                    || !in_array('dpa_terms_accepted_at', $userCols, true)
                     || !in_array('tenant_instance_id', $payCols, true)
                     || !in_array('activation_phase', $payCols, true)
                     || !in_array('activation_started_at', $payCols, true)
@@ -198,6 +226,12 @@ class Database {
                         }
                         if (!in_array('consent_accepted_at', $userColsLocked, true)) {
                             $pdo->exec('ALTER TABLE platform_users ADD COLUMN consent_accepted_at DATETIME NULL');
+                        }
+                        if (!in_array('dpa_terms_version', $userColsLocked, true)) {
+                            $pdo->exec("ALTER TABLE platform_users ADD COLUMN dpa_terms_version TEXT NOT NULL DEFAULT ''");
+                        }
+                        if (!in_array('dpa_terms_accepted_at', $userColsLocked, true)) {
+                            $pdo->exec('ALTER TABLE platform_users ADD COLUMN dpa_terms_accepted_at DATETIME NULL');
                         }
                         $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                         if (!in_array('tenant_instance_id', $payColsLocked, true)) {
@@ -256,7 +290,8 @@ class Database {
                     mkdir($dir, 0755, true);
                 }
             } else {
-                // Never recreate a purged tenant directory or open a replaced instance's SQLite file
+                // Never recreate a purged tenant directory, open a replaced instance's SQLite file,
+                // or silently create a blank replacement database when election.sqlite is missing (#231 M-10)
                 $cfgFile = $tenant->tenantDir . '/config.json';
                 if (!is_dir($tenant->tenantDir) || !is_file($cfgFile) || !is_dir($dir)) {
                     throw new RuntimeException('Election portal does not exist or has been purged.');
@@ -268,6 +303,21 @@ class Database {
                         throw new RuntimeException('Election portal instance has changed.');
                     }
                 }
+                clearstatcache(true, $tenant->sqlitePath);
+                if (!is_file($tenant->sqlitePath)) {
+                    throw new RuntimeException('Authoritative election database file is missing. Portal is unavailable until restored and verified.');
+                }
+                if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
+                    throw new RuntimeException('Authoritative election database file is empty or corrupted. Portal is unavailable until restored and verified.');
+                }
+                // Open strictly with SQLite mode=rw (no-create at C-library level) so normal requests can NEVER create a replacement DB (#231 M-10)
+                $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=rw');
+                self::configureSqliteConnection($pdo, true);
+                $hasVoters = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voters' LIMIT 1")->fetchColumn();
+                if ($hasVoters === false) {
+                    throw new RuntimeException('Authoritative election database is uninitialized. Portal is unavailable until provisioned and verified.');
+                }
+                return $pdo;
             }
             $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
             self::configureSqliteConnection($pdo, true);
@@ -450,11 +500,27 @@ class Database {
                     writeup_text TEXT DEFAULT '',
                     notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
+                    consent_confirmed_at DATETIME NULL,
+                    consent_basis TEXT NOT NULL DEFAULT '',
                     updated_at DATETIME NOT NULL,
                     UNIQUE(position_id, nominee_voter_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_nom_decisions_pos_status ON nomination_decisions(position_id, status);
+
+                CREATE TABLE IF NOT EXISTS nominee_dispatch_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    nominee_voter_id INTEGER NOT NULL,
+                    email_type TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'sending',
+                    transport TEXT NOT NULL DEFAULT '',
+                    dispatched_at DATETIME NOT NULL,
+                    note TEXT DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_nom_dispatch_lookup ON nominee_dispatch_log(position_id, nominee_voter_id, email_type, id);
 
                 CREATE TABLE IF NOT EXISTS voter_invites (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -595,14 +661,20 @@ class Database {
             $pdo->exec('INSERT OR IGNORE INTO ballots (ballot_id, cast_date) SELECT ballot_id, MIN(cast_date) FROM votes GROUP BY ballot_id');
             $pdo->exec('INSERT OR IGNORE INTO runoff_ballots (round_id, ballot_id, cast_date) SELECT round_id, ballot_id, MIN(cast_date) FROM runoff_votes GROUP BY round_id, ballot_id');
 
-            // Safe migration: add notified_at column to nomination_decisions for RO nomination notice tracking
+            // Safe migration: add notified_at, consent_confirmed_at, and consent_basis to nomination_decisions (#216, #224 M-02)
             $nomDecCols = array_column($pdo->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-            if (!in_array('notified_at', $nomDecCols, true)) {
+            if (!in_array('notified_at', $nomDecCols, true) || !in_array('consent_confirmed_at', $nomDecCols, true) || !in_array('consent_basis', $nomDecCols, true)) {
                 $pdo->exec('BEGIN IMMEDIATE');
                 try {
                     $ndColsLocked = array_column($pdo->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                     if (!in_array('notified_at', $ndColsLocked, true)) {
                         $pdo->exec('ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL');
+                    }
+                    if (!in_array('consent_confirmed_at', $ndColsLocked, true)) {
+                        $pdo->exec('ALTER TABLE nomination_decisions ADD COLUMN consent_confirmed_at DATETIME NULL');
+                    }
+                    if (!in_array('consent_basis', $ndColsLocked, true)) {
+                        $pdo->exec("ALTER TABLE nomination_decisions ADD COLUMN consent_basis TEXT NOT NULL DEFAULT ''");
                     }
                     $pdo->exec('COMMIT');
                 } catch (\Throwable $ndMigErr) {
@@ -755,9 +827,24 @@ class Database {
                     writeup_text TEXT NULL,
                     notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
+                    consent_confirmed_at DATETIME NULL,
+                    consent_basis VARCHAR(64) NOT NULL DEFAULT '',
                     updated_at DATETIME NOT NULL,
                     UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
                     INDEX idx_nom_decisions_pos_status (position_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS nominee_dispatch_log (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    email_type VARCHAR(32) NOT NULL,
+                    recipient_email VARCHAR(160) NOT NULL,
+                    status VARCHAR(32) NOT NULL DEFAULT 'sending',
+                    transport VARCHAR(40) NOT NULL DEFAULT '',
+                    dispatched_at DATETIME NOT NULL,
+                    note VARCHAR(240) DEFAULT '',
+                    INDEX idx_nom_dispatch_lookup (position_id, nominee_voter_id, email_type, id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
                 CREATE TABLE IF NOT EXISTS voter_invites (
@@ -771,6 +858,24 @@ class Database {
                     INDEX idx_voter_invites_voter (voter_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             ");
+
+            // Idempotent MySQL column migrations for existing pre-v7 nomination_decisions tables (#224 M-02)
+            $mysqlNdCols = array_column($pdo->query('SHOW COLUMNS FROM nomination_decisions')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+            foreach ([
+                'notified_at'          => 'ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL AFTER writeup_text',
+                'consent_confirmed_at' => 'ALTER TABLE nomination_decisions ADD COLUMN consent_confirmed_at DATETIME NULL AFTER request_sent_at',
+                'consent_basis'        => "ALTER TABLE nomination_decisions ADD COLUMN consent_basis VARCHAR(64) NOT NULL DEFAULT '' AFTER consent_confirmed_at",
+            ] as $colName => $alterSql) {
+                if (!in_array($colName, $mysqlNdCols, true)) {
+                    try {
+                        $pdo->exec($alterSql);
+                    } catch (\Throwable $mysqlMigErr) {
+                        if (stripos($mysqlMigErr->getMessage(), 'Duplicate column') === false) {
+                            throw $mysqlMigErr;
+                        }
+                    }
+                }
+            }
 
             $seedClosedStmt = $pdo->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
             $seedClosedStmt->execute([':at' => date('Y-m-d H:i:s')]);

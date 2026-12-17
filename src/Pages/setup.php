@@ -142,32 +142,45 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !ee_session_get('__platform
         }
     } elseif ($authAction === 'self_register') {
         $activeAuthTab = 'register';
-        $enforceDelay = !defined('EE_TESTING') && ee_cfg('EE_SKIP_REG_DELAY') !== '1';
-        $spamReason = PlatformAuth::verifyRegistrationAntiSpam($_POST, $clientIp, $enforceDelay);
-        if ($spamReason === 'spam_honeypot') {
+        // Never allow EE_SKIP_REG_DELAY in production; permit delay skip strictly under local test harnesses (#223 M-01)
+        $isLocalTestHarness = defined('EE_TESTING') || (EE_APP_ENV === 'development' && php_sapi_name() === 'cli-server');
+        $enforceDelay = !($isLocalTestHarness && (defined('EE_TESTING') || ee_cfg('EE_SKIP_REG_DELAY') === '1'));
+        if (trim((string)($_POST['website'] ?? '')) !== '') {
             // Silently drop honeypot bots with generic confirmation
             $authSuccess = 'Registration request received. Once reviewed and approved by the administrator, you will be able to sign in.';
-        } elseif ($spamReason !== null) {
-            http_response_code(400);
-            $authError = $spamReason;
         } elseif (($_POST['reg_privacy_consent'] ?? '') !== '1') {
             http_response_code(400);
-            $authError = 'You must acknowledge the Data Protection & Privacy Notice and Data Processing terms before creating an organizer account.';
+            $authError = 'You must acknowledge the Data Protection & Privacy Notice (Kenya DPA 2019 s.29) before creating an organizer account.';
+        } elseif (($_POST['reg_dpa_terms'] ?? '') !== '1') {
+            http_response_code(400);
+            $authError = 'You must accept the contractual Data Processing Terms (Kenya DPA 2019 s.30(1)(b)(i) & s.42) on behalf of your organization before creating an organizer account.';
         } else {
-            try {
-                PlatformAuth::createUser(
-                    (string)($_POST['reg_email'] ?? ''),
-                    (string)($_POST['reg_name'] ?? ''),
-                    (string)($_POST['reg_org'] ?? ''),
-                    (string)($_POST['reg_password'] ?? ''),
-                    'self',
-                    false,
-                    PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION,
-                    date('Y-m-d H:i:s')
-                );
-                $authSuccess = 'Account request submitted! Your account is now pending administrator approval. Once approved, sign in under Organizer Sign-In to configure your sandbox election.';
-            } catch (\Throwable $e) {
-                $authError = $e->getMessage();
+            $spamReason = PlatformAuth::verifyRegistrationAntiSpam($_POST, $clientIp, $enforceDelay);
+            if ($spamReason === 'spam_honeypot' || stripos((string)$spamReason, 'too many') !== false) {
+                // Silently drop honeypot & quota-exceeded bursts with identical generic confirmation
+                $authSuccess = 'Registration request received. Once reviewed and approved by the administrator, you will be able to sign in.';
+            } elseif ($spamReason !== null) {
+                http_response_code(400);
+                $authError = $spamReason;
+            } else {
+                try {
+                    $acceptTs = date('Y-m-d H:i:s');
+                    PlatformAuth::createUser(
+                        (string)($_POST['reg_email'] ?? ''),
+                        (string)($_POST['reg_name'] ?? ''),
+                        (string)($_POST['reg_org'] ?? ''),
+                        (string)($_POST['reg_password'] ?? ''),
+                        'self',
+                        false,
+                        PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION,
+                        $acceptTs,
+                        PlatformAuth::CURRENT_DPA_TERMS_VERSION,
+                        $acceptTs
+                    );
+                    $authSuccess = 'Account request submitted! Your account is now pending administrator approval. Once approved, sign in under Organizer Sign-In to configure your sandbox election.';
+                } catch (\Throwable $e) {
+                    $authError = $e->getMessage();
+                }
             }
         }
     }
@@ -319,7 +332,8 @@ $captureSetupWizardDraft = static function (array $post, array $files, string $a
         'enable_runoffs'           => !empty($post['enable_runoffs']),
         'mod_nominees'             => !empty($post['mod_nominees']),
         'mod_nominations'          => !empty($post['mod_nominations']),
-        'mod_register'             => !empty($post['mod_register']),
+        'mod_register'                 => !empty($post['mod_register']),
+        'controller_adult_eligibility' => !empty($post['controller_adult_eligibility']),
         'allow_self_nomination'    => !array_key_exists('allow_self_nomination_present', $post) || !empty($post['allow_self_nomination']),
         'mod_guide'                => !array_key_exists('mod_guide_present', $post) || !empty($post['mod_guide']),
         'mod_safeguards'           => !empty($post['mod_safeguards']),
@@ -509,14 +523,37 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if ($typedConfirm === '' || !hash_equals(trim($liveTenant->orgName), $typedConfirm)) {
                     throw new \RuntimeException('Purge cancelled: You must type the exact organization name to confirm permanent purge.');
                 }
-                if (!TenantManager::purgeTenant($slug, $expectedInstanceId)) {
+                $purgeSummary = TenantManager::purgeTenantWithSummary($slug, $expectedInstanceId);
+                if (empty($purgeSummary['purged'])) {
                     throw new \RuntimeException("Tenant '{$slug}' could not be found, has changed, or could not be purged.");
                 }
                 $cachedCreated = ee_session_get('__platform__', 'last_created_tenant', null);
                 if (is_array($cachedCreated) && strtolower((string)($cachedCreated['slug'] ?? '')) === $slug) {
                     ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
                 }
-                ee_session_set('__platform__', 'setup_flash_ok', "Organization '{$slug}' and all of its election records have been permanently purged.");
+                $inventoryParts = [
+                    "Organization '{$slug}' and its portal store (SQLite database, config, seed file, uploaded media) have been permanently purged.",
+                ];
+                if ($purgeSummary['retired_pending_count'] > 0 || $purgeSummary['receipts_removed'] > 0 || ($purgeSummary['unapproved_minimized_count'] ?? 0) > 0) {
+                    $inventoryParts[] = sprintf(
+                        'Payment cleanup: %d pending submission(s) retired, %d unapproved submission(s) minimized, %d unapproved receipt file(s) deleted.',
+                        (int)$purgeSummary['retired_pending_count'],
+                        (int)($purgeSummary['unapproved_minimized_count'] ?? 0),
+                        (int)$purgeSummary['receipts_removed']
+                    );
+                }
+                if (!empty($purgeSummary['receipts_failed'])) {
+                    $inventoryParts[] = 'Warning: manual cleanup required for unremoved receipt file(s): ' . implode(', ', $purgeSummary['receipts_failed']) . '.';
+                }
+                if ($purgeSummary['approved_retained_count'] > 0) {
+                    $inventoryParts[] = sprintf(
+                        'Statutory retention: %d approved payment record(s) (%d receipt file(s)) retained in platform billing ledger under 7-year tax rules.',
+                        (int)$purgeSummary['approved_retained_count'],
+                        (int)$purgeSummary['approved_receipts_retained']
+                    );
+                }
+                $inventoryParts[] = (string)$purgeSummary['offline_custody_note'];
+                ee_session_set('__platform__', 'setup_flash_ok', implode(' ', $inventoryParts));
             } elseif ($act === 'adjust_deadline') {
                 $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
                 $newDeadline = trim((string)($_POST['edit_deadline_at'] ?? ''));
@@ -936,6 +973,10 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 if ($voterCsv === '') {
                     throw new \InvalidArgumentException('Please upload or paste at least one accredited voter row in Step 2.');
                 }
+                $adultEligibilityConfirmed = !empty($_POST['controller_adult_eligibility']);
+                if (!empty($_POST['mod_register']) && !$adultEligibilityConfirmed) {
+                    throw new \InvalidArgumentException('Enabling the Public Register requires confirming the Data Controller adult-eligibility / Kenya DPA s.33 guardian-consent declaration in Step 2.');
+                }
 
                 $configPayload = [
                     'tenantId'     => $slug,
@@ -983,8 +1024,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                         'allowEarlyVoting'    => !empty($_POST['allow_early_voting']),
                         'enableRunoffs'       => !empty($_POST['enable_runoffs']),
                         'allowSelfNomination' => $allowSelfNomIn,
-                        'publicReportMode'    => $publicReportModeIn,
-                        'maxProxiesPerHolder' => $maxProxiesIn,
+                        'publicReportMode'                    => $publicReportModeIn,
+                        'maxProxiesPerHolder'                 => $maxProxiesIn,
+                        'controllerAdultEligibilityConfirmed' => $adultEligibilityConfirmed,
                     ],
                     'modules' => [
                         'nominees'    => !empty($_POST['mod_nominees']),
@@ -1227,7 +1269,13 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                 <div class="form-field" style="margin-top:0.4rem;">
                     <label style="display:flex;align-items:flex-start;gap:0.5rem;font-weight:500;font-size:0.84rem;line-height:1.45;cursor:pointer;">
                         <input id="reg-privacy-consent" name="reg_privacy_consent" type="checkbox" value="1" required style="margin-top:0.2rem;flex:0 0 auto;">
-                        <span>I confirm I have read the <a href="/privacy" target="_blank" rel="noopener">Data Protection &amp; Privacy Notice</a> (Kenya DPA 2019 s.29) and accept the platform Data Processing terms on behalf of my organization. *</span>
+                        <span>I confirm I have read the <a href="/privacy" target="_blank" rel="noopener">Data Protection &amp; Privacy Notice</a> (Kenya DPA 2019 s.29) explaining how organizer account and election data are processed. *</span>
+                    </label>
+                </div>
+                <div class="form-field" style="margin-top:0.35rem;">
+                    <label style="display:flex;align-items:flex-start;gap:0.5rem;font-weight:500;font-size:0.84rem;line-height:1.45;cursor:pointer;">
+                        <input id="reg-dpa-terms" name="reg_dpa_terms" type="checkbox" value="1" required style="margin-top:0.2rem;flex:0 0 auto;">
+                        <span>I accept the <a href="/privacy#data-processing-terms" target="_blank" rel="noopener">Platform Data Processing Terms</a> (<?= htmlspecialchars(PlatformAuth::CURRENT_DPA_TERMS_VERSION) ?>, Kenya DPA 2019 s.30(1)(b)(i) &amp; s.42) on behalf of my organization as Data Controller. *</span>
                     </label>
                 </div>
                 <button type="submit" class="btn btn-primary" style="width:100%;">Submit Account Request &rarr;</button>
@@ -1285,6 +1333,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
         $draftModNominees = $dBool('mod_nominees', true);
         $draftModNominations = $dBool('mod_nominations', true);
         $draftModRegister = $dBool('mod_register', false);
+        $draftAdultEligibility = $dBool('controller_adult_eligibility', false);
         $draftAllowSelfNom = $dBool('allow_self_nomination', true);
         $draftModGuide = $dBool('mod_guide', true);
         $draftModSafeguards = $dBool('mod_safeguards', true);
@@ -1548,7 +1597,7 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
             </div>
 
             <!-- STEP 2 -->
-            <div class="wizard-panel" data-panel="2">
+            <div class="wizard-panel" data-panel="2" data-testid="setup-step-2-panel">
                 <div id="election-mode-step2-note" class="alert" style="background:var(--brand-accent-subtle);border:1px solid var(--brand-accent-border);color:var(--brand-primary-dark);margin-bottom:1rem;font-size:0.86rem;">
                     <strong>AGM Mode Active:</strong> Live meeting attendance (Present, Proxy, Apology), automatic voter check-in, and deliberative quorum gating will be enabled for this instance.
                 </div>
@@ -1654,6 +1703,12 @@ $defaultOpenInput = date('Y-m-d\TH:i', time() + 3600);
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_guide" value="1"<?= $draftModGuide ? ' checked' : '' ?>> Voter Guide Hub</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_safeguards" value="1"<?= $draftModSafeguards ? ' checked' : '' ?>> Safeguards Guide</label>
                         <label style="display:inline-flex;align-items:center;gap:0.3rem;font-weight:500;"><input type="checkbox" name="mod_practice" value="1"<?= $draftModPractice ? ' checked' : '' ?>> Practice Sandbox</label>
+                    </div>
+                    <div style="margin-top:0.55rem;padding:0.65rem 0.8rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-sm, 6px);">
+                        <label style="display:flex;align-items:flex-start;gap:0.5rem;font-weight:500;font-size:0.82rem;line-height:1.45;cursor:pointer;margin:0;">
+                            <input id="controller-adult-eligibility" type="checkbox" name="controller_adult_eligibility" value="1"<?= $draftAdultEligibility ? ' checked' : '' ?> style="margin-top:0.18rem;flex:0 0 auto;">
+                            <span><strong>Data Controller Eligibility Declaration (Kenya DPA s.33):</strong> I confirm that our organization&rsquo;s electoral roll and any published member register or candidate profiles contain adult members (18+), or that verifiable parental/guardian consent has been obtained where any minor participates. <em>(Required when Public Register is enabled.)</em></span>
+                        </label>
                     </div>
                 </div>
 

@@ -896,7 +896,9 @@ def main() -> int:
             dp_page.select_option("#quorum-preset", "1/2")
             dp_page.select_option("#polls-status-override", "open")
             dp_page.fill("#edit-deadline-note", "Freeze 48h prior")
-            dp_page.check("input[name='mod_register']")
+            step2_panel = dp_page.get_by_test_id("setup-step-2-panel")
+            step2_panel.locator("input[name='mod_register']").check()
+            step2_panel.locator("input[name='controller_adult_eligibility']").check()
             dp_page.uncheck("input[name='enable_runoffs']")
             dp_page.fill("#guide-nominations-window", "June 1 - June 15, 2027")
             dp_page.fill("#guide-support-contact", "board@merucoffee.org")
@@ -953,7 +955,9 @@ def main() -> int:
             assert dp_page.input_value("#quorum-preset") == "1/2"
             assert dp_page.input_value("#polls-status-override") == "open"
             assert dp_page.input_value("#edit-deadline-note") == "Freeze 48h prior"
-            assert dp_page.is_checked("input[name='mod_register']")
+            step2_panel_after = dp_page.get_by_test_id("setup-step-2-panel")
+            assert step2_panel_after.locator("input[name='mod_register']").is_checked()
+            assert step2_panel_after.locator("input[name='controller_adult_eligibility']").is_checked()
             assert not dp_page.is_checked("input[name='enable_runoffs']")
             assert dp_page.input_value("#guide-nominations-window") == "June 1 - June 15, 2027"
             assert dp_page.input_value("#guide-support-contact") == "board@merucoffee.org"

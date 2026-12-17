@@ -193,7 +193,11 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 $posId = trim((string)($_POST['position_id'] ?? ''));
                 $nomId = (int)($_POST['nominee_voter_id'] ?? 0);
                 $status = trim((string)($_POST['decision_status'] ?? 'pending'));
-                $summary = $nomEngine->setNomineeDecision($posId, $nomId, $status);
+                $consentBasis = trim((string)($_POST['consent_basis'] ?? ''));
+                if ($status === 'accepted' && $consentBasis === '') {
+                    $consentBasis = 'committee_verified_acceptance';
+                }
+                $summary = $nomEngine->setNomineeDecision($posId, $nomId, $status, $consentBasis);
                 $msg = $status === 'accepted'
                     ? 'Nominee marked Accepted.'
                     : ($status === 'declined' ? 'Nominee marked Declined.' : 'Nominee decision reset to Pending.');
@@ -285,8 +289,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $posId = (string)$item['position_id'];
                     $nomVoterId = (int)$nom['nominee_voter_id'];
 
-                    // Revalidate tenant instance, mutability, and live nominee status right before each send
-                    $revalidateNoticeFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
+                    // Revalidate tenant instance, mutability, live nominee status, AND atomically claim
+                    // a send-before-dispatch slot in nominee_dispatch_log (#226 M-04) so concurrent RO clicks cannot double-send.
+                    $claimNoticeFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
                         $curTenant = $activeTenant;
                         $curNom = $activeNom;
                         if (!$activeTenant->isDemo) {
@@ -320,10 +325,24 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                                 if ($scope !== 'single' && $ln['notified_at'] !== '') {
                                     return null;
                                 }
+                                $skipReason = null;
+                                $slotId = $curNom->claimNomineeDispatchSlot(
+                                    $posId,
+                                    $nomVoterId,
+                                    'notice',
+                                    (string)($ln['email'] ?? ''),
+                                    '',
+                                    $scope !== 'single',
+                                    $skipReason
+                                );
+                                if ($slotId === null) {
+                                    return null;
+                                }
                                 return [
                                     'tenant'         => $curTenant,
                                     'position_title' => (string)$pb['position_title'],
                                     'nom'            => $ln,
+                                    'slot_id'        => $slotId,
                                 ];
                             }
                         }
@@ -331,35 +350,65 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     };
 
                     $liveTarget = $activeTenant->isDemo
-                        ? $revalidateNoticeFn()
-                        : \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $revalidateNoticeFn);
+                        ? $claimNoticeFn()
+                        : \ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $claimNoticeFn);
                     if ($liveTarget === null) {
                         $skipped++;
                         continue;
                     }
 
-                    $res = Mailer::sendNomineeNotification(
-                        $liveTarget['tenant'],
-                        array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
-                    );
-                    $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
-                    if ($res['ok']) {
-                        $markNotifiedFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId): bool {
-                            if (!$activeTenant->isDemo) {
-                                if (!is_file($activeTenant->tenantDir . '/config.json')) {
-                                    return false;
-                                }
-                                $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
-                                if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
-                                    return false;
-                                }
-                                return (new NominationEngine($fresh))->recordNomineeNotifiedAfterDispatch($posId, $nomVoterId);
+                    $slotId = (int)$liveTarget['slot_id'];
+                    try {
+                        $res = Mailer::sendNomineeNotification(
+                            $liveTarget['tenant'],
+                            array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
+                        );
+                    } catch (\Throwable $mailErr) {
+                        // Thrown transport errors leave delivery uncertain (remote relay may have accepted before socket drop)
+                        $res = [
+                            'ok'        => false,
+                            'status'    => 'unknown_delivery',
+                            'transport' => '',
+                            'message'   => 'Mail transport interrupted; verify delivery before manually resending.',
+                            'preview'   => null,
+                        ];
+                    }
+                    if (is_array($res['preview'] ?? null)) {
+                        $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
+                    }
+
+                    $finalizeNoticeFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $slotId, $res): bool {
+                        $curNom = $activeNom;
+                        if (!$activeTenant->isDemo) {
+                            if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                return false;
                             }
-                            return $activeNom->recordNomineeNotifiedAfterDispatch($posId, $nomVoterId);
-                        };
-                        $recorded = $activeTenant->isDemo
-                            ? $markNotifiedFn()
-                            : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $markNotifiedFn);
+                            $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                            if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                return false;
+                            }
+                            $curNom = new NominationEngine($fresh);
+                        }
+                        $finalStatus = (string)($res['status'] ?? ($res['ok'] ? 'sent' : 'failed'));
+                        // Never store raw mail messages (which may embed recipient email addresses) in nominee_dispatch_log.note
+                        $safeNote = 'result=' . preg_replace('/[^a-z0-9_]+/', '_', strtolower($finalStatus));
+                        $curNom->finalizeNomineeDispatchSlot(
+                            $slotId,
+                            $finalStatus,
+                            (string)($res['transport'] ?? ''),
+                            $safeNote
+                        );
+                        if (!empty($res['ok'])) {
+                            return $curNom->recordNomineeNotifiedAfterDispatch($posId, $nomVoterId);
+                        }
+                        return false;
+                    };
+
+                    $recorded = $activeTenant->isDemo
+                        ? $finalizeNoticeFn()
+                        : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $finalizeNoticeFn);
+
+                    if (!empty($res['ok'])) {
                         if ($recorded) {
                             $sent++;
                         } else {
@@ -371,9 +420,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     } else {
                         $failed++;
                         if ($firstErr === '') {
-                            $firstErr = $res['message'];
+                            $firstErr = (string)($res['message'] ?? 'Email delivery failed.');
                         }
-                        if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
+                        if (($res['status'] ?? '') === 'unconfigured' || ($res['status'] ?? '') === 'locked') {
                             break;
                         }
                     }
@@ -461,8 +510,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     $posId = (string)$item['position_id'];
                     $nomVoterId = (int)$nom['nominee_voter_id'];
 
-                    // Revalidate tenant instance, nomination mutability, and live nominee status/contact right before each send (#189 D-11)
-                    $revalidateFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
+                    // Revalidate tenant instance, nomination mutability, live nominee status/contact, AND atomically claim
+                    // a send-before-dispatch slot in nominee_dispatch_log (#189 D-11, #226 M-04) so concurrent RO clicks cannot double-send.
+                    $claimProfileFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
                         $curTenant = $activeTenant;
                         $curNom = $activeNom;
                         if (!$activeTenant->isDemo) {
@@ -496,10 +546,26 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                                 if ($scope !== 'single' && $ln['photo_url'] !== '' && $ln['writeup_text'] !== '') {
                                     return null;
                                 }
+                                $skipReason = null;
+                                // Bulk profile-request dispatch skips already-requested or in-flight nominees;
+                                // single-nominee resend permits deliberate reminders while blocking concurrent in-flight sends.
+                                $slotId = $curNom->claimNomineeDispatchSlot(
+                                    $posId,
+                                    $nomVoterId,
+                                    'profile_request',
+                                    (string)($ln['email'] ?? ''),
+                                    '',
+                                    $scope !== 'single',
+                                    $skipReason
+                                );
+                                if ($slotId === null) {
+                                    return null;
+                                }
                                 return [
                                     'tenant'         => $curTenant,
                                     'position_title' => (string)$pb['position_title'],
                                     'nom'            => $ln,
+                                    'slot_id'        => $slotId,
                                 ];
                             }
                         }
@@ -507,37 +573,67 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     };
 
                     $liveTarget = $activeTenant->isDemo
-                        ? $revalidateFn()
-                        : \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $revalidateFn);
+                        ? $claimProfileFn()
+                        : \ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $claimProfileFn);
                     if ($liveTarget === null) {
                         $skipped++;
                         continue;
                     }
 
-                    $res = Mailer::sendNomineeProfileRequest(
-                        $liveTarget['tenant'],
-                        array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
-                    );
-                    $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
-                    if ($res['ok']) {
-                        // Acquire exclusive lock directly (no shared-to-exclusive conversion, #189 D-12) and record delivery
-                        // independently of concurrent nomination window freeze/close (#189 D-13).
-                        $markSentFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId): bool {
-                            if (!$activeTenant->isDemo) {
-                                if (!is_file($activeTenant->tenantDir . '/config.json')) {
-                                    return false;
-                                }
-                                $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
-                                if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
-                                    return false;
-                                }
-                                return (new NominationEngine($fresh))->recordProfileRequestSentAfterDispatch($posId, $nomVoterId);
+                    $slotId = (int)$liveTarget['slot_id'];
+                    try {
+                        $res = Mailer::sendNomineeProfileRequest(
+                            $liveTarget['tenant'],
+                            array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
+                        );
+                    } catch (\Throwable $mailErr) {
+                        // Thrown transport errors leave delivery uncertain (remote relay may have accepted before socket drop)
+                        $res = [
+                            'ok'        => false,
+                            'status'    => 'unknown_delivery',
+                            'transport' => '',
+                            'message'   => 'Mail transport interrupted; verify delivery before manually resending.',
+                            'preview'   => null,
+                        ];
+                    }
+                    if (is_array($res['preview'] ?? null)) {
+                        $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
+                    }
+
+                    // Acquire exclusive lock directly (no shared-to-exclusive conversion, #189 D-12) and finalize/record delivery
+                    // independently of concurrent nomination window freeze/close (#189 D-13, #226 M-04).
+                    $finalizeProfileFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $slotId, $res): bool {
+                        $curNom = $activeNom;
+                        if (!$activeTenant->isDemo) {
+                            if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                return false;
                             }
-                            return $activeNom->recordProfileRequestSentAfterDispatch($posId, $nomVoterId);
-                        };
-                        $recorded = $activeTenant->isDemo
-                            ? $markSentFn()
-                            : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $markSentFn);
+                            $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                            if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                return false;
+                            }
+                            $curNom = new NominationEngine($fresh);
+                        }
+                        $finalStatus = (string)($res['status'] ?? ($res['ok'] ? 'sent' : 'failed'));
+                        // Never store raw mail messages (which may embed recipient email addresses) in nominee_dispatch_log.note
+                        $safeNote = 'result=' . preg_replace('/[^a-z0-9_]+/', '_', strtolower($finalStatus));
+                        $curNom->finalizeNomineeDispatchSlot(
+                            $slotId,
+                            $finalStatus,
+                            (string)($res['transport'] ?? ''),
+                            $safeNote
+                        );
+                        if (!empty($res['ok'])) {
+                            return $curNom->recordProfileRequestSentAfterDispatch($posId, $nomVoterId);
+                        }
+                        return false;
+                    };
+
+                    $recorded = $activeTenant->isDemo
+                        ? $finalizeProfileFn()
+                        : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $finalizeProfileFn);
+
+                    if (!empty($res['ok'])) {
                         if ($recorded) {
                             $sent++;
                         } else {
@@ -549,9 +645,9 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                     } else {
                         $failed++;
                         if ($firstErr === '') {
-                            $firstErr = $res['message'];
+                            $firstErr = (string)($res['message'] ?? 'Email delivery failed.');
                         }
-                        if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
+                        if (($res['status'] ?? '') === 'unconfigured' || ($res['status'] ?? '') === 'locked') {
                             break;
                         }
                     }

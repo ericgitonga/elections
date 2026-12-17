@@ -209,7 +209,8 @@ HTML;
                 $email['text'],
                 $email['html']
             );
-            if ($err === null) {
+            $smtpStatus = self::classifySmtpError($err);
+            if ($smtpStatus === 'sent') {
                 return [
                     'ok'        => true,
                     'status'    => 'sent',
@@ -220,9 +221,11 @@ HTML;
             }
             return [
                 'ok'        => false,
-                'status'    => 'failed',
+                'status'    => $smtpStatus,
                 'transport' => 'smtp',
-                'message'   => "SMTP delivery failed: {$err}",
+                'message'   => $smtpStatus === 'unknown_delivery'
+                    ? 'SMTP connection interrupted after message transmission; delivery uncertain — verify before resending.'
+                    : "SMTP delivery failed: {$err}",
                 'preview'   => $email,
             ];
         }
@@ -249,7 +252,8 @@ HTML;
             $resp = @file_get_contents('https://api.resend.com/emails', false, $ctx);
             $statusLine = $http_response_header[0] ?? '';
             $httpCode = preg_match('#^HTTP/\S+\s+(\d{3})#', $statusLine, $m) ? (int)$m[1] : 0;
-            if ($httpCode >= 200 && $httpCode < 300) {
+            $resendStatus = self::classifyResendHttpStatus($httpCode);
+            if ($resendStatus === 'sent') {
                 return [
                     'ok'        => true,
                     'status'    => 'sent',
@@ -260,9 +264,11 @@ HTML;
             }
             return [
                 'ok'        => false,
-                'status'    => 'failed',
+                'status'    => $resendStatus,
                 'transport' => 'resend',
-                'message'   => "Resend relay returned HTTP {$httpCode}. Please verify RESEND_API_KEY and MAIL_FROM_EMAIL.",
+                'message'   => $resendStatus === 'unknown_delivery'
+                    ? 'Resend relay returned no HTTP acknowledgment (connection timeout/drop); verify delivery before resending.'
+                    : "Resend relay returned HTTP {$httpCode}. Please verify RESEND_API_KEY and MAIL_FROM_EMAIL.",
                 'preview'   => $email,
             ];
         }
@@ -541,11 +547,16 @@ HTML;
                 $email['text'],
                 $email['html']
             );
+            $smtpStatus = self::classifySmtpError($err);
             return [
-                'ok'        => $err === null,
-                'status'    => $err === null ? 'sent' : 'failed',
+                'ok'        => $smtpStatus === 'sent',
+                'status'    => $smtpStatus,
                 'transport' => 'smtp',
-                'message'   => $err === null ? "{$label} emailed to {$email['member_name']} ({$to})." : "SMTP delivery failed: {$err}",
+                'message'   => $smtpStatus === 'sent'
+                    ? "{$label} emailed to {$email['member_name']} ({$to})."
+                    : ($smtpStatus === 'unknown_delivery'
+                        ? 'SMTP connection interrupted after message transmission; delivery uncertain — verify before resending.'
+                        : "SMTP delivery failed: {$err}"),
                 'preview'   => $email,
             ];
         }
@@ -571,13 +582,16 @@ HTML;
             @file_get_contents('https://api.resend.com/emails', false, $ctx);
             $statusLine = $http_response_header[0] ?? '';
             $httpCode = preg_match('#^HTTP/\S+\s+(\d{3})#', $statusLine, $m) ? (int)$m[1] : 0;
+            $resendStatus = self::classifyResendHttpStatus($httpCode);
             return [
-                'ok'        => ($httpCode >= 200 && $httpCode < 300),
-                'status'    => ($httpCode >= 200 && $httpCode < 300) ? 'sent' : 'failed',
+                'ok'        => $resendStatus === 'sent',
+                'status'    => $resendStatus,
                 'transport' => 'resend',
-                'message'   => ($httpCode >= 200 && $httpCode < 300)
+                'message'   => $resendStatus === 'sent'
                     ? "{$label} emailed via Resend to {$to}."
-                    : "Resend relay returned HTTP {$httpCode}.",
+                    : ($resendStatus === 'unknown_delivery'
+                        ? 'Resend relay returned no HTTP acknowledgment (connection timeout/drop); verify delivery before resending.'
+                        : "Resend relay returned HTTP {$httpCode}."),
                 'preview'   => $email,
             ];
         }
@@ -695,6 +709,75 @@ HTML;
      * Minimal, zero-dependency RFC 5321 SMTP client supporting STARTTLS (587) & implicit TLS (465) + AUTH LOGIN.
      * Returns null on success or an error string on failure.
      */
+    /**
+     * Classify an HTTP status code from the Resend API into 'sent', 'unknown_delivery'
+     * (missing HTTP response / timeout after dispatch), or definitive 'failed' (4xx/5xx rejection) (#226 M-04).
+     */
+    public static function classifyResendHttpStatus(int $httpCode): string {
+        if ($httpCode >= 200 && $httpCode < 300) {
+            return 'sent';
+        }
+        if ($httpCode === 0) {
+            return 'unknown_delivery';
+        }
+        return 'failed';
+    }
+
+    /**
+     * Classify an SMTP transport result into 'sent', 'unknown_delivery' (ambiguous post-DATA socket loss),
+     * or definitive 'failed' (#226 M-04).
+     */
+    public static function classifySmtpError(?string $err): string {
+        if ($err === null) {
+            return 'sent';
+        }
+        if (str_starts_with($err, 'UNKNOWN_DELIVERY:')) {
+            return 'unknown_delivery';
+        }
+        return 'failed';
+    }
+
+    /**
+     * Read a single or multiline SMTP response from a stream, tracking whether a complete
+     * terminating response line (`NNN <text>` or `NNN`) was actually received (#226 M-04).
+     *
+     * @param resource $fp
+     * @return array{0: int, 1: string, 2: bool} [code, joinedLines, complete]
+     */
+    public static function readSmtpResponse($fp): array {
+        $lines = [];
+        $code = 0;
+        $complete = false;
+        while (($line = fgets($fp, 1024)) !== false) {
+            $trimmed = rtrim($line, "\r\n");
+            $lines[] = $trimmed;
+            if (preg_match('/^(\d{3})(?:([ -]).*)?$/', $trimmed, $m)) {
+                $code = (int)$m[1];
+                $sep = $m[2] ?? ' ';
+                if ($sep === ' ') {
+                    $complete = true;
+                    break;
+                }
+            }
+        }
+        return [$code, implode(' | ', $lines), $complete];
+    }
+
+    /**
+     * Classify the SMTP final response after transmitting DATA terminator "\r\n.\r\n" (#226 M-04).
+     * Requires a complete terminating 250 acknowledgment for success; incomplete multiline responses
+     * or absent responses (EOF/timeout) return UNKNOWN_DELIVERY so bulk dispatch never auto-retries.
+     */
+    public static function interpretSmtpDataResponse(int $dataCode, string $dataMsg, bool $complete = true): ?string {
+        if ($complete && $dataCode === 250) {
+            return null;
+        }
+        if (!$complete || $dataCode === 0) {
+            return 'UNKNOWN_DELIVERY: SMTP connection closed before complete final DATA acknowledgment.';
+        }
+        return "SMTP DATA rejected ({$dataCode}): {$dataMsg}";
+    }
+
     private static function sendViaSmtp(
         string $host,
         int $port,
@@ -722,29 +805,15 @@ HTML;
         }
         stream_set_timeout($sock, 12);
 
-        $readResp = static function ($fp): array {
-            $lines = [];
-            $code = 0;
-            while (($line = fgets($fp, 1024)) !== false) {
-                $lines[] = rtrim($line, "\r\n");
-                if (preg_match('/^(\d{3})([ -])/', $line, $m)) {
-                    $code = (int)$m[1];
-                    if ($m[2] === ' ') {
-                        break;
-                    }
-                }
-            }
-            return [$code, implode(' | ', $lines)];
-        };
-        $cmd = static function ($fp, string $command, array $expect) use ($readResp): ?string {
+        $cmd = static function ($fp, string $command, array $expect): ?string {
             fwrite($fp, $command . "\r\n");
-            [$code, $msg] = $readResp($fp);
-            return in_array($code, $expect, true) ? null : "SMTP {$code}: {$msg}";
+            [$code, $msg, $complete] = self::readSmtpResponse($fp);
+            return ($complete && in_array($code, $expect, true)) ? null : "SMTP {$code}: {$msg}";
         };
 
         try {
-            [$greetCode, $greetMsg] = $readResp($sock);
-            if ($greetCode !== 220) {
+            [$greetCode, $greetMsg, $greetComplete] = self::readSmtpResponse($sock);
+            if (!$greetComplete || $greetCode !== 220) {
                 return "Unexpected greeting {$greetCode}: {$greetMsg}";
             }
             $ehloHost = preg_replace('/[^a-zA-Z0-9.-]/', '', (string)($_SERVER['HTTP_HOST'] ?? 'localhost')) ?: 'localhost';
@@ -793,9 +862,10 @@ HTML;
             $safeData = preg_replace('/^\./m', '..', str_replace(["\r\n", "\r"], "\n", $mime));
             $safeData = str_replace("\n", "\r\n", $safeData);
             fwrite($sock, $safeData . "\r\n.\r\n");
-            [$dataCode, $dataMsg] = $readResp($sock);
-            if ($dataCode !== 250) {
-                return "SMTP DATA rejected ({$dataCode}): {$dataMsg}";
+            [$dataCode, $dataMsg, $dataComplete] = self::readSmtpResponse($sock);
+            $dataErr = self::interpretSmtpDataResponse($dataCode, $dataMsg, $dataComplete);
+            if ($dataErr !== null) {
+                return $dataErr;
             }
             @fwrite($sock, "QUIT\r\n");
             return null;

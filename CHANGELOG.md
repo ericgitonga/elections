@@ -2,6 +2,32 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.12.2] - 2026-12-17
+
+### Security, Privacy & DPA 2019 Medium Hardening (Codex Adversarial Pairing — #223–#227, #229–#231)
+- **Atomic Registration Replay Lock & Rate-Limit Quota (`src/PlatformAuth.php`, `src/Pages/setup.php`)** (#223):
+  - Combined `form_nonces` replay checking and 3-tier `auth_attempts` registration rate-limit reservation inside one `BEGIN IMMEDIATE` transaction (`PlatformAuth::reserveRegistrationNonceAndRateLimits()`), checking `form_nonces` first so replayed tokens never consume IP/global quota and rate-limit denials roll back without burning unused nonces.
+  - Restricted `EE_SKIP_REG_DELAY` strictly to local test harnesses (`EE_TESTING` or `development` + `cli-server`), silently dropped rate-limit bursts with generic confirmation on `/setup`, and checked required registration checkboxes before burning registration quota.
+- **Verifiable Candidate Acceptance Evidence & Separate Versioned DPA Processing Terms (`src/Database.php`, `src/NominationEngine.php`, `src/PlatformAuth.php`, `src/Pages/setup.php`, `src/Pages/nominations_committee.php`, `src/Pages/privacy.php`)** (#224):
+  - Bumped tenant schema to `v7` (SQLite + idempotent MySQL column migrations) adding `consent_confirmed_at` and `consent_basis` on `nomination_decisions`; `NominationEngine::processAndPopulateNomineesList()` now refuses publishing any legacy/unattested accepted nominee lacking explicit acceptance evidence, and declining/resetting clears both fields.
+  - Bumped platform schema to `v5`, adding `dpa_terms_version` and `dpa_terms_accepted_at` on `platform_users`; added standalone versioned **Platform Data Processing Terms** (`#data-processing-terms`, `2026-12-17-dpa-terms-v1`) on `/privacy` and separated `/setup` self-registration checkboxes (`reg_privacy_consent` vs `reg_dpa_terms`).
+- **Section 29 Privacy Notice Alignment, Zero `/privacy` Telemetry, Cookie Inventory & Seal Accuracy (`src/Pages/privacy.php`, `src/VoteEngine.php`, `src/TenantConfig.php`)** (#225):
+  - Removed `recordVisit()` from `/<slug>/privacy` so viewing the privacy notice logs zero telemetry.
+  - Aligned `VoteEngine::getPiiRetentionStatus()` to pick the earlier of formal closure and elapsed scheduled poll close (matching the notice's "whichever occurs first"), documented `PHPSESSID` cookies/session lifetimes, added `php_mail` and honest deployment/cross-border transfer caveats plus offline export Controller custody, and added `TenantConfig::effectiveSigningAlgorithm()` + read-only recorded `closure_seal` detection so Ed25519 vs HMAC-SHA256 disclosures match runtime reality.
+- **Atomic Claim-Before-Send Outbox Lock for Nominee Emails (`src/Database.php`, `src/NominationEngine.php`, `src/Pages/nominations_committee.php`, `src/VoteEngine.php`, `src/TenantManager.php`)** (#226):
+  - Added `nominee_dispatch_log` (tenant schema `v7`, SQLite + MySQL) with `claimNomineeDispatchSlot()` / `finalizeNomineeDispatchSlot()` under `BEGIN IMMEDIATE` wired into both `send_nominee_notice` and `request_nominee_profile`.
+  - Stored strictly structured non-identifying `result=...` codes in `nominee_dispatch_log.note` (never raw recipient emails), mapped thrown mail transport exceptions to `unknown_delivery` (non-auto-retryable in bulk), cleared `nominee_dispatch_log` during Sandbox-to-Live activation and nominations reset, and scrubbed both `recipient_email` and any `@`-bearing notes in `VoteEngine::anonymizePostElectionPii()`.
+- **Tenant Purge Receipt Cleanup, Metadata Minimization & Durable Orphan Retry (`src/PlatformAuth.php`, `src/TenantManager.php`, `src/Pages/admin.php`, `src/Pages/setup.php`)** (#227):
+  - Added `PlatformAuth::retireAndPrunePaymentsForTenant()` and `TenantManager::purgeTenantWithSummary()` to retire pending payments, minimize unapproved payment metadata, delete unapproved receipt files while preserving approved 7-year statutory tax receipts, and surface a structured copy-custody completion inventory.
+  - Added `PlatformAuth::listOrphanedUnapprovedReceipts()`, `PlatformAuth::retryOrphanedReceiptCleanup()`, and a Super-Admin `/admin` `retry_receipt_cleanup` action so failed receipt deletions remain retryable even after the tenant directory has been removed.
+- **Kenya DPA s.33 Adult-Eligibility Declaration & Fail-Closed Public Register Default (`src/TenantConfig.php`, `src/Pages/setup.php`, `src/Pages/register.php`)** (#229, #230):
+  - Defaulted omitted `modules.register` to `false` in `TenantConfig::fromArray()` (keeping explicit opt-in on the bundled demo).
+  - Added `governance.controllerAdultEligibilityConfirmed` (`controller_adult_eligibility` checkbox in `/setup` Step 2), enforced on `/setup` submission whenever `mod_register` is checked and at runtime on `/<slug>/register` (HTTP 404 when unconfirmed).
+- **Fail-Closed Missing/Empty Tenant SQLite Guard & Atomic CLI Provisioner (`src/Database.php`, `router.php`, `scripts/init_tenant_db.php`, `src/TenantManager.php`)** (#231):
+  - Opened existing non-demo SQLite tenant stores strictly with `sqlite:file:<path>?mode=rw` (C-library no-create), validated SQLite header/non-zero size and `voters` table presence, restricted `autoSeedTenant()` strictly to demo or explicit `$allowProvision = true`, and added a clean HTTP 503 guard in `router.php` (keeping `/<slug>/privacy` accessible).
+  - Added `scripts/init_tenant_db.php` to validate `seed_voters.json`, initialize/verify a temporary SQLite DB, flush WAL, and atomically publish `election.sqlite` under tenant lock (documented in standalone export `README-DEPLOY.txt`).
+  - Expanded unit (`Test 42`, 42/42 passing) and HTTP security (`HTTP 31`, 31/31 passing) regression suites. (Deferred architectural backlog: `#228` individual operator accounts + MFA.)
+
 ## [0.12.1] - 2026-12-17
 
 ### Security, Privacy & Reliability Hardening (Codex 3-Round Adversarial Pairing — #218–#221)

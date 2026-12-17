@@ -51,18 +51,39 @@ class NominationEngine {
                     writeup_text TEXT DEFAULT '',
                     notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
+                    consent_confirmed_at DATETIME NULL,
+                    consent_basis TEXT NOT NULL DEFAULT '',
                     updated_at DATETIME NOT NULL,
                     UNIQUE(position_id, nominee_voter_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_nom_decisions_pos_status ON nomination_decisions(position_id, status);
+
+                CREATE TABLE IF NOT EXISTS nominee_dispatch_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    nominee_voter_id INTEGER NOT NULL,
+                    email_type TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'sending',
+                    transport TEXT NOT NULL DEFAULT '',
+                    dispatched_at DATETIME NOT NULL,
+                    note TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_nom_dispatch_lookup ON nominee_dispatch_log(position_id, nominee_voter_id, email_type, id);
             ");
             $ndCols = array_column($this->db->query('PRAGMA table_info(nomination_decisions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-            if (!in_array('notified_at', $ndCols, true)) {
-                try {
-                    $this->db->exec('ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL');
-                } catch (\Throwable $e) {
-                    if (stripos($e->getMessage(), 'duplicate column') === false) {
-                        throw $e;
+            foreach ([
+                'notified_at'          => 'ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL',
+                'consent_confirmed_at' => 'ALTER TABLE nomination_decisions ADD COLUMN consent_confirmed_at DATETIME NULL',
+                'consent_basis'        => "ALTER TABLE nomination_decisions ADD COLUMN consent_basis TEXT NOT NULL DEFAULT ''",
+            ] as $colName => $alterSql) {
+                if (!in_array($colName, $ndCols, true)) {
+                    try {
+                        $this->db->exec($alterSql);
+                    } catch (\Throwable $e) {
+                        if (stripos($e->getMessage(), 'duplicate column') === false) {
+                            throw $e;
+                        }
                     }
                 }
             }
@@ -91,11 +112,42 @@ class NominationEngine {
                     writeup_text TEXT NULL,
                     notified_at DATETIME NULL,
                     request_sent_at DATETIME NULL,
+                    consent_confirmed_at DATETIME NULL,
+                    consent_basis VARCHAR(64) NOT NULL DEFAULT '',
                     updated_at DATETIME NOT NULL,
                     UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
                     INDEX idx_nom_decisions_pos_status (position_id, status)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS nominee_dispatch_log (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    position_id VARCHAR(64) NOT NULL,
+                    nominee_voter_id INT NOT NULL,
+                    email_type VARCHAR(32) NOT NULL,
+                    recipient_email VARCHAR(160) NOT NULL,
+                    status VARCHAR(32) NOT NULL DEFAULT 'sending',
+                    transport VARCHAR(40) NOT NULL DEFAULT '',
+                    dispatched_at DATETIME NOT NULL,
+                    note VARCHAR(240) DEFAULT '',
+                    INDEX idx_nom_dispatch_lookup (position_id, nominee_voter_id, email_type, id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             ");
+            $mysqlNdCols = array_column($this->db->query('SHOW COLUMNS FROM nomination_decisions')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+            foreach ([
+                'notified_at'          => 'ALTER TABLE nomination_decisions ADD COLUMN notified_at DATETIME NULL AFTER writeup_text',
+                'consent_confirmed_at' => 'ALTER TABLE nomination_decisions ADD COLUMN consent_confirmed_at DATETIME NULL AFTER request_sent_at',
+                'consent_basis'        => "ALTER TABLE nomination_decisions ADD COLUMN consent_basis VARCHAR(64) NOT NULL DEFAULT '' AFTER consent_confirmed_at",
+            ] as $colName => $alterSql) {
+                if (!in_array($colName, $mysqlNdCols, true)) {
+                    try {
+                        $this->db->exec($alterSql);
+                    } catch (\Throwable $e) {
+                        if (stripos($e->getMessage(), 'Duplicate column') === false) {
+                            throw $e;
+                        }
+                    }
+                }
+            }
             $stmt = $this->db->prepare("INSERT IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('nominations_open', '1', :at)");
             $stmt->execute([':at' => date('Y-m-d H:i:s')]);
         }
@@ -551,6 +603,8 @@ class NominationEngine {
                 d.writeup_text,
                 d.notified_at,
                 d.request_sent_at,
+                d.consent_confirmed_at,
+                d.consent_basis,
                 d.updated_at,
                 v.member_name,
                 v.member_group,
@@ -623,9 +677,11 @@ class NominationEngine {
                 'status'           => $st,
                 'photo_url'        => trim((string)($r['photo_url'] ?? '')),
                 'writeup_text'     => trim((string)($r['writeup_text'] ?? '')),
-                'notified_at'      => (string)($r['notified_at'] ?? ''),
-                'request_sent_at'  => (string)($r['request_sent_at'] ?? ''),
-                'updated_at'       => (string)($r['updated_at'] ?? ''),
+                'notified_at'          => (string)($r['notified_at'] ?? ''),
+                'request_sent_at'      => (string)($r['request_sent_at'] ?? ''),
+                'consent_confirmed_at' => (string)($r['consent_confirmed_at'] ?? ''),
+                'consent_basis'        => (string)($r['consent_basis'] ?? ''),
+                'updated_at'           => (string)($r['updated_at'] ?? ''),
             ];
         }
 
@@ -648,16 +704,22 @@ class NominationEngine {
     }
 
     /**
-     * Set Accept / Decline / Pending status for a nominated member on a specific position.
+     * Set Accept / Decline / Pending status for a nominated member on a specific position,
+     * recording a verifiable candidate acceptance/publication basis when accepted (#224 M-02).
      *
      * @return array<string, mixed>
      */
-    public function setNomineeDecision(string $positionId, int $nomineeVoterId, string $status): array {
+    public function setNomineeDecision(string $positionId, int $nomineeVoterId, string $status, string $consentBasis = ''): array {
         $status = strtolower(trim($status));
         if (!in_array($status, ['pending', 'accepted', 'declined'], true)) {
             throw new InvalidArgumentException("Invalid decision status '{$status}'.");
         }
-        return $this->runUnderTenantLock(function () use ($positionId, $nomineeVoterId, $status): array {
+        $allowedBases = ['committee_verified_acceptance', 'written_acceptance_on_file', 'nominee_self_submitted_confirmed'];
+        $cleanBasis = trim($consentBasis);
+        if ($cleanBasis !== '' && !in_array($cleanBasis, $allowedBases, true)) {
+            throw new InvalidArgumentException("Invalid candidate acceptance basis '{$cleanBasis}'.");
+        }
+        return $this->runUnderTenantLock(function () use ($positionId, $nomineeVoterId, $status, $cleanBasis): array {
             $this->assertNominationsMutable('Nomination decisions');
             $cfgFile = $this->tenant->tenantDir . '/config.json';
             $origCfgBytes = false;
@@ -671,6 +733,9 @@ class NominationEngine {
             $isSqlite = ($this->tenant->dbType === 'sqlite');
             $txStarted = false;
             $configMutated = false;
+            $now = date('Y-m-d H:i:s');
+            $resolvedBasis = '';
+            $consentAt = null;
             try {
                 if ($isSqlite) {
                     $this->db->exec('BEGIN IMMEDIATE');
@@ -679,16 +744,29 @@ class NominationEngine {
                     $this->db->beginTransaction();
                     $txStarted = true;
                 }
+
+                if ($status === 'accepted') {
+                    // Never infer publication consent solely from an earlier nomination submission;
+                    // committee acceptance records explicit committee-verified attestation (or written/confirmed basis).
+                    $resolvedBasis = $cleanBasis !== '' ? $cleanBasis : 'committee_verified_acceptance';
+                    $consentAt = $now;
+                }
+
                 $stmt = $this->db->prepare('
                     UPDATE nomination_decisions
-                    SET status = :st, updated_at = :at
+                    SET status = :st,
+                        consent_confirmed_at = :cat,
+                        consent_basis = :cbasis,
+                        updated_at = :at
                     WHERE position_id = :pos AND nominee_voter_id = :vid
                 ');
                 $stmt->execute([
-                    ':st'  => $status,
-                    ':at'  => date('Y-m-d H:i:s'),
-                    ':pos' => $positionId,
-                    ':vid' => $nomineeVoterId,
+                    ':st'     => $status,
+                    ':cat'    => $consentAt,
+                    ':cbasis' => $resolvedBasis,
+                    ':at'     => $now,
+                    ':pos'    => $positionId,
+                    ':vid'    => $nomineeVoterId,
                 ]);
                 if ($stmt->rowCount() < 1) {
                     throw new InvalidArgumentException('Nomination entry not found for that position and member.');
@@ -741,10 +819,12 @@ class NominationEngine {
             }
 
             $this->recordAudit('NOMINATION_DECISION', [
-                'position_id'      => $positionId,
-                'nominee_voter_id' => $nomineeVoterId,
-                'status'           => $status,
-                'pruned_ballot'    => $configMutated,
+                'position_id'          => $positionId,
+                'nominee_voter_id'     => $nomineeVoterId,
+                'status'               => $status,
+                'consent_basis'        => $resolvedBasis,
+                'consent_confirmed_at' => $consentAt,
+                'pruned_ballot'        => $configMutated,
             ]);
 
             return $this->getCommitteeNominationsByPosition()['summary'];
@@ -812,6 +892,154 @@ class NominationEngine {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Atomically claim an outbound nominee email dispatch slot BEFORE invoking SMTP/Resend
+     * so concurrent RO requests cannot double-send nomination notices or profile requests (#226 M-04).
+     *
+     * Returns claimed nominee_dispatch_log.id, or null if skipped (with $skipReason set to 'sending' or 'already_sent').
+     */
+    public function claimNomineeDispatchSlot(
+        string $positionId,
+        int $nomineeVoterId,
+        string $emailType,
+        string $recipientEmail,
+        string $transport = '',
+        bool $onlyIfUnsent = true,
+        ?string &$skipReason = null
+    ): ?int {
+        $skipReason = null;
+        $emailType = strtolower(trim($emailType));
+        if (!in_array($emailType, ['notice', 'profile_request'], true)) {
+            throw new InvalidArgumentException("Invalid nominee email type '{$emailType}'.");
+        }
+        $isSqlite = ($this->tenant->dbType === 'sqlite');
+        $txStarted = false;
+        try {
+            if ($isSqlite) {
+                $this->db->exec('BEGIN IMMEDIATE');
+                $txStarted = true;
+            } elseif (!$this->db->inTransaction()) {
+                $this->db->beginTransaction();
+                $txStarted = true;
+            }
+
+            // For bulk unsent dispatches, also respect legacy timestamp columns on nomination_decisions
+            if ($onlyIfUnsent) {
+                $col = $emailType === 'notice' ? 'notified_at' : 'request_sent_at';
+                $ndStmt = $this->db->prepare("SELECT {$col} FROM nomination_decisions WHERE position_id = :pos AND nominee_voter_id = :vid LIMIT 1");
+                $ndStmt->execute([':pos' => $positionId, ':vid' => $nomineeVoterId]);
+                $prevTs = trim((string)($ndStmt->fetchColumn() ?: ''));
+                if ($prevTs !== '') {
+                    $skipReason = 'already_sent';
+                    if ($isSqlite) {
+                        $this->db->exec('COMMIT');
+                    } elseif ($txStarted) {
+                        $this->db->commit();
+                    }
+                    return null;
+                }
+            }
+
+            $latestStmt = $this->db->prepare('
+                SELECT status, dispatched_at
+                FROM nominee_dispatch_log
+                WHERE position_id = :pos AND nominee_voter_id = :vid AND email_type = :etype
+                ORDER BY id DESC
+                LIMIT 1
+            ');
+            $latestStmt->execute([':pos' => $positionId, ':vid' => $nomineeVoterId, ':etype' => $emailType]);
+            $latest = $latestStmt->fetch(PDO::FETCH_ASSOC);
+            if (is_array($latest)) {
+                $st = (string)($latest['status'] ?? '');
+                if ($st === 'sending') {
+                    // Never auto-reclaim an unfinalized in-flight send during bulk dispatch;
+                    // explicit single-recipient resend permits deliberate retry only after 600s.
+                    $sentTs = strtotime((string)($latest['dispatched_at'] ?? ''));
+                    if ($onlyIfUnsent || ($sentTs !== false && (time() - $sentTs) < 600)) {
+                        $skipReason = 'sending';
+                        if ($isSqlite) {
+                            $this->db->exec('COMMIT');
+                        } elseif ($txStarted) {
+                            $this->db->commit();
+                        }
+                        return null;
+                    }
+                }
+                if ($onlyIfUnsent && $st === 'unknown_delivery') {
+                    // Never auto-retry ambiguous transport exceptions in bulk; require operator reconciliation + single resend
+                    $skipReason = 'unknown_delivery';
+                    if ($isSqlite) {
+                        $this->db->exec('COMMIT');
+                    } elseif ($txStarted) {
+                        $this->db->commit();
+                    }
+                    return null;
+                }
+                if ($onlyIfUnsent && in_array($st, ['sent', 'simulated'], true)) {
+                    $skipReason = 'already_sent';
+                    if ($isSqlite) {
+                        $this->db->exec('COMMIT');
+                    } elseif ($txStarted) {
+                        $this->db->commit();
+                    }
+                    return null;
+                }
+            }
+
+            $ins = $this->db->prepare('
+                INSERT INTO nominee_dispatch_log (position_id, nominee_voter_id, email_type, recipient_email, status, transport, dispatched_at, note)
+                VALUES (:pos, :vid, :etype, :email, :st, :tr, :at, :note)
+            ');
+            $ins->execute([
+                ':pos'   => $positionId,
+                ':vid'   => $nomineeVoterId,
+                ':etype' => $emailType,
+                ':email' => mb_substr(trim($recipientEmail), 0, 160),
+                ':st'    => 'sending',
+                ':tr'    => mb_substr(trim($transport), 0, 40),
+                ':at'    => date('Y-m-d H:i:s'),
+                ':note'  => 'In-flight nominee dispatch claimed',
+            ]);
+            $slotId = (int)$this->db->lastInsertId();
+            if ($isSqlite) {
+                $this->db->exec('COMMIT');
+            } elseif ($txStarted) {
+                $this->db->commit();
+            }
+            return $slotId;
+        } catch (\Throwable $e) {
+            if ($txStarted) {
+                try {
+                    if ($isSqlite) {
+                        $this->db->exec('ROLLBACK');
+                    } elseif ($this->db->inTransaction()) {
+                        $this->db->rollBack();
+                    }
+                } catch (\Throwable $ignored) {
+                }
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Finalize a claimed nominee_dispatch_log slot after outbound mail transport returns (#226 M-04).
+     */
+    public function finalizeNomineeDispatchSlot(int $slotId, string $status, string $transport = '', string $note = ''): void {
+        $stmt = $this->db->prepare('
+            UPDATE nominee_dispatch_log
+            SET status = :st, transport = :tr, dispatched_at = :at, note = :note
+            WHERE id = :id
+        ');
+        $stmt->execute([
+            ':st'   => mb_substr(trim($status), 0, 32),
+            ':tr'   => mb_substr(trim($transport), 0, 40),
+            ':at'   => date('Y-m-d H:i:s'),
+            ':note' => mb_substr(trim($note), 0, 240),
+            ':id'   => $slotId,
+        ]);
     }
 
     /**
@@ -1124,9 +1352,17 @@ class NominationEngine {
             foreach ($reg['positions'] as $posBlock) {
                 $posId = (string)$posBlock['position_id'];
                 $cands = [];
+                $validConsentBases = ['committee_verified_acceptance', 'written_acceptance_on_file', 'nominee_self_submitted_confirmed'];
+                $unattestedNames = [];
                 foreach ($posBlock['nominees'] as $nom) {
-                    // Require accepted decision AND at least one valid supporting nomination
+                    // Require accepted decision, valid supporting nomination, AND recorded acceptance/publication basis (#224 M-02)
                     if (($nom['status'] ?? '') !== 'accepted' || (int)($nom['nomination_count'] ?? 0) < 1) {
+                        continue;
+                    }
+                    $cAt = trim((string)($nom['consent_confirmed_at'] ?? ''));
+                    $cBasis = trim((string)($nom['consent_basis'] ?? ''));
+                    if ($cAt === '' || !in_array($cBasis, $validConsentBases, true)) {
+                        $unattestedNames[] = (string)$nom['member_name'];
                         continue;
                     }
                     $photoUrl = trim((string)($nom['photo_url'] ?? ''));
@@ -1150,6 +1386,11 @@ class NominationEngine {
                         'photoUrl'   => $photoUrl,
                         'statements' => $paragraphs,
                     ];
+                }
+                if (!empty($unattestedNames)) {
+                    throw new ElectionRuleException(
+                        'Cannot publish accepted nominees lacking verified publication acceptance evidence (' . implode(', ', array_slice($unattestedNames, 0, 5)) . '). Please re-confirm each nominee\'s acceptance in the Electoral Committee register first.'
+                    );
                 }
                 if (!empty($cands)) {
                     $acceptedByPos[$posId] = $cands;
@@ -1354,6 +1595,7 @@ class NominationEngine {
                 }
                 $this->db->exec('DELETE FROM nominations');
                 $this->db->exec('DELETE FROM nomination_decisions');
+                $this->db->exec('DELETE FROM nominee_dispatch_log');
                 $this->setSetting('nominations_open', '1');
                 $this->setSetting('nominations_processed_at', '');
 

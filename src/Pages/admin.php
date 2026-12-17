@@ -431,14 +431,53 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
             if ($typedConfirm === '' || !hash_equals(trim($liveTenant->orgName), $typedConfirm)) {
                 throw new \RuntimeException('Purge cancelled: You must type the exact organization name to confirm permanent purge.');
             }
-            if (!TenantManager::purgeTenant($slug, $expectedInstanceId)) {
+            $purgeSummary = TenantManager::purgeTenantWithSummary($slug, $expectedInstanceId);
+            if (empty($purgeSummary['purged'])) {
                 throw new \RuntimeException("Organization '{$slug}' could not be found, has changed, or could not be purged.");
             }
             $cachedCreated = ee_session_get('__platform__', 'last_created_tenant', null);
             if (is_array($cachedCreated) && strtolower((string)($cachedCreated['slug'] ?? '')) === $slug) {
                 ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
             }
-            ee_session_set('__platform__', 'admin_flash_ok', "Organization '/{$slug}/' and all of its election records have been permanently purged.");
+            $inventoryParts = [
+                "Organization '/{$slug}/' and its portal store (SQLite database, config, seed file, uploaded media) have been permanently purged.",
+            ];
+            if ($purgeSummary['retired_pending_count'] > 0 || $purgeSummary['receipts_removed'] > 0 || ($purgeSummary['unapproved_minimized_count'] ?? 0) > 0) {
+                $inventoryParts[] = sprintf(
+                    'Payment cleanup: %d pending submission(s) retired, %d unapproved submission(s) minimized, %d unapproved receipt file(s) deleted.',
+                    (int)$purgeSummary['retired_pending_count'],
+                    (int)($purgeSummary['unapproved_minimized_count'] ?? 0),
+                    (int)$purgeSummary['receipts_removed']
+                );
+            }
+            if (!empty($purgeSummary['receipts_failed'])) {
+                $inventoryParts[] = 'Warning: retry pending via Proof-of-Payment Queue for unremoved receipt file(s): ' . implode(', ', $purgeSummary['receipts_failed']) . '.';
+            }
+            if ($purgeSummary['approved_retained_count'] > 0) {
+                $inventoryParts[] = sprintf(
+                    'Statutory retention: %d approved payment record(s) (%d receipt file(s)) retained in platform billing ledger under 7-year tax rules.',
+                    (int)$purgeSummary['approved_retained_count'],
+                    (int)$purgeSummary['approved_receipts_retained']
+                );
+            }
+            $inventoryParts[] = (string)$purgeSummary['offline_custody_note'];
+            ee_session_set('__platform__', 'admin_flash_ok', implode(' ', $inventoryParts));
+        } elseif ($act === 'retry_receipt_cleanup') {
+            $redirectHash = '#payments';
+            $retryRes = PlatformAuth::retryOrphanedReceiptCleanup();
+            if (!empty($retryRes['receipts_failed'])) {
+                throw new \RuntimeException(sprintf(
+                    'Orphaned receipt cleanup removed %d file(s), but %d still failed (%s).',
+                    (int)$retryRes['receipts_removed'],
+                    count($retryRes['receipts_failed']),
+                    implode(', ', $retryRes['receipts_failed'])
+                ));
+            }
+            ee_session_set('__platform__', 'admin_flash_ok', sprintf(
+                'Orphaned payment receipt cleanup complete: %d file(s) deleted, %d reference(s) cleared.',
+                (int)$retryRes['receipts_removed'],
+                (int)$retryRes['cleared_rows']
+            ));
         } elseif ($act === 'run_pii_retention') {
             $redirectHash = '#organizations';
             $targetSlug = strtolower(trim((string)($_POST['slug'] ?? '__all_overdue__')));
@@ -1224,6 +1263,14 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                     Review M-Pesa, EFT, and Pesalink payment proofs to activate Sandbox organizations into Live Production.
                 </p>
             </div>
+            <?php $orphanedReceipts = PlatformAuth::listOrphanedUnapprovedReceipts(); ?>
+            <?php if (!empty($orphanedReceipts)): ?>
+                <form method="POST" action="/admin" style="margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                    <input type="hidden" name="admin_action" value="retry_receipt_cleanup">
+                    <button type="submit" class="btn btn-secondary admin-btn-xs" style="border-color:#d97706;color:#92400e;">&#8635; Retry Cleanup (<?= count($orphanedReceipts) ?> Orphaned Receipt<?= count($orphanedReceipts) === 1 ? '' : 's' ?>)</button>
+                </form>
+            <?php endif; ?>
         </div>
         <?php if (empty($allPayments)): ?>
             <p style="color:var(--text-muted);font-size:0.9rem;">No payment proofs submitted yet.</p>

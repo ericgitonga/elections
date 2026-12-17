@@ -90,6 +90,7 @@ class TenantConfig {
     public ?array $verifiedMeetingQuorum;
     public int $maxProxiesPerHolder;
     public int $piiRetentionDays;
+    public bool $controllerAdultEligibilityConfirmed = false;
 
     // Feature modules
     public array $modules;
@@ -524,13 +525,14 @@ class TenantConfig {
         $cfg->piiRetentionDays = array_key_exists('piiRetentionDays', $gov)
             ? max(1, min(3650, (int)$gov['piiRetentionDays']))
             : 30;
+        $cfg->controllerAdultEligibilityConfirmed = !empty($gov['controllerAdultEligibilityConfirmed']);
 
-        // Modules
+        // Modules (fail-closed privacy default for public register when omitted — #230 M-08)
         $mods = is_array($data['modules'] ?? null) ? $data['modules'] : [];
         $cfg->modules = [
             'nominees'    => array_key_exists('nominees', $mods) ? (bool)$mods['nominees'] : true,
             'nominations' => array_key_exists('nominations', $mods) ? (bool)$mods['nominations'] : true,
-            'register'    => array_key_exists('register', $mods) ? (bool)$mods['register'] : true,
+            'register'    => array_key_exists('register', $mods) ? (bool)$mods['register'] : false,
             'jd'          => array_key_exists('jd', $mods) ? (bool)$mods['jd'] : false,
             'safeguards'  => array_key_exists('safeguards', $mods) ? (bool)$mods['safeguards'] : true,
             'guide'       => array_key_exists('guide', $mods) ? (bool)$mods['guide'] : true,
@@ -900,6 +902,19 @@ class TenantConfig {
             return password_verify($submittedPin, $this->scrutineerPinHash);
         }
         return $this->scrutineerPinPlain !== '' && hash_equals($this->scrutineerPinPlain, $submittedPin);
+    }
+
+    /**
+     * Return the effective signing algorithm that signDigest() will actually execute ('Ed25519' or 'HMAC-SHA256').
+     */
+    public function effectiveSigningAlgorithm(): string {
+        if ($this->signingAlgorithm === 'Ed25519' && $this->signingSecretKey !== '' && function_exists('sodium_crypto_sign_detached')) {
+            $rawSk = base64_decode($this->signingSecretKey, true);
+            if (is_string($rawSk) && strlen($rawSk) === SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
+                return 'Ed25519';
+            }
+        }
+        return 'HMAC-SHA256';
     }
 
     /**

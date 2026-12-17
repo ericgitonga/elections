@@ -2994,6 +2994,11 @@ class VoteEngine {
                         return null;
                     }
                 }
+                if ($onlyIfUnsent && $st === 'unknown_delivery') {
+                    $skipReason = 'unknown_delivery';
+                    $this->commitExclusiveLock($sqliteManual);
+                    return null;
+                }
                 if ($onlyIfUnsent && in_array($st, ['sent', 'simulated'], true)) {
                     $skipReason = 'already_sent';
                     $this->commitExclusiveLock($sqliteManual);
@@ -3703,6 +3708,7 @@ class VoteEngine {
         $effectiveEndTs = 0;
         $effectiveEndAt = '';
 
+        // Choose the EARLIER of formal poll closure and elapsed scheduled poll close (whichever occurred first — #225 M-03)
         if ($this->isPollsFormallyClosed()) {
             $closedAt = $this->getPollsClosedAt();
             $closedTs = $closedAt !== '' ? strtotime($closedAt) : false;
@@ -3712,10 +3718,12 @@ class VoteEngine {
                 $effectiveEndAt = $closedAt;
             }
         }
-        if ($trigger === '' && $this->tenant->pollsCloseTimestamp !== null && $now >= $this->tenant->pollsCloseTimestamp) {
-            $trigger = 'scheduled_close';
-            $effectiveEndTs = $this->tenant->pollsCloseTimestamp;
-            $effectiveEndAt = date('Y-m-d H:i:s', $effectiveEndTs);
+        if ($this->tenant->pollsCloseTimestamp !== null && $now >= $this->tenant->pollsCloseTimestamp) {
+            if ($trigger === '' || $this->tenant->pollsCloseTimestamp < $effectiveEndTs) {
+                $trigger = 'scheduled_close';
+                $effectiveEndTs = $this->tenant->pollsCloseTimestamp;
+                $effectiveEndAt = date('Y-m-d H:i:s', $effectiveEndTs);
+            }
         }
 
         if ($trigger === '') {
@@ -3756,9 +3764,17 @@ class VoteEngine {
 
         $pendingDispatch = 0;
         if ($this->tableExists('dispatch_log')) {
-            $pendingDispatch = (int)$this->db->query("
+            $pendingDispatch += (int)$this->db->query("
                 SELECT COUNT(*) FROM dispatch_log
-                WHERE recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]'
+                WHERE (recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]')
+                   OR (note IS NOT NULL AND note LIKE '%@%')
+            ")->fetchColumn();
+        }
+        if ($this->tableExists('nominee_dispatch_log')) {
+            $pendingDispatch += (int)$this->db->query("
+                SELECT COUNT(*) FROM nominee_dispatch_log
+                WHERE (recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]')
+                   OR (note IS NOT NULL AND note LIKE '%@%')
             ")->fetchColumn();
         }
 
@@ -3800,6 +3816,29 @@ class VoteEngine {
             'pending_dispatch_rows' => $pendingDispatch,
             'seed_file_present'     => $seedPresent,
         ];
+    }
+
+    /**
+     * Read any recorded certified closure seal signing algorithm strictly read-only (never creates/modifies DB).
+     * Shared accessor used by privacy disclosures so the setting key stays synchronized with poll closure (#225 L-03).
+     */
+    public static function readCertifiedSealAlgorithmReadOnly(TenantConfig $tenant): string {
+        try {
+            $roPdo = Database::openTenantReadOnly($tenant);
+            if ($roPdo === null) {
+                return '';
+            }
+            $sealRaw = (string)$roPdo->query("SELECT setting_value FROM election_settings WHERE setting_key = 'certified_crypto_seal' LIMIT 1")->fetchColumn();
+            if ($sealRaw === '') {
+                return '';
+            }
+            $sealData = json_decode($sealRaw, true);
+            return (is_array($sealData) && !empty($sealData['algorithm']))
+                ? trim((string)$sealData['algorithm'])
+                : '';
+        } catch (\Throwable $ignored) {
+            return '';
+        }
     }
 
     /**
@@ -3922,9 +3961,26 @@ class VoteEngine {
             $rowsScrubbed = $vStmt->rowCount();
 
             if ($this->tableExists('dispatch_log')) {
-                $dStmt = $this->db->prepare("UPDATE dispatch_log SET recipient_email = '[redacted]' WHERE recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]'");
+                $dStmt = $this->db->prepare("
+                    UPDATE dispatch_log
+                    SET recipient_email = '[redacted]',
+                        note = CASE WHEN note IS NOT NULL AND note LIKE '%@%' THEN '[redacted]' ELSE note END
+                    WHERE (recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]')
+                       OR (note IS NOT NULL AND note LIKE '%@%')
+                ");
                 $dStmt->execute();
-                $dispatchScrubbed = $dStmt->rowCount();
+                $dispatchScrubbed += $dStmt->rowCount();
+            }
+            if ($this->tableExists('nominee_dispatch_log')) {
+                $ndStmt = $this->db->prepare("
+                    UPDATE nominee_dispatch_log
+                    SET recipient_email = '[redacted]',
+                        note = CASE WHEN note IS NOT NULL AND note LIKE '%@%' THEN '[redacted]' ELSE note END
+                    WHERE (recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]')
+                       OR (note IS NOT NULL AND note LIKE '%@%')
+                ");
+                $ndStmt->execute();
+                $dispatchScrubbed += $ndStmt->rowCount();
             }
 
             if ($rowsScrubbed > 0 || $dispatchScrubbed > 0) {

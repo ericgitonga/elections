@@ -2645,13 +2645,13 @@ PHP;
     test_case('Zero-write SQLite read reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit pruning', function () {
         $demo = TenantManager::loadDemo('');
         $pdo = Database::forTenant($demo);
-        assert_eq(6, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=6');
+        assert_eq(7, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=7');
         assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
         assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
         assert_eq(2, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=FULL (2) for acknowledged ballot durability');
 
         $platPdo = Database::forPlatform();
-        assert_eq(4, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=4');
+        assert_eq(5, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=5');
         assert_eq('wal', strtolower((string)$platPdo->query('PRAGMA journal_mode')->fetchColumn()), 'Platform DB uses WAL mode');
         assert_eq(5000, (int)$platPdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Platform DB sets busy_timeout=5000');
         assert_eq(2, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=FULL (2)');
@@ -3666,6 +3666,317 @@ PHP;
         assert_true($missingMaint === null && !is_file($retTenant->sqlitePath), '#221: Maintenance sweep connection returns null without provisioning missing tenant DB');
 
         TenantManager::purgeTenant($retSlug, $retTenant->instanceId);
+    });
+
+    // 42. Codex-Pair MEDIUM Hardening (#223 M-01, #224 M-02, #226 M-04, #227 M-05, #229 M-07, #230 M-08, #231 M-10)
+    test_case('Codex-Pair MEDIUM Hardening (#223-#231): atomic reg replay/quota, consent basis, nominee outbox, purge receipt cleanup, fail-closed register & missing DB', function () {
+        // #223 M-01: Replaying an already-used registration nonce MUST NOT consume IP rate-limit quota
+        $mIp = '203.0.113.77';
+        $mTrap1 = PlatformAuth::mintRegistrationTrap();
+        $res1 = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '', 'reg_trap' => $mTrap1['trap'], 'reg_human' => $mTrap1['human'],
+            'reg_name' => 'Amina Hassan', 'reg_org' => 'Mombasa Guild',
+        ], $mIp, false);
+        assert_true($res1 === null, '#223: First unique registration passes');
+
+        // Replay the same trap 3 times — must reject as replay WITHOUT consuming the 2nd IP slot
+        for ($i = 0; $i < 3; $i++) {
+            $rep = PlatformAuth::verifyRegistrationAntiSpam([
+                'website' => '', 'reg_trap' => $mTrap1['trap'], 'reg_human' => $mTrap1['human'],
+                'reg_name' => 'Amina Hassan', 'reg_org' => 'Mombasa Guild',
+            ], $mIp, false);
+            assert_true($rep !== null && stripos($rep, 'already been submitted') !== false, '#223: Replay rejected with replay message');
+        }
+
+        // Second legitimate unique trap from the same IP must STILL succeed (slot 2 of 2 was not burned by replays)
+        $mTrap2 = PlatformAuth::mintRegistrationTrap();
+        $res2 = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '', 'reg_trap' => $mTrap2['trap'], 'reg_human' => $mTrap2['human'],
+            'reg_name' => 'Peter Kamau', 'reg_org' => 'Mombasa Guild',
+        ], $mIp, false);
+        assert_true($res2 === null, '#223: Second legitimate registration succeeds because replays did not burn IP quota');
+
+        // Third unique trap from same IP is rate-limited AND its unused nonce is rolled back (not burned)
+        $mTrap3 = PlatformAuth::mintRegistrationTrap();
+        $res3 = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '', 'reg_trap' => $mTrap3['trap'], 'reg_human' => $mTrap3['human'],
+            'reg_name' => 'Lucy Wambui', 'reg_org' => 'Mombasa Guild',
+        ], $mIp, false);
+        assert_true($res3 !== null && stripos($res3, 'too many') !== false, '#223: Third unique registration rate-limited');
+        $res3OtherIp = PlatformAuth::verifyRegistrationAntiSpam([
+            'website' => '', 'reg_trap' => $mTrap3['trap'], 'reg_human' => $mTrap3['human'],
+            'reg_name' => 'Lucy Wambui', 'reg_org' => 'Mombasa Guild',
+        ], '203.0.113.78', false);
+        assert_true($res3OtherIp === null, '#223: Rate-limited rollback preserves unused nonce cleanly');
+
+        // #230 M-08 & #229 M-07: TenantConfig fails closed on omitted modules.register and parses controllerAdultEligibilityConfirmed
+        $minimalCfg = TenantConfig::fromArray([
+            'tenantId'     => 'fail-closed-reg',
+            'organization' => ['name' => 'Fail Closed Org', 'shortCode' => 'FCO', 'electionTitle' => 'AGM', 'timezone' => 'Africa/Nairobi'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() + 3600)],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+        ]);
+        assert_true($minimalCfg->modules['register'] === false, '#230: Omitted modules.register defaults to false (fail-closed)');
+        assert_true($minimalCfg->controllerAdultEligibilityConfirmed === false, '#229: Omitted controllerAdultEligibilityConfirmed defaults to false');
+
+        $declaredCfg = TenantConfig::fromArray([
+            'tenantId'     => 'declared-reg',
+            'organization' => ['name' => 'Declared Org', 'shortCode' => 'DEC', 'electionTitle' => 'AGM', 'timezone' => 'Africa/Nairobi'],
+            'schedule'     => ['pollsOpenAt' => date('c', time() + 3600)],
+            'governance'   => ['controllerAdultEligibilityConfirmed' => true],
+            'modules'      => ['register' => true],
+            'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+        ]);
+        assert_true($declaredCfg->modules['register'] === true && $declaredCfg->controllerAdultEligibilityConfirmed === true, '#229/#230: Explicit register + adult declaration parsed cleanly');
+
+        // #224 M-02 & #226 M-04: Candidate consent basis tracking + atomic nominee dispatch outbox lock + PII scrubbing
+        $medSlug = 'codex-med-org';
+        $medCreated = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $medSlug,
+                'organization' => ['name' => 'Codex Medium Org', 'shortCode' => 'CMO', 'electionTitle' => 'CMO AGM', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => date('c', time() + 86400 * 5), 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false, 'allowSelfNomination' => true, 'piiRetentionDays' => 30],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'CMO-PIN-2027',
+            "Wanjiku Self,wanjiku@cmo.org,+254711000111,Member,Y\nKamau Other,kamau@cmo.org,+254711000222,Member,Y\nGrace Third,grace@cmo.org,+254711000333,Member,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active'
+        );
+        $medTenant = $medCreated['tenant'];
+        $medPdo = Database::forTenant($medTenant);
+        $nomEng = new NominationEngine($medTenant, $medPdo);
+        $voters = $medPdo->query('SELECT id, member_name FROM voters ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        $vSelfId = (int)$voters[0]['id'];
+        $vOtherId = (int)$voters[1]['id'];
+        $vThirdId = (int)$voters[2]['id'];
+
+        // Self-nomination vs third-party nomination (#224 M-02: never auto-infer publication consent from nomination alone)
+        $nomEng->submitNominationForm($vSelfId, ['chair' => [$vSelfId]], 'online');
+        $nomEng->submitNominationForm($vThirdId, ['chair' => [$vOtherId]], 'online');
+
+        // Legacy/unattested accepted row (empty consent_confirmed_at & consent_basis) MUST be refused at ballot publication
+        $medPdo->prepare("UPDATE nomination_decisions SET status = 'accepted', consent_confirmed_at = NULL, consent_basis = '' WHERE position_id = 'chair' AND nominee_voter_id = :vid")
+            ->execute([':vid' => $vSelfId]);
+        $legacyPubBlocked = false;
+        try {
+            $nomEng->processAndPopulateNomineesList('Test Committee');
+        } catch (ElectionRuleException $e) {
+            $legacyPubBlocked = stripos($e->getMessage(), 'acceptance evidence') !== false;
+        }
+        assert_true($legacyPubBlocked, '#224: Unattested legacy accepted nominee is blocked from publication');
+
+        $nomEng->setNomineeDecision('chair', $vSelfId, 'accepted', 'nominee_self_submitted_confirmed');
+        $nomEng->setNomineeDecision('chair', $vOtherId, 'accepted', 'written_acceptance_on_file');
+        $reg = $nomEng->getCommitteeNominationsByPosition();
+        $byId = [];
+        foreach ($reg['positions'][0]['nominees'] as $nr) {
+            $byId[(int)$nr['nominee_voter_id']] = $nr;
+        }
+        assert_eq('nominee_self_submitted_confirmed', $byId[$vSelfId]['consent_basis'], '#224: Confirmed self-submitted candidate records explicit basis');
+        assert_true($byId[$vSelfId]['consent_confirmed_at'] !== '', '#224: Accepted candidate records consent_confirmed_at');
+        assert_eq('written_acceptance_on_file', $byId[$vOtherId]['consent_basis'], '#224: Committee-accepted candidate records written_acceptance_on_file basis');
+        assert_true($byId[$vOtherId]['consent_confirmed_at'] !== '', '#224: Third-party accepted candidate records consent_confirmed_at');
+
+        // Organizer self-registration persists separate dpa_terms_version & dpa_terms_accepted_at (#224 M-02)
+        $termsUser = PlatformAuth::createUser(
+            'terms-org@example.org',
+            'Terms Verifier',
+            'Terms Society',
+            'TermsPass#2027',
+            'self',
+            false,
+            PlatformAuth::CURRENT_PRIVACY_POLICY_VERSION,
+            date('Y-m-d H:i:s'),
+            PlatformAuth::CURRENT_DPA_TERMS_VERSION,
+            date('Y-m-d H:i:s')
+        );
+        assert_eq(PlatformAuth::CURRENT_DPA_TERMS_VERSION, (string)($termsUser['dpa_terms_version'] ?? ''), '#224: Separate dpa_terms_version persisted on platform_users');
+        assert_true(!empty($termsUser['dpa_terms_accepted_at']), '#224: Separate dpa_terms_accepted_at persisted on platform_users');
+
+        // Un-accepting / declining clears consent basis and timestamp
+        $nomEng->setNomineeDecision('chair', $vOtherId, 'declined');
+        $regAfterDecline = $nomEng->getCommitteeNominationsByPosition();
+        foreach ($regAfterDecline['positions'][0]['nominees'] as $nr) {
+            if ((int)$nr['nominee_voter_id'] === $vOtherId) {
+                assert_eq('', $nr['consent_basis'], '#224: Declining candidate clears consent_basis');
+                assert_eq('', $nr['consent_confirmed_at'], '#224: Declining candidate clears consent_confirmed_at');
+            }
+        }
+
+        // #226 M-04: Atomic nominee_dispatch_log claim blocks concurrent in-flight sends, bulk duplicates & unknown_delivery
+        $skip1 = null;
+        $slot1 = $nomEng->claimNomineeDispatchSlot('chair', $vSelfId, 'notice', 'wanjiku@cmo.org', 'demo_simulator', true, $skip1);
+        assert_true(is_int($slot1) && $slot1 > 0, '#226: Initial nominee notice slot claimed');
+        $skip2 = null;
+        $slot2 = $nomEng->claimNomineeDispatchSlot('chair', $vSelfId, 'notice', 'wanjiku@cmo.org', 'demo_simulator', false, $skip2);
+        assert_true($slot2 === null && $skip2 === 'sending', '#226: Concurrent send blocked while slot is in-flight (sending)');
+        $nomEng->finalizeNomineeDispatchSlot($slot1, 'unknown_delivery', 'smtp', 'result=unknown_delivery');
+        $skipUnk = null;
+        $slotUnkBulk = $nomEng->claimNomineeDispatchSlot('chair', $vSelfId, 'notice', 'wanjiku@cmo.org', 'smtp', true, $skipUnk);
+        assert_true($slotUnkBulk === null && $skipUnk === 'unknown_delivery', '#226: Uncertain delivery (unknown_delivery) is never auto-retried in bulk');
+        $skipManual = null;
+        $slot4 = $nomEng->claimNomineeDispatchSlot('chair', $vSelfId, 'notice', 'wanjiku@cmo.org', 'smtp', false, $skipManual);
+        assert_true(is_int($slot4) && $slot4 > $slot1, '#226: Explicit single resend allowed after operator reconciliation');
+        // Inject a legacy note containing an email address to prove retention scrubs BOTH recipient_email AND note
+        $nomEng->finalizeNomineeDispatchSlot($slot4, 'sent', 'smtp', 'Legacy note to wanjiku@cmo.org');
+
+        // #225 M-03: Retention picks the EARLIER of scheduled_close and formal_closure when both exist
+        $medEng = new VoteEngine($medTenant, $medPdo);
+        $earlierSchedTs = time() - (40 * 86400);
+        $laterFormalStr = date('Y-m-d H:i:s', time() - (10 * 86400));
+        $medTenant->pollsCloseTimestamp = $earlierSchedTs;
+        $medPdo->prepare("INSERT OR REPLACE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '1', :at)")->execute([':at' => $laterFormalStr]);
+        $medPdo->prepare("INSERT OR REPLACE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed_at', :ts, :at)")->execute([':ts' => $laterFormalStr, ':at' => $laterFormalStr]);
+        $medStatus = $medEng->getPiiRetentionStatus();
+        assert_eq('scheduled_close', $medStatus['trigger'], '#225: Retention chooses earlier scheduled_close even when formal_closure was recorded later');
+        assert_true($medStatus['eligible'] === true && $medStatus['pending_dispatch_rows'] >= 2, '#226: Retention status counts nominee_dispatch_log recipient emails and PII notes');
+        $medScrub = $medEng->anonymizePostElectionPii();
+        assert_true($medScrub['completed'] === true && $medScrub['dispatch_scrubbed'] >= 2, '#226: Post-election anonymizer redacts nominee_dispatch_log recipient emails & PII notes');
+        $remainingNomEmails = (int)$medPdo->query("SELECT COUNT(*) FROM nominee_dispatch_log WHERE recipient_email != '[redacted]' OR note LIKE '%@%'")->fetchColumn();
+        assert_eq(0, $remainingNomEmails, '#226: Zero raw emails remain in nominee_dispatch_log recipient_email or note after retention scrub');
+
+        // #226 M-04: Transport outcome classification + SMTP response parser completeness (complete, truncated multiline, EOF, rejected)
+        assert_eq('sent', \ElectionEngine\Mailer::classifyResendHttpStatus(200), '#226: Resend HTTP 200 -> sent');
+        assert_eq('unknown_delivery', \ElectionEngine\Mailer::classifyResendHttpStatus(0), '#226: Resend missing HTTP status (0) -> unknown_delivery');
+        assert_eq('failed', \ElectionEngine\Mailer::classifyResendHttpStatus(422), '#226: Resend HTTP 422 -> definitive failed');
+
+        $parseSmtpStream = static function (string $wire): array {
+            $fp = fopen('php://memory', 'r+');
+            fwrite($fp, $wire);
+            rewind($fp);
+            $res = \ElectionEngine\Mailer::readSmtpResponse($fp);
+            fclose($fp);
+            return $res;
+        };
+        [$cOk, $mOk, $doneOk] = $parseSmtpStream("250-Queued\r\n250 2.0.0 OK\r\n");
+        assert_true($doneOk === true && \ElectionEngine\Mailer::classifySmtpError(\ElectionEngine\Mailer::interpretSmtpDataResponse($cOk, $mOk, $doneOk)) === 'sent', '#226: Complete multiline SMTP 250 -> sent');
+        [$cTrunc, $mTrunc, $doneTrunc] = $parseSmtpStream("250-Queued without final line\r\n");
+        assert_true($doneTrunc === false && \ElectionEngine\Mailer::classifySmtpError(\ElectionEngine\Mailer::interpretSmtpDataResponse($cTrunc, $mTrunc, $doneTrunc)) === 'unknown_delivery', '#226: Incomplete multiline SMTP 250- without terminator -> unknown_delivery');
+        [$cEof, $mEof, $doneEof] = $parseSmtpStream('');
+        assert_true($doneEof === false && \ElectionEngine\Mailer::classifySmtpError(\ElectionEngine\Mailer::interpretSmtpDataResponse($cEof, $mEof, $doneEof)) === 'unknown_delivery', '#226: Empty EOF SMTP post-DATA -> unknown_delivery');
+        [$cRej, $mRej, $doneRej] = $parseSmtpStream("550 5.7.1 Rejected\r\n");
+        assert_true($doneRej === true && \ElectionEngine\Mailer::classifySmtpError(\ElectionEngine\Mailer::interpretSmtpDataResponse($cRej, $mRej, $doneRej)) === 'failed', '#226: Complete SMTP 550 rejection -> definitive failed');
+
+        // #225 L-03: effectiveSigningAlgorithm() falls back to HMAC-SHA256 when signingSecretKey is malformed,
+        // and readCertifiedSealAlgorithmReadOnly() reads recorded certified_crypto_seal independently of current runtime config
+        $badKeyTenant = clone $medTenant;
+        $badKeyTenant->signingAlgorithm = 'Ed25519';
+        $badKeyTenant->signingSecretKey = 'not-a-valid-ed25519-key';
+        assert_eq('HMAC-SHA256', $badKeyTenant->effectiveSigningAlgorithm(), '#225 L-03: effectiveSigningAlgorithm detects invalid Ed25519 key and reports HMAC-SHA256');
+        $medPdo->prepare("INSERT OR REPLACE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('certified_crypto_seal', :val, :at)")
+            ->execute([':val' => json_encode(['algorithm' => 'HMAC-SHA256', 'signature' => 'abc']), ':at' => date('Y-m-d H:i:s')]);
+        assert_eq('HMAC-SHA256', VoteEngine::readCertifiedSealAlgorithmReadOnly($medTenant), '#225 L-03: Shared read-only accessor reads recorded certified_crypto_seal algorithm');
+
+        // Sandbox-to-live activation clears nominee_dispatch_log so rehearsed simulated sends never block live dispatches
+        $sbNomSlug = 'codex-sb-nom-live';
+        $sbNomRes = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $sbNomSlug,
+                'organization' => ['name' => 'Sandbox Live Nom Org', 'shortCode' => 'SLN', 'electionTitle' => 'AGM', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => date('c', time() + 86400 * 5)],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'SLN-PIN-2027',
+            "Rehearse One,r1@sln.org,Y\nRehearse Two,r2@sln.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox'
+        );
+        $sbNomTenant = $sbNomRes['tenant'];
+        $sbNomPdo = Database::forTenant($sbNomTenant);
+        $sbNomEng = new NominationEngine($sbNomTenant, $sbNomPdo);
+        $sbV1 = (int)$sbNomPdo->query('SELECT id FROM voters ORDER BY id ASC LIMIT 1')->fetchColumn();
+        $sbSlot = $sbNomEng->claimNomineeDispatchSlot('chair', $sbV1, 'notice', 'r1@sln.org', 'demo_simulator', true);
+        $sbNomEng->finalizeNomineeDispatchSlot((int)$sbSlot, 'simulated', 'demo_simulator', 'result=simulated');
+        assert_eq(1, (int)$sbNomPdo->query('SELECT COUNT(*) FROM nominee_dispatch_log')->fetchColumn(), '#226: Rehearsal nominee_dispatch_log row recorded in sandbox');
+        $sbPay = PlatformAuth::submitPaymentProof($sbNomSlug, null, 'admin@sln.org', 'M-Pesa', 'MPESA-SLN-226', '15000', 'SLN');
+        PlatformAuth::reviewPaymentSubmission((int)$sbPay['id'], 'approved', 'Verified');
+        $liveSln = TenantManager::loadTenant($sbNomSlug);
+        $liveSlnPdo = Database::forTenant($liveSln);
+        assert_eq(0, (int)$liveSlnPdo->query('SELECT COUNT(*) FROM nominee_dispatch_log')->fetchColumn(), '#226: Sandbox-to-live activation clears rehearsed nominee_dispatch_log');
+        TenantManager::purgeTenant($sbNomSlug, $liveSln->instanceId);
+
+        // #231 M-10: Missing OR 0-byte election.sqlite on normal Database::forTenant() fails closed and NEVER creates/seeds DB
+        Database::resetConnections();
+        @unlink($medTenant->sqlitePath);
+        @unlink($medTenant->sqlitePath . '-wal');
+        @unlink($medTenant->sqlitePath . '-shm');
+        $missingCaught = false;
+        try {
+            Database::forTenant($medTenant);
+        } catch (\RuntimeException $e) {
+            $missingCaught = stripos($e->getMessage(), 'database file is missing') !== false;
+        }
+        clearstatcache(true, $medTenant->sqlitePath);
+        assert_true($missingCaught && !is_file($medTenant->sqlitePath), '#231: Database::forTenant() fails closed when election.sqlite is missing and never creates replacement file');
+
+        // 0-byte file must also fail closed across normal, read-only inspection, and maintenance helpers without initializing/seeding
+        file_put_contents($medTenant->sqlitePath, '');
+        $zeroByteCaught = false;
+        try {
+            Database::forTenant($medTenant);
+        } catch (\RuntimeException $e) {
+            $zeroByteCaught = stripos($e->getMessage(), 'empty or corrupted') !== false;
+        }
+        $roZero = Database::openTenantReadOnly($medTenant);
+        $maintZero = Database::openTenantExistingForMaintenance($medTenant);
+        clearstatcache(true, $medTenant->sqlitePath);
+        assert_true(
+            $zeroByteCaught && $roZero === null && $maintZero === null && filesize($medTenant->sqlitePath) === 0,
+            '#231: Normal, read-only, and maintenance helpers all refuse 0-byte election.sqlite without initializing or seeding it'
+        );
+
+        // #227 M-05: Failed receipt unlink during purge stays in durable orphan retry queue and succeeds after tenant dir is gone; unapproved metadata is minimized
+        $pDir = PlatformAuth::paymentProofsDir();
+        $pendingReceiptFile = 'codex_med_pending_proof.pdf';
+        $approvedReceiptFile = 'codex_med_approved_proof.pdf';
+        file_put_contents($pDir . '/' . $pendingReceiptFile, "%PDF-1.4\n%%EOF\n");
+        file_put_contents($pDir . '/' . $approvedReceiptFile, "%PDF-1.4\n%%EOF\n");
+
+        $platPdo = Database::forPlatform();
+        $nowSql = date('Y-m-d H:i:s');
+        $platPdo->prepare("
+            INSERT INTO payment_submissions (tenant_slug, tenant_instance_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, notes, receipt_filename, status, submitted_at)
+            VALUES (:slug, :inst, 'payer-pii@cmo.org', 'M-Pesa', 'MPESA-PEND-227', '15000', 'Payer Full Name', 'Private note', :rf, 'pending', :at)
+        ")->execute([':slug' => $medSlug, ':inst' => $medTenant->instanceId, ':rf' => $pendingReceiptFile, ':at' => $nowSql]);
+        $platPdo->prepare("
+            INSERT INTO payment_submissions (tenant_slug, tenant_instance_id, submitted_by_email, payment_method, transaction_ref, amount_kes, payer_name, receipt_filename, status, submitted_at)
+            VALUES (:slug, :inst, 'a@cmo.org', 'M-Pesa', 'MPESA-APPR-227', '15000', 'CMO', :rf, 'approved', :at)
+        ")->execute([':slug' => $medSlug, ':inst' => $medTenant->instanceId, ':rf' => $approvedReceiptFile, ':at' => $nowSql]);
+
+        // Simulate deterministic unlink failure during purge
+        $purgeFailInv = TenantManager::purgeTenantWithSummary($medSlug, $medTenant->instanceId, static fn(string $p): bool => false);
+        $minRow = $platPdo->query("SELECT submitted_by_email, payer_name, transaction_ref, notes, receipt_filename FROM payment_submissions WHERE tenant_slug = '{$medSlug}' AND status = 'superseded' LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        $orphans = PlatformAuth::listOrphanedUnapprovedReceipts();
+        assert_true(
+            $purgeFailInv['purged'] === true
+            && $purgeFailInv['unapproved_minimized_count'] >= 1
+            && in_array($pendingReceiptFile, $purgeFailInv['receipts_failed'], true)
+            && ($minRow['submitted_by_email'] ?? '') === '[redacted]'
+            && ($minRow['payer_name'] ?? '') === '[redacted]'
+            && ($minRow['notes'] ?? '') === ''
+            && count($orphans) >= 1,
+            '#227: Purge minimizes unapproved payment metadata and retains failed receipt in durable orphan queue'
+        );
+
+        // Now retry cleanup AFTER tenant directory no longer exists -> deletes orphaned file cleanly while preserving approved receipt
+        $retryRes = PlatformAuth::retryOrphanedReceiptCleanup();
+        clearstatcache(true, $pDir . '/' . $pendingReceiptFile);
+        clearstatcache(true, $pDir . '/' . $approvedReceiptFile);
+        assert_true(
+            $retryRes['receipts_removed'] >= 1
+            && empty($retryRes['receipts_failed'])
+            && !is_file($pDir . '/' . $pendingReceiptFile)
+            && is_file($pDir . '/' . $approvedReceiptFile),
+            '#227: Durable retryOrphanedReceiptCleanup removes failed receipt after tenant purge while preserving approved statutory receipt'
+        );
+        @unlink($pDir . '/' . $approvedReceiptFile);
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

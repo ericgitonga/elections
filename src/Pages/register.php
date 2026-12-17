@@ -8,10 +8,13 @@
 use ElectionEngine\VoteEngine;
 
 ee_start_session(true);
-if (empty($tenant->modules['register'])) {
+if (empty($tenant->modules['register']) || (!$tenant->isDemo && !$tenant->controllerAdultEligibilityConfirmed)) {
     ee_send_security_headers(true);
     http_response_code(404);
-    echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Voter Register Disabled</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:3rem auto;text-align:center;"><div class="card"><h1>Public Voter Register Disabled</h1><p style="margin:0.85rem 0;color:#475569;">The public accredited voter register is not enabled for this election portal.</p><a href="' . htmlspecialchars($tenant->url()) . '" class="btn btn-primary">Return to Portal &rarr;</a></div></main></body></html>';
+    $regReason = empty($tenant->modules['register'])
+        ? 'The public accredited voter register is not enabled for this election portal.'
+        : 'The public accredited voter register is withheld until the Data Controller confirms the Kenya DPA s.33 adult-eligibility / guardian-consent declaration.';
+    echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Voter Register Unavailable</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:3rem auto;text-align:center;"><div class="card"><h1>Public Voter Register Unavailable</h1><p style="margin:0.85rem 0;color:#475569;">' . htmlspecialchars($regReason) . '</p><a href="' . htmlspecialchars($tenant->url()) . '" class="btn btn-primary">Return to Portal &rarr;</a></div></main></body></html>';
     exit;
 }
 $engine = new VoteEngine($tenant);

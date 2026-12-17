@@ -147,6 +147,25 @@ if ($tenant === null) {
 $subPath = strtolower(implode('/', $subSegments));
 $isPractice = false;
 
+// Fail closed with HTTP 503 if an instantiated non-demo SQLite tenant's database file is missing (#231 M-10)
+// Never allow normal web traffic to create a blank replacement database and re-seed voters.
+if (
+    !$tenant->isDemo
+    && $tenant->dbType === 'sqlite'
+    && $subPath !== 'privacy'
+    && $subPath !== 'privacy.php'
+) {
+    clearstatcache(true, $tenant->sqlitePath);
+    if (!is_file($tenant->sqlitePath)) {
+        ee_send_security_headers(true);
+        http_response_code(503);
+        header('Retry-After: 300');
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Election Portal Temporarily Unavailable</title><link rel="stylesheet" href="/assets/css/fonts.css"><link rel="stylesheet" href="/assets/css/style.css"></head><body><main class="main-content" style="max-width:560px;margin:4rem auto;text-align:center;"><div class="card"><h1>503 &mdash; Election Store Unavailable</h1><p style="margin:1rem 0;color:#475569;">The authoritative election database for this organization is currently unavailable. To protect ballot integrity, the portal will not initialize a replacement database automatically. Please contact your Electoral Committee or platform administrator.</p></div></main></body></html>';
+        exit;
+    }
+}
+
 // Media streaming route: /<slug>/media/<filename>
 if (isset($subSegments[0]) && strtolower($subSegments[0]) === 'media' && isset($subSegments[1])) {
     $mediaFile = $subSegments[1];

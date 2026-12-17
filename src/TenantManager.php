@@ -1378,6 +1378,10 @@ class TenantManager {
                     }
                     $pdo->exec('DELETE FROM nominations');
                     $pdo->exec('DELETE FROM nomination_decisions');
+                    $hasNomDispatch = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nominee_dispatch_log' LIMIT 1")->fetchColumn();
+                    if ($hasNomDispatch !== false) {
+                        $pdo->exec('DELETE FROM nominee_dispatch_log');
+                    }
                     $pdo->exec("UPDATE election_settings SET setting_value = '1', updated_at = " . $pdo->quote(date('Y-m-d H:i:s')) . " WHERE setting_key = 'nominations_open'");
                     $pdo->exec("DELETE FROM election_settings WHERE setting_key = 'nominations_processed_at'");
                     $pdo->exec('COMMIT');
@@ -3081,28 +3085,75 @@ class TenantManager {
     }
 
     /**
-     * Purge a tenant directory completely (for post-election 30-day Kenya DPA data minimization)
-     * and retire any pending payment submissions tied to that slug so they can never affect a replacement tenant.
+     * Purge a tenant directory completely (for post-election 30-day Kenya DPA data minimization),
+     * retire pending payment submissions, remove unapproved receipt files on disk, and return
+     * a structured copy-custody completion inventory (#227 M-05).
+     *
+     * @param callable|null $unlinkFn Optional deterministic unlink callback for testing (`fn(string $path): bool`)
+     * @return array{purged: bool, slug: string, retired_pending_count: int, receipts_removed: int, receipts_failed: array<int, string>, approved_retained_count: int, approved_receipts_retained: int, offline_custody_note: string}
      */
-    public static function purgeTenant(string $slug, ?string $expectedInstanceId = null): bool {
+    public static function purgeTenantWithSummary(
+        string $slug,
+        ?string $expectedInstanceId = null,
+        ?callable $unlinkFn = null
+    ): array {
         $slug = strtolower(trim($slug));
-        return self::withTenantLock($slug, static function () use ($slug, $expectedInstanceId): bool {
+        $offlineNote = 'Any previously downloaded CSV dispatch packs, PDF reports, or standalone ZIP exports remain under the organization controller\'s offline custody.';
+        return self::withTenantLock($slug, static function () use ($slug, $expectedInstanceId, $unlinkFn, $offlineNote): array {
             if (!self::tenantExists($slug)) {
-                return false;
+                return [
+                    'purged'                     => false,
+                    'slug'                       => $slug,
+                    'retired_pending_count'      => 0,
+                    'receipts_removed'           => 0,
+                    'receipts_failed'            => [],
+                    'approved_retained_count'    => 0,
+                    'approved_receipts_retained' => 0,
+                    'offline_custody_note'       => $offlineNote,
+                ];
             }
             if ($expectedInstanceId !== null && $expectedInstanceId !== '') {
                 $live = self::loadTenant($slug);
                 if ($live === null || $live->instanceId === '' || !hash_equals($expectedInstanceId, $live->instanceId)) {
-                    return false;
+                    return [
+                        'purged'                     => false,
+                        'slug'                       => $slug,
+                        'retired_pending_count'      => 0,
+                        'receipts_removed'           => 0,
+                        'receipts_failed'            => [],
+                        'approved_retained_count'    => 0,
+                        'approved_receipts_retained' => 0,
+                        'offline_custody_note'       => $offlineNote,
+                    ];
                 }
             }
-            // Canonical lock hierarchy: tenant flock held; retire pending payments before deleting tenant files (never swallow failures)
-            PlatformAuth::retirePendingPaymentsForTenant($slug, 'Organization purged');
+            // Canonical lock hierarchy: tenant flock held; retire pending payments & prune unapproved receipts before deleting tenant files
+            $paySummary = PlatformAuth::retireAndPrunePaymentsForTenant($slug, 'Organization purged', $unlinkFn);
             Database::resetConnections();
             $dir = self::tenantDir($slug);
             self::recursiveDelete($dir);
-            return !is_dir($dir);
+            clearstatcache(true, $dir);
+            return [
+                'purged'                     => !is_dir($dir),
+                'slug'                       => $slug,
+                'retired_pending_count'      => (int)$paySummary['retired_pending_count'],
+                'unapproved_minimized_count' => (int)($paySummary['unapproved_minimized_count'] ?? 0),
+                'receipts_removed'           => (int)$paySummary['receipts_removed'],
+                'receipts_failed'            => is_array($paySummary['receipts_failed']) ? $paySummary['receipts_failed'] : [],
+                'approved_retained_count'    => (int)$paySummary['approved_retained_count'],
+                'approved_receipts_retained' => (int)$paySummary['approved_receipts_retained'],
+                'offline_custody_note'       => $offlineNote,
+            ];
         });
+    }
+
+    /**
+     * Purge a tenant directory completely (for post-election 30-day Kenya DPA data minimization)
+     * and retire any pending payment submissions tied to that slug so they can never affect a replacement tenant.
+     */
+    public static function purgeTenant(string $slug, ?string $expectedInstanceId = null): bool {
+        $summary = self::purgeTenantWithSummary($slug, $expectedInstanceId);
+        return !empty($summary['purged']);
     }
 
     private static function recursiveDelete(string $path): void {
@@ -3247,7 +3298,7 @@ class TenantManager {
                 if (!$zip->addFromString('elections_secrets.example.php', "<?php\nreturn [\n    'APP_ENV' => 'production',\n    'SINGLE_TENANT_SLUG' => '{$slug}',\n    'APP_CANONICAL_ORIGIN' => 'https://vote.your-organization.org', // REQUIRED: set to your dedicated HTTPS domain\n    'PLATFORM_ADMIN_HASH' => '', // Generate with password_hash()\n];\n")) {
                     throw new RuntimeException('Failed to write example secrets file to export archive.');
                 }
-                if (!$zip->addFromString('README-DEPLOY.txt', "Standalone Deployment Pack for {$tenant->orgName} ({$slug})\n\n1. Deploy the Societies Elections codebase to your PHP 8.2+ web root (e.g. html/).\n2. Copy tenants/{$slug}/ from this archive into your outside-webroot tenants directory (by default ../tenants/{$slug}/ when the app lives under html/, or the path set in EE_TENANTS_DIR).\n3. Configure ../elections_secrets.php with SINGLE_TENANT_SLUG='{$slug}' AND APP_CANONICAL_ORIGIN='https://your-dedicated-domain' (APP_CANONICAL_ORIGIN takes top precedence over APP_URL) so all voting links point to your own domain.\n4. Verify /api/health returns HTTP 200 with storage_isolated=true.\n" . $envSnippet)) {
+                if (!$zip->addFromString('README-DEPLOY.txt', "Standalone Deployment Pack for {$tenant->orgName} ({$slug})\n\n1. Deploy the Societies Elections codebase to your PHP 8.2+ web root (e.g. html/).\n2. Copy tenants/{$slug}/ from this archive into your outside-webroot tenants directory (by default ../tenants/{$slug}/ when the app lives under html/, or the path set in EE_TENANTS_DIR).\n3. Configure ../elections_secrets.php with SINGLE_TENANT_SLUG='{$slug}' AND APP_CANONICAL_ORIGIN='https://your-dedicated-domain' (APP_CANONICAL_ORIGIN takes top precedence over APP_URL) so all voting links point to your own domain.\n4. Run `php scripts/init_tenant_db.php {$slug}` once on the target host to initialize election.sqlite and seed voters (normal web requests fail closed if election.sqlite is missing).\n5. Verify /api/health returns HTTP 200 with storage_isolated=true.\n" . $envSnippet)) {
                     throw new RuntimeException('Failed to write README to export archive.');
                 }
 

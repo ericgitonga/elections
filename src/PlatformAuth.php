@@ -11,6 +11,7 @@ use PDO;
  */
 class PlatformAuth {
     public const CURRENT_PRIVACY_POLICY_VERSION = '2026-12-16-dpa-v1';
+    public const CURRENT_DPA_TERMS_VERSION = '2026-12-17-dpa-terms-v1';
 
     private static function pdo(): PDO {
         return Database::forPlatform();
@@ -28,7 +29,9 @@ class PlatformAuth {
         string $createdBy = 'admin',
         bool $autoApprove = true,
         string $policyVersion = '',
-        ?string $consentAcceptedAt = null
+        ?string $consentAcceptedAt = null,
+        string $dpaTermsVersion = '',
+        ?string $dpaTermsAcceptedAt = null
     ): array {
         $email = self::normalizeEmail($email);
         $fullName = trim($fullName);
@@ -59,10 +62,15 @@ class PlatformAuth {
         if ($effPolicyVersion !== '' && $effConsentAt === null) {
             $effConsentAt = $now;
         }
+        $effTermsVersion = trim($dpaTermsVersion);
+        $effTermsAt = $dpaTermsAcceptedAt;
+        if ($effTermsVersion !== '' && $effTermsAt === null) {
+            $effTermsAt = $now;
+        }
 
         $stmt = $pdo->prepare('
-            INSERT INTO platform_users (email, full_name, organization_hint, password_hash, role, status, created_by, created_at, approved_at, policy_version, consent_accepted_at)
-            VALUES (:email, :name, :org, :hash, :role, :status, :created_by, :created_at, :approved_at, :policy_ver, :consent_at)
+            INSERT INTO platform_users (email, full_name, organization_hint, password_hash, role, status, created_by, created_at, approved_at, policy_version, consent_accepted_at, dpa_terms_version, dpa_terms_accepted_at)
+            VALUES (:email, :name, :org, :hash, :role, :status, :created_by, :created_at, :approved_at, :policy_ver, :consent_at, :terms_ver, :terms_at)
         ');
         $stmt->execute([
             ':email'       => $email,
@@ -76,13 +84,15 @@ class PlatformAuth {
             ':approved_at' => $autoApprove ? $now : null,
             ':policy_ver'  => mb_substr($effPolicyVersion, 0, 64),
             ':consent_at'  => $effConsentAt,
+            ':terms_ver'   => mb_substr($effTermsVersion, 0, 64),
+            ':terms_at'    => $effTermsAt,
         ]);
 
         return self::getUserById((int)$pdo->lastInsertId()) ?? [];
     }
 
     public static function getUserById(int $id): ?array {
-        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at FROM platform_users WHERE id = :id LIMIT 1');
+        $stmt = self::pdo()->prepare('SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at, dpa_terms_version, dpa_terms_accepted_at FROM platform_users WHERE id = :id LIMIT 1');
         $stmt->execute([':id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row ?: null;
@@ -90,7 +100,7 @@ class PlatformAuth {
 
     public static function listUsers(): array {
         return self::pdo()->query('
-            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at
+            SELECT id, email, full_name, organization_hint, role, status, created_by, created_at, approved_at, session_version, policy_version, consent_accepted_at, dpa_terms_version, dpa_terms_accepted_at
             FROM platform_users
             ORDER BY CASE status WHEN \'pending\' THEN 0 WHEN \'approved\' THEN 1 ELSE 2 END, id DESC
         ')->fetchAll(PDO::FETCH_ASSOC);
@@ -209,34 +219,39 @@ class PlatformAuth {
             return 'Please enter your full name separated by a space.';
         }
 
-        // 5. Atomic DB-backed multi-tier registration rate limits (<=2/15m per IP, <=5/24h per IP, <=15/1h global)
-        if (!self::reserveRegistrationRateLimits($clientIp)) {
-            return 'Too many registration requests right now. Please wait before trying again.';
-        }
-
-        // 6. Single-use nonce replay lock
-        $pdo = self::pdo();
-        $nonceHash = hash('sha256', $nonce);
-        try {
-            $ins = $pdo->prepare('INSERT INTO form_nonces (nonce_hash, used_at) VALUES (:h, :at)');
-            $ins->execute([':h' => $nonceHash, ':at' => time()]);
-            $pdo->prepare('DELETE FROM form_nonces WHERE used_at < :old')->execute([':old' => time() - 86400]);
-        } catch (\Throwable $e) {
-            return 'This registration form has already been submitted. Please refresh to submit another.';
+        // 5 & 6. Atomic single-transaction nonce replay lock + multi-tier registration rate-limit reservation (#223 M-01)
+        // Checking form_nonces FIRST ensures replayed tokens never consume IP or global rate-limit quota,
+        // and rolling back on rate-limit denial ensures unused nonces are never burned.
+        $slotErr = self::reserveRegistrationNonceAndRateLimits($nonce, $clientIp);
+        if ($slotErr !== null) {
+            return $slotErr;
         }
 
         return null;
     }
 
     /**
-     * Atomically enforce per-IP 15m (<=2), per-IP 24h (<=5), and global 1h (<=15) registration limits.
+     * Atomically enforce single-use nonce replay lock AND per-IP 15m (<=2), per-IP 24h (<=5),
+     * and global 1h (<=15) registration limits inside a single BEGIN IMMEDIATE transaction (#223 M-01).
+     * Returns null on success or a user-facing rejection message on denial.
      */
-    private static function reserveRegistrationRateLimits(string $clientIp): bool {
+    private static function reserveRegistrationNonceAndRateLimits(string $nonce, string $clientIp): ?string {
         $pdo = self::pdo();
         $now = time();
+        $nonceHash = hash('sha256', $nonce);
         $clientKey = hash_hmac('sha256', 'self_register:' . $clientIp, EE_PLATFORM_SECRET);
         $pdo->exec('BEGIN IMMEDIATE');
         try {
+            $pdo->prepare('DELETE FROM form_nonces WHERE used_at < :old')
+                ->execute([':old' => $now - 86400]);
+
+            $nonceStmt = $pdo->prepare('SELECT 1 FROM form_nonces WHERE nonce_hash = :h LIMIT 1');
+            $nonceStmt->execute([':h' => $nonceHash]);
+            if ($nonceStmt->fetchColumn() !== false) {
+                $pdo->exec('ROLLBACK');
+                return 'This registration form has already been submitted. Please refresh to submit another.';
+            }
+
             $pdo->prepare("DELETE FROM auth_attempts WHERE scope = 'self_register' AND attempted_at < :cutoff")
                 ->execute([':cutoff' => $now - 86400]);
 
@@ -244,31 +259,34 @@ class PlatformAuth {
             $stmt15->execute([':ck' => $clientKey, ':since' => $now - 900]);
             if ((int)$stmt15->fetchColumn() >= 2) {
                 $pdo->exec('ROLLBACK');
-                return false;
+                return 'Too many registration requests right now. Please wait before trying again.';
             }
 
             $stmt24 = $pdo->prepare("SELECT COUNT(*) FROM auth_attempts WHERE scope = 'self_register' AND client_key = :ck AND attempted_at >= :since");
             $stmt24->execute([':ck' => $clientKey, ':since' => $now - 86400]);
             if ((int)$stmt24->fetchColumn() >= 5) {
                 $pdo->exec('ROLLBACK');
-                return false;
+                return 'Too many registration requests right now. Please wait before trying again.';
             }
 
             $stmtGlobal = $pdo->prepare("SELECT COUNT(*) FROM auth_attempts WHERE scope = 'self_register' AND attempted_at >= :since");
             $stmtGlobal->execute([':since' => $now - 3600]);
             if ((int)$stmtGlobal->fetchColumn() >= 15) {
                 $pdo->exec('ROLLBACK');
-                return false;
+                return 'Too many registration requests right now. Please wait before trying again.';
             }
+
+            $pdo->prepare('INSERT INTO form_nonces (nonce_hash, used_at) VALUES (:h, :at)')
+                ->execute([':h' => $nonceHash, ':at' => $now]);
 
             $pdo->prepare("INSERT INTO auth_attempts (scope, client_key, attempted_at) VALUES ('self_register', :ck, :at)")
                 ->execute([':ck' => $clientKey, ':at' => $now]);
 
             $pdo->exec('COMMIT');
-            return true;
+            return null;
         } catch (\Throwable $e) {
             @$pdo->exec('ROLLBACK');
-            return false;
+            return 'Unable to verify registration request right now. Please refresh and try again.';
         }
     }
 
@@ -863,18 +881,292 @@ class PlatformAuth {
         });
     }
 
+    /**
+     * Retire pending payment submissions for a purged tenant, remove unapproved receipt files on disk
+     * (while preserving approved receipts under 7-year statutory tax record rules), and return a
+     * structured completion inventory (#227 M-05).
+     *
+     * @param callable|null $unlinkFn Optional deterministic unlink callback for testing (`fn(string $path): bool`)
+     * @return array{retired_pending_count: int, receipts_removed: int, receipts_failed: array<int, string>, approved_retained_count: int, approved_receipts_retained: int}
+     */
+    public static function retireAndPrunePaymentsForTenant(
+        string $tenantSlug,
+        string $reason = 'Organization purged',
+        ?callable $unlinkFn = null
+    ): array {
+        $slug = strtolower(trim($tenantSlug));
+        $now = date('Y-m-d H:i:s');
+        $pdo = self::pdo();
+
+        $retiredPending = 0;
+        $approvedRetainedCount = 0;
+        $approvedReceiptsRetained = 0;
+        $candidateFiles = [];
+
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $stmt = $pdo->prepare("
+                UPDATE payment_submissions
+                SET status = 'superseded', review_note = :note, reviewed_at = :at
+                WHERE tenant_slug = :slug AND status = 'pending'
+            ");
+            $stmt->execute([
+                ':note' => mb_substr($reason, 0, 300),
+                ':at'   => $now,
+                ':slug' => $slug,
+            ]);
+            $retiredPending = $stmt->rowCount();
+
+            // Minimize non-statutory personal metadata on all unapproved payment submissions for the purged tenant (#227 M-05)
+            $minStmt = $pdo->prepare("
+                UPDATE payment_submissions
+                SET submitted_by_email = '[redacted]',
+                    payer_name = '[redacted]',
+                    transaction_ref = '[redacted]',
+                    notes = ''
+                WHERE tenant_slug = :slug AND status != 'approved'
+            ");
+            $minStmt->execute([':slug' => $slug]);
+            $unapprovedMinimized = $minStmt->rowCount();
+
+            $appStmt = $pdo->prepare("
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN receipt_filename IS NOT NULL AND receipt_filename != '' THEN 1 ELSE 0 END) AS with_receipt
+                FROM payment_submissions
+                WHERE tenant_slug = :slug AND status = 'approved'
+            ");
+            $appStmt->execute([':slug' => $slug]);
+            $appRow = $appStmt->fetch(PDO::FETCH_ASSOC);
+            $approvedRetainedCount = (int)($appRow['total'] ?? 0);
+            $approvedReceiptsRetained = (int)($appRow['with_receipt'] ?? 0);
+
+            $nonAppStmt = $pdo->prepare("
+                SELECT id, receipt_filename
+                FROM payment_submissions
+                WHERE tenant_slug = :slug
+                  AND status != 'approved'
+                  AND receipt_filename IS NOT NULL
+                  AND receipt_filename != ''
+            ");
+            $nonAppStmt->execute([':slug' => $slug]);
+            foreach ($nonAppStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $fname = trim((string)($row['receipt_filename'] ?? ''));
+                if ($fname === '') {
+                    continue;
+                }
+                if (!isset($candidateFiles[$fname])) {
+                    $candidateFiles[$fname] = [];
+                }
+                $candidateFiles[$fname][] = (int)$row['id'];
+            }
+
+            // Never delete a receipt filename that is still referenced by any approved statutory tax record
+            if (!empty($candidateFiles)) {
+                $refStmt = $pdo->prepare("SELECT 1 FROM payment_submissions WHERE receipt_filename = :fn AND status = 'approved' LIMIT 1");
+                foreach (array_keys($candidateFiles) as $fname) {
+                    $refStmt->execute([':fn' => $fname]);
+                    if ($refStmt->fetchColumn() !== false) {
+                        unset($candidateFiles[$fname]);
+                    }
+                }
+            }
+            $pdo->exec('COMMIT');
+        } catch (\Throwable $e) {
+            @$pdo->exec('ROLLBACK');
+            throw $e;
+        }
+
+        $receiptsRemoved = 0;
+        $receiptsFailed = [];
+        $clearedRowIds = [];
+
+        if (!empty($candidateFiles)) {
+            $proofsDir = realpath(self::paymentProofsDir());
+            $doUnlink = $unlinkFn ?? static fn(string $p): bool => @unlink($p);
+
+            foreach ($candidateFiles as $fname => $rowIds) {
+                if (!preg_match('/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf)$/i', $fname)) {
+                    $receiptsFailed[] = $fname;
+                    continue;
+                }
+                if ($proofsDir === false) {
+                    $receiptsFailed[] = $fname;
+                    continue;
+                }
+                $fullPath = $proofsDir . DIRECTORY_SEPARATOR . $fname;
+                clearstatcache(true, $fullPath);
+                if (!is_file($fullPath)) {
+                    // File already absent on disk — clear stale reference cleanly
+                    foreach ($rowIds as $rid) {
+                        $clearedRowIds[] = $rid;
+                    }
+                    continue;
+                }
+                $realFull = realpath($fullPath);
+                if ($realFull === false || !str_starts_with($realFull, $proofsDir . DIRECTORY_SEPARATOR)) {
+                    $receiptsFailed[] = $fname;
+                    continue;
+                }
+                $removed = (bool)$doUnlink($realFull);
+                clearstatcache(true, $realFull);
+                if ($removed && !is_file($realFull)) {
+                    $receiptsRemoved++;
+                    foreach ($rowIds as $rid) {
+                        $clearedRowIds[] = $rid;
+                    }
+                } else {
+                    $receiptsFailed[] = $fname;
+                }
+            }
+
+            if (!empty($clearedRowIds)) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $clrStmt = $pdo->prepare('UPDATE payment_submissions SET receipt_filename = NULL WHERE id = :id AND status != \'approved\'');
+                    foreach (array_unique($clearedRowIds) as $rid) {
+                        $clrStmt->execute([':id' => $rid]);
+                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $clrErr) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $clrErr;
+                }
+            }
+        }
+
+        return [
+            'retired_pending_count'      => $retiredPending,
+            'unapproved_minimized_count' => $unapprovedMinimized,
+            'receipts_removed'           => $receiptsRemoved,
+            'receipts_failed'            => $receiptsFailed,
+            'approved_retained_count'    => $approvedRetainedCount,
+            'approved_receipts_retained' => $approvedReceiptsRetained,
+        ];
+    }
+
+    /**
+     * List unapproved payment submissions that still reference a receipt file pending cleanup
+     * (durable retry queue independent of tenant directory existence — #227 M-05).
+     *
+     * @return array<int, array{id: int, tenant_slug: string, status: string, receipt_filename: string}>
+     */
+    public static function listOrphanedUnapprovedReceipts(): array {
+        $rows = self::pdo()->query("
+            SELECT id, tenant_slug, status, receipt_filename
+            FROM payment_submissions
+            WHERE status IN ('superseded', 'rejected')
+              AND receipt_filename IS NOT NULL
+              AND receipt_filename != ''
+            ORDER BY id DESC
+        ")->fetchAll(PDO::FETCH_ASSOC);
+        $out = [];
+        foreach ($rows as $r) {
+            $slug = strtolower(trim((string)($r['tenant_slug'] ?? '')));
+            // Include superseded rows (purged/replaced) or rejected rows whose tenant directory no longer exists
+            if ((string)$r['status'] === 'superseded' || ($slug !== '' && !TenantManager::tenantExists($slug))) {
+                $out[] = [
+                    'id'               => (int)$r['id'],
+                    'tenant_slug'      => $slug,
+                    'status'           => (string)$r['status'],
+                    'receipt_filename' => (string)$r['receipt_filename'],
+                ];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Retry deletion of any orphaned unapproved payment receipt files independent of tenant directory existence (#227 M-05).
+     *
+     * @param callable|null $unlinkFn Optional deterministic unlink callback for testing (`fn(string $path): bool`)
+     * @return array{receipts_removed: int, receipts_failed: array<int, string>, cleared_rows: int}
+     */
+    public static function retryOrphanedReceiptCleanup(?callable $unlinkFn = null): array {
+        $orphans = self::listOrphanedUnapprovedReceipts();
+        if (empty($orphans)) {
+            return ['receipts_removed' => 0, 'receipts_failed' => [], 'cleared_rows' => 0];
+        }
+        $pdo = self::pdo();
+        $byFile = [];
+        foreach ($orphans as $o) {
+            $fn = trim($o['receipt_filename']);
+            if ($fn === '') {
+                continue;
+            }
+            $byFile[$fn][] = (int)$o['id'];
+        }
+
+        // Guard against any filename also referenced by an approved statutory tax record
+        $refStmt = $pdo->prepare("SELECT 1 FROM payment_submissions WHERE receipt_filename = :fn AND status = 'approved' LIMIT 1");
+        foreach (array_keys($byFile) as $fn) {
+            $refStmt->execute([':fn' => $fn]);
+            if ($refStmt->fetchColumn() !== false) {
+                unset($byFile[$fn]);
+            }
+        }
+
+        $proofsDir = realpath(self::paymentProofsDir());
+        $doUnlink = $unlinkFn ?? static fn(string $p): bool => @unlink($p);
+        $removedCount = 0;
+        $failedFiles = [];
+        $clearedRowIds = [];
+
+        foreach ($byFile as $fname => $rowIds) {
+            if (!preg_match('/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf)$/i', $fname) || $proofsDir === false) {
+                $failedFiles[] = $fname;
+                continue;
+            }
+            $fullPath = $proofsDir . DIRECTORY_SEPARATOR . $fname;
+            clearstatcache(true, $fullPath);
+            if (!is_file($fullPath)) {
+                foreach ($rowIds as $rid) {
+                    $clearedRowIds[] = $rid;
+                }
+                continue;
+            }
+            $realFull = realpath($fullPath);
+            if ($realFull === false || !str_starts_with($realFull, $proofsDir . DIRECTORY_SEPARATOR)) {
+                $failedFiles[] = $fname;
+                continue;
+            }
+            $removed = (bool)$doUnlink($realFull);
+            clearstatcache(true, $realFull);
+            if ($removed && !is_file($realFull)) {
+                $removedCount++;
+                foreach ($rowIds as $rid) {
+                    $clearedRowIds[] = $rid;
+                }
+            } else {
+                $failedFiles[] = $fname;
+            }
+        }
+
+        $clearedRows = 0;
+        if (!empty($clearedRowIds)) {
+            $pdo->exec('BEGIN IMMEDIATE');
+            try {
+                $clrStmt = $pdo->prepare("UPDATE payment_submissions SET receipt_filename = NULL WHERE id = :id AND status != 'approved'");
+                foreach (array_unique($clearedRowIds) as $rid) {
+                    $clrStmt->execute([':id' => $rid]);
+                    $clearedRows += $clrStmt->rowCount();
+                }
+                $pdo->exec('COMMIT');
+            } catch (\Throwable $e) {
+                @$pdo->exec('ROLLBACK');
+                throw $e;
+            }
+        }
+
+        return [
+            'receipts_removed' => $removedCount,
+            'receipts_failed'  => $failedFiles,
+            'cleared_rows'     => $clearedRows,
+        ];
+    }
+
     public static function retirePendingPaymentsForTenant(string $tenantSlug, string $reason = 'Organization purged'): int {
-        $stmt = self::pdo()->prepare("
-            UPDATE payment_submissions
-            SET status = 'superseded', review_note = :note, reviewed_at = :at
-            WHERE tenant_slug = :slug AND status = 'pending'
-        ");
-        $stmt->execute([
-            ':note' => mb_substr($reason, 0, 300),
-            ':at'   => date('Y-m-d H:i:s'),
-            ':slug' => strtolower(trim($tenantSlug)),
-        ]);
-        return $stmt->rowCount();
+        $summary = self::retireAndPrunePaymentsForTenant($tenantSlug, $reason);
+        return (int)$summary['retired_pending_count'];
     }
 
     public static function getPaymentSubmission(int $id): ?array {

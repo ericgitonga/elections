@@ -360,6 +360,98 @@ HTML;
     }
 
     /**
+     * Build the Returning Officer's standard nomination congratulation, accept/decline ask,
+     * and photo + write-up request email (#216).
+     *
+     * @param array<string, mixed> $nominee
+     * @return array{to: string, subject: string, text: string, html: string, member_name: string, position_title: string}
+     */
+    public static function buildNomineeNotificationEmail(TenantConfig $tenant, array $nominee): array {
+        $to = trim((string)($nominee['email'] ?? ''));
+        $memberName = trim((string)($nominee['member_name'] ?? 'Accredited Member'));
+        $positionTitle = trim((string)($nominee['position_title'] ?? 'Office'));
+        $safeStem = preg_replace('/[^A-Za-z0-9]+/', '_', $memberName);
+        $safeStem = trim((string)$safeStem, '_') ?: 'Nominee';
+
+        $subject = sprintf('%s — Congratulations on Your Nomination (%s)', $tenant->orgName, $positionTitle);
+
+        $textLines = [
+            "Dear {$memberName},",
+            '',
+            "Congratulations! You have been nominated for the position of {$positionTitle} in the {$tenant->orgName} — {$tenant->electionTitle}.",
+            '',
+            'Please reply to this email to let the Returning Officer know whether you ACCEPT or DECLINE this nomination.',
+            '',
+            'If you accept your nomination, please also share the following in your reply so we can prepare the official Candidates Profile page ahead of voting:',
+            "  1. A brief write-up introducing yourself and your goals in office (in your reply, plain text .txt, or Word .docx — suggested filename: {$safeStem}.txt)",
+            "  2. A clear passport-style photograph (JPEG, PNG, or WebP — suggested filename: {$safeStem}.jpg)",
+            '',
+            "If you have any questions, please reach out to {$tenant->contactLabel}.",
+            '',
+            "— Returning Officer, {$tenant->orgName}",
+        ];
+        $text = implode("\n", $textLines);
+
+        $escOrg = htmlspecialchars($tenant->orgName, ENT_QUOTES, 'UTF-8');
+        $escTitle = htmlspecialchars($tenant->electionTitle, ENT_QUOTES, 'UTF-8');
+        $escName = htmlspecialchars($memberName, ENT_QUOTES, 'UTF-8');
+        $escPos = htmlspecialchars($positionTitle, ENT_QUOTES, 'UTF-8');
+        $escStem = htmlspecialchars($safeStem, ENT_QUOTES, 'UTF-8');
+        $escContact = htmlspecialchars($tenant->contactLabel, ENT_QUOTES, 'UTF-8');
+        $primary = htmlspecialchars($tenant->primaryColor, ENT_QUOTES, 'UTF-8');
+        $accent = htmlspecialchars($tenant->accentColor, ENT_QUOTES, 'UTF-8');
+
+        $html = <<<HTML
+<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:580px;margin:0 auto;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+  <div style="background:{$primary};color:#ffffff;padding:20px 24px;border-bottom:4px solid {$accent};">
+    <div style="font-size:18px;font-weight:700;">{$escOrg}</div>
+    <div style="font-size:13px;opacity:0.9;margin-top:4px;">Returning Officer &mdash; {$escTitle}</div>
+  </div>
+  <div style="padding:24px;">
+    <p style="margin:0 0 14px;">Dear <strong>{$escName}</strong>,</p>
+    <p style="margin:0 0 14px;line-height:1.55;"><strong>Congratulations!</strong> You have been nominated for the position of <strong>{$escPos}</strong> in the <strong>{$escOrg} &mdash; {$escTitle}</strong>.</p>
+    <p style="margin:0 0 14px;line-height:1.55;">Please reply to this email to let the Returning Officer know whether you <strong>ACCEPT</strong> or <strong>DECLINE</strong> this nomination.</p>
+    <p style="margin:0 0 10px;line-height:1.55;">If you accept your nomination, please also share the following in your reply so we can prepare the official Candidates Profile page ahead of voting:</p>
+    <ul style="margin:0 0 16px;padding-left:20px;line-height:1.6;">
+      <li><strong>Brief Write-Up of Your Goals in Office</strong> (in your reply, TXT, or Word DOCX &mdash; suggested filename: <code>{$escStem}.txt</code>)</li>
+      <li><strong>Passport Photograph</strong> (JPEG, PNG, or WebP &mdash; suggested filename: <code>{$escStem}.jpg</code>)</li>
+    </ul>
+    <p style="font-size:12px;color:#475569;margin:0;">If you have any questions, please reach out to {$escContact}.</p>
+    <p style="font-size:12px;color:#475569;margin:10px 0 0;">&mdash; Returning Officer, {$escOrg}</p>
+  </div>
+</div>
+HTML;
+
+        return [
+            'to'             => $to,
+            'subject'        => $subject,
+            'text'           => $text,
+            'html'           => $html,
+            'member_name'    => $memberName,
+            'position_title' => $positionTitle,
+        ];
+    }
+
+    /**
+     * Send (or simulate in Demo/Preview) the Returning Officer's nomination congratulation,
+     * accept/decline inquiry, and photo/write-up request email to a nominee (#216).
+     *
+     * @param array<string, mixed> $nominee
+     * @return array{ok: bool, status: string, transport: string, message: string, preview: array<string, string>}
+     */
+    public static function sendNomineeNotification(TenantConfig $tenant, array $nominee): array {
+        $email = self::buildNomineeNotificationEmail($tenant, $nominee);
+        return self::deliverNomineeEmail(
+            $tenant,
+            $email,
+            'Returning Officer',
+            'Nomination notice emails unlock once this organization is activated from Unpaid Sandbox mode.',
+            'Nomination congratulation & acceptance notice',
+            'Outbound email relay is not configured on this server. Configure SMTP/Resend to email nominees directly.'
+        );
+    }
+
+    /**
      * Send (or simulate in Demo/Preview) a passport photo & goals write-up request email to an accepted nominee.
      *
      * @param array<string, mixed> $nominee
@@ -367,6 +459,30 @@ HTML;
      */
     public static function sendNomineeProfileRequest(TenantConfig $tenant, array $nominee): array {
         $email = self::buildNomineeProfileRequestEmail($tenant, $nominee);
+        return self::deliverNomineeEmail(
+            $tenant,
+            $email,
+            'Electoral Committee',
+            'Nominee profile request emails unlock once this organization is activated from Unpaid Sandbox mode.',
+            'Photo & goals request',
+            'Outbound email relay is not configured on this server. Copy the Accepted Nominees checklist or configure SMTP/Resend.'
+        );
+    }
+
+    /**
+     * Shared validated transport dispatcher for nominee outreach emails.
+     *
+     * @param array{to: string, subject: string, text: string, html: string, member_name: string, position_title: string} $email
+     * @return array{ok: bool, status: string, transport: string, message: string, preview: array<string, string>}
+     */
+    private static function deliverNomineeEmail(
+        TenantConfig $tenant,
+        array $email,
+        string $senderRoleLabel,
+        string $lockedMessage,
+        string $label,
+        string $unconfiguredMessage
+    ): array {
         $to = $email['to'];
         if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
             return [
@@ -384,7 +500,7 @@ HTML;
                 'ok'        => false,
                 'status'    => 'locked',
                 'transport' => 'locked_sandbox',
-                'message'   => 'Nominee profile request emails unlock once this organization is activated from Unpaid Sandbox mode.',
+                'message'   => $lockedMessage,
                 'preview'   => $email,
             ];
         }
@@ -393,7 +509,7 @@ HTML;
                 'ok'        => true,
                 'status'    => 'simulated',
                 'transport' => 'demo_simulator',
-                'message'   => "Demo photo & goals request simulated for {$email['member_name']} ({$to}).",
+                'message'   => "Demo {$label} simulated for {$email['member_name']} ({$to}).",
                 'preview'   => $email,
             ];
         }
@@ -408,7 +524,7 @@ HTML;
                 'preview'   => $email,
             ];
         }
-        $fromName = self::stripHeaderControls($tenant->orgName . ' Electoral Committee');
+        $fromName = self::stripHeaderControls($tenant->orgName . ' ' . $senderRoleLabel);
         $fromHeader = self::formatAddressHeader($fromName, $fromEmail);
         $encodedSubject = self::encodeMimeHeader(self::stripHeaderControls($email['subject']));
 
@@ -429,7 +545,7 @@ HTML;
                 'ok'        => $err === null,
                 'status'    => $err === null ? 'sent' : 'failed',
                 'transport' => 'smtp',
-                'message'   => $err === null ? "Photo & goals request emailed to {$email['member_name']} ({$to})." : "SMTP delivery failed: {$err}",
+                'message'   => $err === null ? "{$label} emailed to {$email['member_name']} ({$to})." : "SMTP delivery failed: {$err}",
                 'preview'   => $email,
             ];
         }
@@ -460,7 +576,7 @@ HTML;
                 'status'    => ($httpCode >= 200 && $httpCode < 300) ? 'sent' : 'failed',
                 'transport' => 'resend',
                 'message'   => ($httpCode >= 200 && $httpCode < 300)
-                    ? "Photo & goals request emailed via Resend to {$to}."
+                    ? "{$label} emailed via Resend to {$to}."
                     : "Resend relay returned HTTP {$httpCode}.",
                 'preview'   => $email,
             ];
@@ -477,7 +593,7 @@ HTML;
                 'ok'        => $sent,
                 'status'    => $sent ? 'sent' : 'failed',
                 'transport' => 'php_mail',
-                'message'   => $sent ? "Photo & goals request handed to server mail relay for {$to}." : "Server mail() failed for {$to}.",
+                'message'   => $sent ? "{$label} handed to server mail relay for {$to}." : "Server mail() failed for {$to}.",
                 'preview'   => $email,
             ];
         }
@@ -486,7 +602,7 @@ HTML;
             'ok'        => false,
             'status'    => 'unconfigured',
             'transport' => 'unconfigured',
-            'message'   => 'Outbound email relay is not configured on this server. Copy the Accepted Nominees checklist or configure SMTP/Resend.',
+            'message'   => $unconfiguredMessage,
             'preview'   => $email,
         ];
     }

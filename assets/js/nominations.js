@@ -363,6 +363,15 @@ document.addEventListener('DOMContentLoaded', function () {
                     badge.className = 'status-pill nom-status-badge nom-status-' + newStatus;
                     badge.textContent = newStatus === 'accepted' ? 'Accepted' : (newStatus === 'declined' ? 'Declined' : 'Pending');
                 }
+                var noticeBtn = row.querySelector('.nom-notice-btn');
+                if (noticeBtn) {
+                    noticeBtn.disabled = (newStatus === 'declined');
+                    if (newStatus === 'declined') {
+                        noticeBtn.setAttribute('title', 'Declined nominees are not emailed');
+                    } else {
+                        noticeBtn.removeAttribute('title');
+                    }
+                }
                 updateSummaryCounters(data.summary);
                 showToast(data.message || 'Decision saved.', false);
             }).catch(function () {

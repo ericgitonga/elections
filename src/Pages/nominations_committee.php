@@ -161,7 +161,8 @@ $flashOk = (string)ee_session_get($sessKey, 'nomc_flash_ok', '');
 $flashErr = (string)ee_session_get($sessKey, 'nomc_flash_err', '');
 $lastUploadReport = ee_session_get($sessKey, 'nomc_upload_report', null);
 $lastEmailPreview = ee_session_get($sessKey, 'nomc_email_preview', null);
-ee_session_unset($sessKey, 'nomc_flash_ok', 'nomc_flash_err', 'nomc_upload_report', 'nomc_email_preview');
+$lastNoticePreview = ee_session_get($sessKey, 'nomc_notice_preview', null);
+ee_session_unset($sessKey, 'nomc_flash_ok', 'nomc_flash_err', 'nomc_upload_report', 'nomc_email_preview', 'nomc_notice_preview');
 
 // Authenticated Electoral Committee POST Actions
 if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['committee_action'])) {
@@ -211,6 +212,184 @@ if ($isAuthenticated && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($
                 }
                 $nomEngine->submitNominationForm(0, [$posId => [$nomId]], 'committee');
                 ee_session_set($sessKey, 'nomc_flash_ok', 'Committee / floor nomination recorded on the register.');
+                break;
+
+            case 'send_nominee_notice':
+                $anchor = '#nominations-register';
+                $scope = trim((string)($_POST['notice_scope'] ?? 'single'));
+                $targetPos = trim((string)($_POST['position_id'] ?? ''));
+                $targetNomId = (int)($_POST['nominee_voter_id'] ?? 0);
+
+                // Acquire tenant lock strictly to validate mutable state and snapshot recipients;
+                // never hold exclusive flock across synchronous outbound SMTP/Resend network calls.
+                $snapshotNoticeTargetsFn = static function () use ($tenant, $nomEngine, $scope, $targetPos, $targetNomId): array {
+                    $activeTenant = $tenant;
+                    $activeNom = $nomEngine;
+                    if (!$tenant->isDemo && is_file($tenant->tenantDir . '/config.json')) {
+                        $reloaded = \ElectionEngine\TenantManager::loadTenant($tenant->tenantId, $tenant->baseUrlPath);
+                        if ($reloaded === null) {
+                            throw new ElectionRuleException('Target organization portal no longer exists.');
+                        }
+                        $activeTenant = $reloaded;
+                        $activeNom = new NominationEngine($reloaded);
+                    }
+                    $activeNom->assertNominationsMutable('Nominee notification emails');
+                    $reg = $activeNom->getCommitteeNominationsByPosition();
+
+                    $targets = [];
+                    foreach ($reg['positions'] as $posBlock) {
+                        foreach ($posBlock['nominees'] as $nom) {
+                            if ($nom['status'] === 'declined') {
+                                continue;
+                            }
+                            if ($scope === 'single') {
+                                if ($posBlock['position_id'] !== $targetPos || (int)$nom['nominee_voter_id'] !== $targetNomId) {
+                                    continue;
+                                }
+                            } else {
+                                if ($nom['notified_at'] !== '' || $nom['email'] === '') {
+                                    continue;
+                                }
+                            }
+                            $targets[] = [
+                                'position_id'    => $posBlock['position_id'],
+                                'position_title' => $posBlock['position_title'],
+                                'nom'            => $nom,
+                            ];
+                        }
+                    }
+                    return [
+                        'tenant'  => $activeTenant,
+                        'nom'     => $activeNom,
+                        'targets' => $targets,
+                    ];
+                };
+
+                $snapshot = $tenant->isDemo
+                    ? $snapshotNoticeTargetsFn()
+                    : \ElectionEngine\TenantManager::withTenantLock($tenant->tenantId, $snapshotNoticeTargetsFn);
+                /** @var \ElectionEngine\TenantConfig $activeTenant */
+                $activeTenant = $snapshot['tenant'];
+                /** @var NominationEngine $activeNom */
+                $activeNom = $snapshot['nom'];
+                $expectedInstanceId = $activeTenant->instanceId;
+
+                $sent = 0;
+                $failed = 0;
+                $skipped = 0;
+                $firstErr = '';
+                $preview = null;
+
+                foreach ($snapshot['targets'] as $item) {
+                    $nom = $item['nom'];
+                    $posId = (string)$item['position_id'];
+                    $nomVoterId = (int)$nom['nominee_voter_id'];
+
+                    // Revalidate tenant instance, mutability, and live nominee status right before each send
+                    $revalidateNoticeFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId, $scope): ?array {
+                        $curTenant = $activeTenant;
+                        $curNom = $activeNom;
+                        if (!$activeTenant->isDemo) {
+                            if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                return null;
+                            }
+                            $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                            if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                return null;
+                            }
+                            $curTenant = $fresh;
+                            $curNom = new NominationEngine($fresh);
+                        }
+                        try {
+                            $curNom->assertNominationsMutable('Nominee notification emails');
+                        } catch (\Throwable $e) {
+                            return null;
+                        }
+                        $liveReg = $curNom->getCommitteeNominationsByPosition();
+                        foreach ($liveReg['positions'] as $pb) {
+                            if ($pb['position_id'] !== $posId) {
+                                continue;
+                            }
+                            foreach ($pb['nominees'] as $ln) {
+                                if ((int)$ln['nominee_voter_id'] !== $nomVoterId) {
+                                    continue;
+                                }
+                                if ($ln['status'] === 'declined') {
+                                    return null;
+                                }
+                                if ($scope !== 'single' && $ln['notified_at'] !== '') {
+                                    return null;
+                                }
+                                return [
+                                    'tenant'         => $curTenant,
+                                    'position_title' => (string)$pb['position_title'],
+                                    'nom'            => $ln,
+                                ];
+                            }
+                        }
+                        return null;
+                    };
+
+                    $liveTarget = $activeTenant->isDemo
+                        ? $revalidateNoticeFn()
+                        : \ElectionEngine\TenantManager::withTenantSharedLock($activeTenant->tenantId, $revalidateNoticeFn);
+                    if ($liveTarget === null) {
+                        $skipped++;
+                        continue;
+                    }
+
+                    $res = Mailer::sendNomineeNotification(
+                        $liveTarget['tenant'],
+                        array_merge($liveTarget['nom'], ['position_title' => $liveTarget['position_title']])
+                    );
+                    $preview = array_merge($res['preview'], ['status' => $res['status'], 'transport' => $res['transport']]);
+                    if ($res['ok']) {
+                        $markNotifiedFn = static function () use ($activeTenant, $activeNom, $expectedInstanceId, $posId, $nomVoterId): bool {
+                            if (!$activeTenant->isDemo) {
+                                if (!is_file($activeTenant->tenantDir . '/config.json')) {
+                                    return false;
+                                }
+                                $fresh = \ElectionEngine\TenantManager::loadTenant($activeTenant->tenantId, $activeTenant->baseUrlPath);
+                                if ($fresh === null || !hash_equals($expectedInstanceId, $fresh->instanceId)) {
+                                    return false;
+                                }
+                                return (new NominationEngine($fresh))->recordNomineeNotifiedAfterDispatch($posId, $nomVoterId);
+                            }
+                            return $activeNom->recordNomineeNotifiedAfterDispatch($posId, $nomVoterId);
+                        };
+                        $recorded = $activeTenant->isDemo
+                            ? $markNotifiedFn()
+                            : (bool)\ElectionEngine\TenantManager::withTenantLock($activeTenant->tenantId, $markNotifiedFn);
+                        if ($recorded) {
+                            $sent++;
+                        } else {
+                            $failed++;
+                            if ($firstErr === '') {
+                                $firstErr = 'Email was delivered, but nomination record was modified or withdrawn before delivery timestamp could be recorded.';
+                            }
+                        }
+                    } else {
+                        $failed++;
+                        if ($firstErr === '') {
+                            $firstErr = $res['message'];
+                        }
+                        if ($res['status'] === 'unconfigured' || $res['status'] === 'locked') {
+                            break;
+                        }
+                    }
+                }
+
+                if ($preview !== null) {
+                    ee_session_set($sessKey, 'nomc_notice_preview', $preview);
+                }
+                if ($sent > 0 && $failed === 0) {
+                    $skipNote = $skipped > 0 ? sprintf(' (%d skipped due to updated status)', $skipped) : '';
+                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Nomination congratulation & acceptance notice sent to %d nominee%s%s.', $sent, $sent === 1 ? '' : 's', $skipNote));
+                } elseif ($sent > 0) {
+                    ee_session_set($sessKey, 'nomc_flash_ok', sprintf('Sent %d nomination notice%s (%d failed: %s).', $sent, $sent === 1 ? '' : 's', $failed, $firstErr));
+                } else {
+                    ee_session_set($sessKey, 'nomc_flash_err', $firstErr !== '' ? $firstErr : 'No eligible nominees needed a nomination notification email.');
+                }
                 break;
 
             case 'request_nominee_profile':
@@ -547,10 +726,14 @@ require EE_ROOT . '/src/Views/layout_top.php';
     <?php
         $summary = $register['summary'];
         $acceptedFlat = [];
+        $unnotifiedWithEmailCount = 0;
         foreach ($register['positions'] as $pb) {
             foreach ($pb['nominees'] as $nm) {
                 if ($nm['status'] === 'accepted') {
                     $acceptedFlat[] = array_merge($nm, ['position_title' => $pb['position_title']]);
+                }
+                if ($nm['status'] !== 'declined' && $nm['email'] !== '' && $nm['notified_at'] === '') {
+                    $unnotifiedWithEmailCount++;
                 }
             }
         }
@@ -620,14 +803,33 @@ require EE_ROOT . '/src/Views/layout_top.php';
 
     <!-- SECTION 1: Confidential Nominations Register (Accept / Decline Checkboxes) -->
     <section id="nominations-register" class="card card-gold" style="margin-bottom:1.5rem;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:0.5rem;margin-bottom:0.85rem;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:0.75rem;margin-bottom:0.85rem;">
             <div>
                 <h2 class="ballot-title" style="margin:0 0 0.2rem;">1. Confidential Nominations Register (Electoral Committee Only)</h2>
                 <p style="font-size:0.85rem;color:var(--text-secondary);margin:0;">
-                    Positions are listed in ballot order (Chair down to Executive Committee). Once the nomination period closes, confirm with each nominee and check <strong>Accept</strong> or <strong>Decline</strong>.
+                    Positions are listed in ballot order (Chair down to Executive Committee). Email nominees to congratulate them, ask whether they accept or decline, and invite accepting nominees to share their write-up and passport photograph—then check <strong>Accept</strong> or <strong>Decline</strong>.
                 </p>
             </div>
+            <?php if ($isEditable && $unnotifiedWithEmailCount > 0 && $mailMode !== 'locked_sandbox'): ?>
+                <form method="POST" action="<?= htmlspecialchars($committeeUrl) ?>" style="display:inline;margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                    <input type="hidden" name="committee_action" value="send_nominee_notice">
+                    <input type="hidden" name="notice_scope" value="all_unnotified">
+                    <button type="submit" class="btn btn-primary" style="padding:0.35rem 0.8rem;font-size:0.8rem;">&#9993; Email All Unnotified Nominees (<?= $unnotifiedWithEmailCount ?>)</button>
+                </form>
+            <?php endif; ?>
         </div>
+
+        <?php if (is_array($lastNoticePreview) && !empty($lastNoticePreview['subject'])): ?>
+            <div class="card card-gold" style="margin-bottom:1rem;padding:0.9rem;background:#fffdf7;">
+                <strong style="font-size:0.88rem;color:var(--brand-primary-dark);">&#9993; Last Nomination Notice Email (<?= htmlspecialchars((string)($lastNoticePreview['status'] ?? '')) ?>)</strong>
+                <div style="font-size:0.8rem;color:var(--text-secondary);margin:0.35rem 0 0.5rem;">
+                    <strong>To:</strong> <?= htmlspecialchars((string)$lastNoticePreview['member_name']) ?> &lt;<?= htmlspecialchars((string)$lastNoticePreview['to']) ?>&gt; &bull;
+                    <strong>Subject:</strong> <?= htmlspecialchars((string)$lastNoticePreview['subject']) ?>
+                </div>
+                <pre style="margin:0;padding:0.65rem;background:#ffffff;border:1px solid var(--border-color);border-radius:6px;font-size:0.75rem;white-space:pre-wrap;"><?= htmlspecialchars((string)$lastNoticePreview['text']) ?></pre>
+            </div>
+        <?php endif; ?>
 
         <?php if ($isEditable): ?>
             <div style="margin-bottom:1.1rem;padding:0.85rem 1rem;background:#f8fafc;border:1px solid var(--border-color);border-radius:var(--radius-sm);">
@@ -672,6 +874,7 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                     <th style="text-align:left;padding:0.45rem;">Candidate</th>
                                     <th style="text-align:center;padding:0.45rem;">Nominations</th>
                                     <th style="text-align:center;padding:0.45rem;">Accept / Decline</th>
+                                    <th style="text-align:center;padding:0.45rem;">Outreach</th>
                                     <th style="text-align:right;padding:0.45rem;">Status</th>
                                 </tr>
                             </thead>
@@ -686,6 +889,9 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                             <strong><?= htmlspecialchars($nom['member_name']) ?></strong>
                                             <?php if ($nom['member_group'] !== '' && $nom['member_group'] !== 'Member'): ?>
                                                 <span style="font-size:0.76rem;color:var(--text-muted);"> (<?= htmlspecialchars($nom['member_group']) ?>)</span>
+                                            <?php endif; ?>
+                                            <?php if ($nom['email'] !== ''): ?>
+                                                <div style="font-size:0.74rem;color:var(--text-muted);"><?= htmlspecialchars($nom['email']) ?></div>
                                             <?php endif; ?>
                                         </td>
                                         <td style="padding:0.5rem 0.45rem;text-align:center;font-family:monospace;font-weight:700;">
@@ -711,6 +917,27 @@ require EE_ROOT . '/src/Views/layout_top.php';
                                                     <button type="submit" class="btn btn-secondary" style="padding:0.15rem 0.45rem;font-size:0.72rem;">Save</button>
                                                 </noscript>
                                             </form>
+                                        </td>
+                                        <td style="padding:0.5rem 0.45rem;text-align:center;">
+                                            <?php if ($nom['email'] === ''): ?>
+                                                <span style="font-size:0.74rem;color:var(--text-muted);">No email on file</span>
+                                            <?php elseif ($mailMode === 'locked_sandbox'): ?>
+                                                <span style="font-size:0.74rem;color:var(--text-muted);">Unlocks when Live</span>
+                                            <?php elseif (!$isEditable): ?>
+                                                <span style="font-size:0.74rem;color:var(--text-muted);"><?= $nom['notified_at'] !== '' ? 'Notified ' . htmlspecialchars($nom['notified_at']) : 'Locked' ?></span>
+                                            <?php else: ?>
+                                                <form method="POST" action="<?= htmlspecialchars($committeeUrl) ?>" style="display:inline;margin:0;">
+                                                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($roCsrfToken) ?>">
+                                                    <input type="hidden" name="committee_action" value="send_nominee_notice">
+                                                    <input type="hidden" name="notice_scope" value="single">
+                                                    <input type="hidden" name="position_id" value="<?= htmlspecialchars($posBlock['position_id']) ?>">
+                                                    <input type="hidden" name="nominee_voter_id" value="<?= (int)$nom['nominee_voter_id'] ?>">
+                                                    <button type="submit" class="btn btn-secondary nom-notice-btn" style="padding:0.2rem 0.55rem;font-size:0.74rem;" <?= $st === 'declined' ? 'disabled title="Declined nominees are not emailed"' : '' ?>><?= $nom['notified_at'] !== '' ? 'Resend Notice' : '&#9993; Email Nominee' ?></button>
+                                                </form>
+                                                <?php if ($nom['notified_at'] !== ''): ?>
+                                                    <div style="font-size:0.7rem;color:#15803d;margin-top:0.18rem;">Sent <?= htmlspecialchars($nom['notified_at']) ?></div>
+                                                <?php endif; ?>
+                                            <?php endif; ?>
                                         </td>
                                         <td style="padding:0.5rem 0.45rem;text-align:right;">
                                             <span class="status-pill nom-status-badge nom-status-<?= htmlspecialchars($st) ?>"><?= $stLabel ?></span>

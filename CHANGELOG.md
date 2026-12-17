@@ -2,6 +2,15 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.12.0] - 2026-12-17
+
+### Added
+- **Returning Officer Nominee Congratulation, Accept/Decline & Photo/Write-Up Email (`src/Mailer.php`, `src/Database.php`, `src/NominationEngine.php`, `src/Pages/nominations_committee.php`, `assets/js/nominations.js`)** (#216):
+  - Added `Mailer::buildNomineeNotificationEmail()` and `Mailer::sendNomineeNotification()` (sharing a unified validated SMTP/Resend/php_mail/Demo-simulator dispatcher with `sendNomineeProfileRequest`) sending a standard Returning Officer message that congratulates each nominee, asks whether they **ACCEPT** or **DECLINE**, and invites accepting nominees to reply with their brief goals write-up and passport-style photograph.
+  - Added per-nominee **Email Nominee / Resend Notice** buttons and a bulk **Email All Unnotified Nominees** action (`committee_action=send_nominee_notice`) in Section 1 of the Confidential Nominations Register (`/<slug>/nominations`), complete with an inline email preview panel, `notified_at` delivery timestamps, automatic exclusion of declined nominees, and per-target concurrency/instanceId/mutability revalidation.
+  - Bumped tenant schema to `v5` with an idempotent `notified_at` migration on `nomination_decisions` and `NOMINEE_NOTIFIED` audit logging; synthesized `@demo.example` addresses on Demo nominees so Demo users can test-drive simulated outreach end-to-end.
+  - Added unit (`Test 40`), HTTP security (`HTTP 19c`, `HTTP 29`), and Playwright E2E (`E2E 4n`) regression coverage.
+
 ## [0.11.1] - 2026-12-17
 
 ### Security & UX

@@ -2239,6 +2239,14 @@ try {
         ], $commC);
         $cAfter = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
         assert_ok(stripos($cAfter['body'], 'cannot be modified') !== false, 'request_nominee_profile rejected after poll closure/finalization');
+
+        http_req('POST', "{$baseUrl}/agaa-v010-http/nominations", [
+            'csrf_token'       => $cCsrf,
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'all_unnotified',
+        ], $commC);
+        $cNoticeAfter = http_req('GET', "{$baseUrl}/agaa-v010-http/nominations", [], $commC);
+        assert_ok(stripos($cNoticeAfter['body'], 'cannot be modified') !== false, '#216: send_nominee_notice rejected after poll closure/finalization');
     });
 
     // =========================================================================
@@ -3169,6 +3177,129 @@ try {
             && (int)($bundleJson['ballots_count'] ?? 0) === 1,
             '#206/#210: Public ?download=verify_bundle returns valid JSON with verified signature & invariants'
         );
+    });
+
+    // =========================================================================
+    // HTTP TEST 29: Returning Officer Nominee Congratulation, Accept/Decline & Write-Up/Photo Email (#216)
+    // =========================================================================
+    http_test('Returning Officer nominee congratulation, accept/decline & write-up/photo email (#216)', function () use ($baseUrl) {
+        // 29a. Unauthenticated POST cannot send nominee notices
+        $anonC = [];
+        $unauthPost = http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => 'fake',
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'all_unnotified',
+        ], $anonC);
+        assert_ok(str_contains($unauthPost['body'], 'Electoral Committee Sign-In'), '#216: Unauthenticated send_nominee_notice blocked');
+
+        // 29b. Authenticate as Demo Returning Officer / Committee (PIN 246810) and reset nominations cleanly
+        $roC = [];
+        $nGet = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        $nLoginCsrf = extract_input($nGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/nominations", [
+            'login_csrf_token' => $nLoginCsrf,
+            'pin'              => '246810',
+        ], $roC);
+        $dash = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        $csrf = extract_input($dash['body'], 'csrf_token');
+        assert_ok($csrf !== '' && str_contains($dash['body'], 'Confidential Nominations Register'), '#216: Signed into /nominations console');
+
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'reset_nominations',
+        ], $roC);
+        $dashClean = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        $csrf = extract_input($dashClean['body'], 'csrf_token');
+
+        // Extract first 3 member voter IDs and first position ID from the floor-nomination selects
+        preg_match('/<select id="comm-add-pos"[^>]*>.*?<option value="([^"]+)"/s', $dashClean['body'], $mPos);
+        $posId = $mPos[1] ?? '';
+        preg_match_all('/<select id="comm-add-member"[^>]*>(.*?)<\/select>/s', $dashClean['body'], $mSel);
+        preg_match_all('/<option value="(\d+)">([^<]+)<\/option>/', $mSel[1][0] ?? '', $mVoters);
+        assert_ok($posId !== '' && count($mVoters[1]) >= 3, '#216: Found Demo position and >= 3 good-standing members');
+        $v1 = $mVoters[1][0];
+        $v2 = $mVoters[1][1];
+        $v3 = $mVoters[1][2];
+
+        // Add v1 & v2 as floor nominations; decline v2
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v1,
+        ], $roC);
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v2,
+        ], $roC);
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v2,
+            'decision_status'  => 'declined',
+        ], $roC);
+
+        $regPage = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        assert_ok(str_contains($regPage['body'], 'Email Nominee'), '#216: Section 1 renders Email Nominee button');
+        assert_ok(str_contains($regPage['body'], 'Email All Unnotified Nominees (1)'), '#216: Bulk button counts only non-declined unnotified nominees with email');
+
+        // 29c. Declined nominee v2 cannot be emailed via single send_nominee_notice
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'single',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v2,
+        ], $roC);
+        $afterDeclined = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        assert_ok(str_contains($afterDeclined['body'], 'No eligible nominees needed a nomination notification email'), '#216: Declined nominee skipped on single send_nominee_notice');
+
+        // 29d. Single send_nominee_notice to pending nominee v1 sends standard congratulation/accept-decline/photo+writeup email
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'single',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v1,
+        ], $roC);
+        $afterV1 = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        assert_ok(
+            str_contains($afterV1['body'], 'Nomination congratulation &amp; acceptance notice sent to 1 nominee.')
+            && str_contains($afterV1['body'], 'Last Nomination Notice Email (simulated)')
+            && str_contains($afterV1['body'], 'Congratulations! You have been nominated')
+            && str_contains($afterV1['body'], 'ACCEPT or DECLINE')
+            && str_contains($afterV1['body'], 'passport-style photograph')
+            && str_contains($afterV1['body'], 'write-up')
+            && str_contains($afterV1['body'], 'Resend Notice'),
+            '#216: Single send_nominee_notice simulates standard congratulation email, renders preview, and updates button to Resend Notice'
+        );
+
+        // 29e. Add v3 and bulk-email unnotified -> sends strictly to v3 (1 nominee), skipping already-notified v1 and declined v2
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $v3,
+        ], $roC);
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'send_nominee_notice',
+            'notice_scope'     => 'all_unnotified',
+        ], $roC);
+        $afterBulk = http_req('GET', "{$baseUrl}/nominations", [], $roC);
+        assert_ok(
+            str_contains($afterBulk['body'], 'Nomination congratulation &amp; acceptance notice sent to 1 nominee.'),
+            '#216: Bulk all_unnotified emails only newly added unnotified nominee (skips notified & declined)'
+        );
+
+        // Clean up demo nominations
+        http_req('POST', "{$baseUrl}/nominations", [
+            'csrf_token'       => $csrf,
+            'committee_action' => 'reset_nominations',
+        ], $roC);
     });
 
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";

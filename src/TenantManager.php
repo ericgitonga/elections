@@ -1070,13 +1070,14 @@ class TenantManager {
     public static function rebuildDispatchRows(
         TenantConfig $tenant,
         string $portalOrigin = '',
-        ?int $expectedOwnerUserId = null
+        ?int $expectedOwnerUserId = null,
+        bool $mintInvites = true
     ): array {
         if ($tenant->isDemo || $tenant->isSandbox()) {
             throw new InvalidArgumentException('Voter Dispatch CSV is locked until payment is verified and the organization is activated.');
         }
 
-        return self::withTenantSharedLock($tenant->tenantId, static function () use ($tenant, $expectedOwnerUserId): array {
+        return self::withTenantSharedLock($tenant->tenantId, static function () use ($tenant, $expectedOwnerUserId, $mintInvites): array {
             $fresh = self::loadTenant($tenant->tenantId, $tenant->baseUrlPath);
             if ($fresh === null) {
                 throw new InvalidArgumentException('Target organization no longer exists.');
@@ -1141,7 +1142,11 @@ class TenantManager {
                     // Only emit dispatch entries for voters actually persisted in the tenant database
                     continue;
                 }
-                $inviteToken = $engine->mintSignedInviteToken($voterId, $computedHash);
+                $votingLink = $portalBaseUrl . '/';
+                if ($mintInvites) {
+                    $inviteToken = $engine->mintSignedInviteToken($voterId, $computedHash);
+                    $votingLink = $portalBaseUrl . '/?invite=' . rawurlencode($inviteToken);
+                }
                 $dispatchRows[] = [
                     'voter_id'        => $voterId,
                     'token_hash'      => $computedHash,
@@ -1151,7 +1156,7 @@ class TenantManager {
                     'member_group'    => $group,
                     'voting_eligible' => 'Yes',
                     'access_code'     => $token,
-                    'voting_link'     => $portalBaseUrl . '/?invite=' . rawurlencode($inviteToken),
+                    'voting_link'     => $votingLink,
                 ];
             }
             return $dispatchRows;
@@ -1164,7 +1169,7 @@ class TenantManager {
      *
      * @return array<int, array<string, mixed>>
      */
-    public static function buildDispatchRowsForInstance(TenantConfig $tenant, string $portalOrigin = ''): array {
+    public static function buildDispatchRowsForInstance(TenantConfig $tenant, string $portalOrigin = '', bool $mintInvites = true): array {
         if ($tenant->isDemo) {
             $trustedOrigin = ee_canonical_base_url();
             $portalBaseUrl = rtrim($trustedOrigin, '/') . ($tenant->baseUrlPath !== '' ? $tenant->baseUrlPath : '');
@@ -1191,7 +1196,7 @@ class TenantManager {
                 }
                 $tHash = VoteEngine::hashTokenWithSecret($token, $tenant->appSecret);
                 $voterId = $voterIdsByHash[strtolower($tHash)] ?? 0;
-                $inviteLink = $voterId > 0
+                $inviteLink = ($mintInvites && $voterId > 0)
                     ? ($portalBaseUrl . '/?invite=' . rawurlencode($engine->mintSignedInviteToken($voterId, $tHash)))
                     : ($portalBaseUrl . '/');
                 $rows[] = [
@@ -1208,7 +1213,7 @@ class TenantManager {
             }
             return $rows;
         }
-        return self::rebuildDispatchRows($tenant, $portalOrigin);
+        return self::rebuildDispatchRows($tenant, $portalOrigin, null, $mintInvites);
     }
 
     public static function updateBillingStatus(string $slug, string $status, string $paymentRef = ''): TenantConfig {
@@ -1256,22 +1261,102 @@ class TenantManager {
     }
 
     /**
-     * Activate a sandbox organization into Live Production after Super-Admin confirms payment.
-     * Clears any rehearsal/sandbox ballots, sandbox nominations, and published rehearsal nomination
-     * candidates/photos, rotates instanceId to invalidate rehearsal sessions, and atomically marks
-     * billing.status = 'active' in one config.json write under the per-tenant lock.
+     * Retryable cleanup of unreferenced nominee photos (`nom_*`) under tenants/<slug>/uploads/ (#219 H-02).
+     * Never deletes any file currently referenced by live config.json OR active non-declined nomination_decisions.
+     *
+     * @return array{pruned: int, failed: array<int, string>}
      */
-    public static function activateTenantAfterPayment(string $slug, string $paymentRef): TenantConfig {
+    public static function pruneUnreferencedNomineeMedia(string $slug, ?callable $unlinkFn = null, ?callable $scandirFn = null): array {
         $slug = strtolower(trim($slug));
-        return self::withTenantLock($slug, static function () use ($slug, $paymentRef): TenantConfig {
+        return self::withTenantLock($slug, static function () use ($slug, $unlinkFn, $scandirFn): array {
+            $tenant = self::loadTenant($slug);
+            if ($tenant === null) {
+                return ['pruned' => 0, 'failed' => []];
+            }
+            $uploadsDir = $tenant->tenantDir . '/uploads';
+            if (!is_dir($uploadsDir)) {
+                return ['pruned' => 0, 'failed' => []];
+            }
+            $keep = $tenant->getPublishedMediaFilenames();
+            try {
+                $pdo = Database::openTenantReadOnly($tenant);
+                if ($pdo !== null) {
+                    $rows = $pdo->query("SELECT photo_url FROM nomination_decisions WHERE status != 'declined' AND photo_url IS NOT NULL AND photo_url != ''")->fetchAll(\PDO::FETCH_COLUMN);
+                    if (is_array($rows)) {
+                        foreach ($rows as $pu) {
+                            $fn = TenantConfig::extractMediaFilename((string)$pu);
+                            if ($fn !== null) {
+                                $keep[$fn] = true;
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fail-closed on DB read error: do not prune when active draft references cannot be verified
+                return ['pruned' => 0, 'failed' => ['db_unavailable']];
+            }
+
+            $pruned = 0;
+            $failed = [];
+            $entries = $scandirFn !== null ? $scandirFn($uploadsDir) : @scandir($uploadsDir);
+            if (!is_array($entries)) {
+                // Distinguish unreadable existing uploads/ directory from an absent directory (#219 H-02)
+                return ['pruned' => 0, 'failed' => ['uploads_dir_unreadable']];
+            }
+            foreach ($entries as $entry) {
+                if (!preg_match('/^nom_[a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp)$/i', $entry)) {
+                    continue;
+                }
+                if (isset($keep[strtolower($entry)])) {
+                    continue;
+                }
+                $target = $uploadsDir . '/' . $entry;
+                if (is_file($target)) {
+                    $removed = $unlinkFn !== null ? (bool)$unlinkFn($target) : @unlink($target);
+                    clearstatcache(true, $target);
+                    if ($removed && !is_file($target)) {
+                        $pruned++;
+                    } else {
+                        $failed[] = $entry;
+                    }
+                }
+            }
+            return ['pruned' => $pruned, 'failed' => $failed];
+        });
+    }
+
+    /**
+     * Phase 1 of Authoritative 3-Phase Payment Activation (#220 H-03):
+     * Clears sandbox rehearsal ballots, nominations, and rehearsal candidate photos, rotates instanceId,
+     * and keeps billing.status = 'pending_verification' (NEVER 'active' before platform payment commits).
+     * Idempotent if already prepared for this exact $paymentSubmissionId.
+     */
+    public static function prepareTenantForLiveActivation(string $slug, string $paymentRef, int $paymentSubmissionId): TenantConfig {
+        $slug = strtolower(trim($slug));
+        return self::withTenantLock($slug, static function () use ($slug, $paymentRef, $paymentSubmissionId): TenantConfig {
             $existing = self::loadTenant($slug);
             if ($existing === null) {
                 throw new InvalidArgumentException("Tenant '{$slug}' does not exist.");
+            }
+            if ($existing->isLiveProduction()) {
+                if ($paymentSubmissionId > 0 && $existing->approvedPaymentId === $paymentSubmissionId) {
+                    return $existing;
+                }
+                throw new InvalidArgumentException('This organization is already active for live voting.');
             }
             $cfgFile = self::tenantDir($slug) . '/config.json';
             $raw = json_decode((string)file_get_contents($cfgFile), true);
             if (!is_array($raw)) {
                 throw new RuntimeException('Corrupt tenant config.json.');
+            }
+            $existingBilling = is_array($raw['billing'] ?? null) ? $raw['billing'] : [];
+            if (
+                $paymentSubmissionId > 0
+                && (int)($existingBilling['approvedPaymentId'] ?? 0) === $paymentSubmissionId
+                && !empty($existingBilling['preparedAt'])
+            ) {
+                // Already prepared for this exact submission — idempotent retry preserves rotated instanceId
+                return $existing;
             }
 
             $rehearsalPhotoUrls = [];
@@ -1280,7 +1365,6 @@ class TenantManager {
                 $engine = new VoteEngine($existing, $pdo);
                 $engine->resetElectionState(true);
 
-                // Clear sandbox rehearsal nominations & decisions (propagate any DB error — never silently skip)
                 $pdo->exec('BEGIN IMMEDIATE');
                 try {
                     try {
@@ -1302,7 +1386,6 @@ class TenantManager {
                     throw $e;
                 }
 
-                // Clear any rehearsal nomination-populated candidates from config.json before going live
                 if (is_array($raw['positions'] ?? null)) {
                     $nomEnabled = !empty($raw['modules']['nominations']);
                     foreach ($raw['positions'] as &$pRow) {
@@ -1331,8 +1414,6 @@ class TenantManager {
                     unset($pRow);
                 }
 
-                // Rotate instanceId to invalidate all rehearsal browser/nomination sessions,
-                // and reset design status back to Review Mode so live nominees can be populated & finalized cleanly
                 $raw['instanceId'] = bin2hex(random_bytes(16));
                 $designRaw = is_array($raw['design'] ?? null) ? $raw['design'] : [];
                 $designRaw['status'] = 'review';
@@ -1341,13 +1422,16 @@ class TenantManager {
                 $raw['design'] = $designRaw;
             }
 
-            // Atomically publish rotated instanceId + cleared rehearsal slate + billing.status='active' in ONE write
+            // Keep billing.status = 'pending_verification' until platform.sqlite authoritatively commits payment approval
             $billing = is_array($raw['billing'] ?? null) ? $raw['billing'] : [];
-            $billing['status'] = 'active';
+            $billing['status'] = 'pending_verification';
             if ($paymentRef !== '') {
                 $billing['paymentReference'] = $paymentRef;
             }
-            $billing['verifiedAt'] = date('c');
+            if ($paymentSubmissionId > 0) {
+                $billing['approvedPaymentId'] = $paymentSubmissionId;
+            }
+            $billing['preparedAt'] = date('c');
             $raw['billing'] = $billing;
 
             self::writeJsonAtomic($cfgFile, $raw);
@@ -1357,10 +1441,65 @@ class TenantManager {
             Database::resetConnections();
             $loaded = self::loadTenant($slug);
             if ($loaded === null) {
-                throw new RuntimeException('Failed to reload tenant after activation.');
+                throw new RuntimeException('Failed to reload tenant after live-activation preparation.');
             }
             return $loaded;
         });
+    }
+
+    /**
+     * Phase 3 of Authoritative 3-Phase Payment Activation (#220 H-03):
+     * Publishes billing.status = 'active' strictly AFTER platform.sqlite has committed payment approval.
+     * Idempotent when re-invoked for the same $paymentSubmissionId.
+     */
+    public static function finalizeTenantLiveActivation(string $slug, string $paymentRef, int $paymentSubmissionId): TenantConfig {
+        $slug = strtolower(trim($slug));
+        return self::withTenantLock($slug, static function () use ($slug, $paymentRef, $paymentSubmissionId): TenantConfig {
+            $existing = self::loadTenant($slug);
+            if ($existing === null) {
+                throw new InvalidArgumentException("Tenant '{$slug}' does not exist.");
+            }
+            if ($existing->isLiveProduction()) {
+                if ($paymentSubmissionId > 0 && $existing->approvedPaymentId === $paymentSubmissionId) {
+                    return $existing;
+                }
+                if ($paymentSubmissionId === 0 && $paymentRef !== '' && hash_equals($existing->paymentReference, $paymentRef)) {
+                    return $existing;
+                }
+                throw new InvalidArgumentException('This organization is already active for live voting.');
+            }
+            $cfgFile = self::tenantDir($slug) . '/config.json';
+            $raw = json_decode((string)file_get_contents($cfgFile), true);
+            if (!is_array($raw)) {
+                throw new RuntimeException('Corrupt tenant config.json.');
+            }
+            $billing = is_array($raw['billing'] ?? null) ? $raw['billing'] : [];
+            $billing['status'] = 'active';
+            if ($paymentRef !== '') {
+                $billing['paymentReference'] = $paymentRef;
+            }
+            if ($paymentSubmissionId > 0) {
+                $billing['approvedPaymentId'] = $paymentSubmissionId;
+            }
+            $billing['verifiedAt'] = date('c');
+            $raw['billing'] = $billing;
+
+            self::writeJsonAtomic($cfgFile, $raw);
+            Database::resetConnections();
+            $loaded = self::loadTenant($slug);
+            if ($loaded === null) {
+                throw new RuntimeException('Failed to reload tenant after live-activation finalization.');
+            }
+            return $loaded;
+        });
+    }
+
+    /**
+     * Activate a sandbox organization into Live Production (for direct Super-Admin manual activation or combined helper).
+     */
+    public static function activateTenantAfterPayment(string $slug, string $paymentRef, int $paymentSubmissionId = 0): TenantConfig {
+        self::prepareTenantForLiveActivation($slug, $paymentRef, $paymentSubmissionId);
+        return self::finalizeTenantLiveActivation($slug, $paymentRef, $paymentSubmissionId);
     }
 
     /**
@@ -1595,7 +1734,10 @@ class TenantManager {
                     }
                     $vid = $persistedByHash[$th];
                     $dr['voter_id'] = $vid;
-                    $dr['voting_link'] = $portalBaseUrl . '/?invite=' . rawurlencode($engineForDispatch->mintSignedInviteToken($vid, $th));
+                    $canMintInitialInvite = ($validated->isDemo || $validated->pollsCloseTimestamp === null || time() < ($validated->pollsCloseTimestamp + 3600));
+                    $dr['voting_link'] = $canMintInitialInvite
+                        ? ($portalBaseUrl . '/?invite=' . rawurlencode($engineForDispatch->mintSignedInviteToken($vid, $th)))
+                        : ($portalBaseUrl . '/');
                     $finalDispatch[] = $dr;
                 }
 

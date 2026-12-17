@@ -2645,13 +2645,13 @@ PHP;
     test_case('Zero-write SQLite read reconnect, WAL/FULL pragmas, non-upgrading shared lock & visit pruning', function () {
         $demo = TenantManager::loadDemo('');
         $pdo = Database::forTenant($demo);
-        assert_eq(5, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=5');
+        assert_eq(6, (int)$pdo->query('PRAGMA user_version')->fetchColumn(), 'Tenant DB stamped with schema user_version=6');
         assert_eq('wal', strtolower((string)$pdo->query('PRAGMA journal_mode')->fetchColumn()), 'Tenant DB uses WAL mode');
         assert_eq(5000, (int)$pdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Tenant DB sets busy_timeout=5000');
         assert_eq(2, (int)$pdo->query('PRAGMA synchronous')->fetchColumn(), 'Tenant DB uses synchronous=FULL (2) for acknowledged ballot durability');
 
         $platPdo = Database::forPlatform();
-        assert_eq(3, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=3');
+        assert_eq(4, (int)$platPdo->query('PRAGMA user_version')->fetchColumn(), 'Platform DB stamped with schema user_version=4');
         assert_eq('wal', strtolower((string)$platPdo->query('PRAGMA journal_mode')->fetchColumn()), 'Platform DB uses WAL mode');
         assert_eq(5000, (int)$platPdo->query('PRAGMA busy_timeout')->fetchColumn(), 'Platform DB sets busy_timeout=5000');
         assert_eq(2, (int)$platPdo->query('PRAGMA synchronous')->fetchColumn(), 'Platform DB uses synchronous=FULL (2)');
@@ -3388,6 +3388,284 @@ PHP;
         assert_eq(1, $notifiedAudit, '#216: NOMINEE_NOTIFIED audit log entry recorded');
 
         TenantManager::purgeTenant($sbSlug, $sbTenant->instanceId);
+    });
+
+    // 41. Codex Pairing Hardening: Single-Use Invites (#218), Media Allowlist (#219), 3-Phase Payment Recovery (#220), Retention Hardening (#221)
+    test_case('Codex Pairing Hardening: single-use invites, media allowlist, restartable billing & retention (#218-#221)', function () {
+        // #218 H-01: Single-use, revocable, short-lived signed voter invitations
+        $invSlug = 'codex-inv-' . bin2hex(random_bytes(3));
+        $futureOpen = (new DateTimeImmutable('+2 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $invCreated = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $invSlug,
+                'organization' => ['name' => 'Invite Hardening Org', 'shortCode' => 'IHO', 'electionTitle' => 'IHO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => 'open'],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'Alice']]]],
+            ],
+            'IHO-PIN-2027',
+            "Wanjiku One,w1@iho.org,Y\nKamau Two,k2@iho.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+        $invTenant = $invCreated['tenant'];
+        $invPdo = Database::forTenant($invTenant);
+        $invEng = new VoteEngine($invTenant, $invPdo);
+        $vRow = $invPdo->query('SELECT id, token_hash FROM voters ORDER BY id ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+        $vid = (int)$vRow['id'];
+        $th = (string)$vRow['token_hash'];
+
+        $tok1 = $invEng->mintSignedInviteToken($vid, $th);
+        $tok2 = $invEng->mintSignedInviteToken($vid, $th); // sibling unconsumed invite
+        // Raw invite token must never be stored in voter_invites
+        $rawMatch = (int)$invPdo->query("SELECT COUNT(*) FROM voter_invites WHERE invite_hash = " . $invPdo->quote($tok1))->fetchColumn();
+        assert_eq(0, $rawMatch, '#218: Raw invite token is never persisted in voter_invites');
+
+        // Read-only verify works twice without consuming
+        assert_true(is_array($invEng->verifySignedInviteToken($tok1)), '#218: Read-only verifySignedInviteToken succeeds (1st)');
+        assert_true(is_array($invEng->verifySignedInviteToken($tok1)), '#218: Read-only verifySignedInviteToken succeeds (2nd)');
+
+        // Atomic single-use consume succeeds once, rejects replay, and revokes sibling invite tok2
+        $redeemed = $invEng->consumeSignedInviteToken($tok1);
+        assert_true(is_array($redeemed) && (int)$redeemed['id'] === $vid, '#218: First consumeSignedInviteToken succeeds');
+        assert_true($invEng->consumeSignedInviteToken($tok1) === null, '#218: Replayed consumeSignedInviteToken rejected');
+        assert_true($invEng->verifySignedInviteToken($tok1) === null, '#218: Consumed invite rejected on GET preview');
+        assert_true($invEng->verifySignedInviteToken($tok2) === null, '#218: Sibling unconsumed invite revoked upon redemption');
+
+        // Reissue with revokePrior=true revokes previous unconsumed invite
+        $tok3 = $invEng->mintSignedInviteToken($vid, $th, true);
+        $tok4 = $invEng->mintSignedInviteToken($vid, $th, true);
+        assert_true($invEng->verifySignedInviteToken($tok3) === null, '#218: Prior invite revoked when RO reissues');
+        assert_true(is_array($invEng->verifySignedInviteToken($tok4)), '#218: Reissued invite is valid');
+
+        // Expiry boundary: oversized ttlOverride is strictly clamped to MAX_INVITE_TTL_SECONDS (7 days)
+        $nowFixed = time();
+        $tokOversize = $invEng->mintSignedInviteToken($vid, $th, false, 86400 * 30, $nowFixed);
+        $latestExp = (string)$invPdo->query('SELECT expires_at FROM voter_invites ORDER BY id DESC LIMIT 1')->fetchColumn();
+        assert_true(strtotime($latestExp) <= ($nowFixed + VoteEngine::MAX_INVITE_TTL_SECONDS), '#218: Explicit ttlOverride clamped to MAX_INVITE_TTL_SECONDS');
+
+        // Backdated expired invite rejected on both verify and consume
+        $invPdo->prepare("UPDATE voter_invites SET expires_at = :exp WHERE id = (SELECT MAX(id) FROM voter_invites)")
+            ->execute([':exp' => date('Y-m-d H:i:s', $nowFixed - 60)]);
+        assert_true($invEng->verifySignedInviteToken($tokOversize) === null, '#218: Expired invite rejected by verifySignedInviteToken');
+        assert_true($invEng->consumeSignedInviteToken($tokOversize) === null, '#218: Expired invite rejected by consumeSignedInviteToken');
+
+        // #219 H-02: Published media filename allowlist
+        assert_eq('nom_abc123.webp', TenantConfig::extractMediaFilename('/iho/media/nom_abc123.webp?v=1'), '#219: extractMediaFilename parses /media/ URL cleanly');
+        assert_true(TenantConfig::extractMediaFilename('/assets/img/logo.png') === null, '#219: Non-media URL ignored');
+        $pubFiles = $invTenant->getPublishedMediaFilenames();
+        assert_true(!isset($pubFiles['nom_unpublished_999.jpg']), '#219: Unpublished filename not in published allowlist');
+
+        TenantManager::purgeTenant($invSlug, $invTenant->instanceId);
+
+        // #220 H-03: Authoritative 3-phase payment activation — live status NEVER precedes approved payment,
+        // and interruptions after Phase 1 OR Phase 2 recover deterministically preserving instanceId
+        $paySlug = 'codex-pay-' . bin2hex(random_bytes(3));
+        $payCreated = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $paySlug,
+                'organization' => ['name' => 'Billing Recovery Org', 'shortCode' => 'BRO', 'electionTitle' => 'BRO 2027', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $futureOpen, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false],
+                'modules'      => ['nominations' => true, 'nominees' => true],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => []]],
+            ],
+            'BRO-PIN-2027',
+            "Mercy One,m1@bro.org,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox',
+            null,
+            'super-admin'
+        );
+        $refUnique = 'MPESA-REC-' . strtoupper(bin2hex(random_bytes(3)));
+        $sub1 = PlatformAuth::submitPaymentProof($paySlug, null, 'org@bro.org', 'M-Pesa', $refUnique, 'KES 35,000', 'Mercy One', '', null);
+        $sub2 = PlatformAuth::submitPaymentProof($paySlug, null, 'org@bro.org', 'M-Pesa', 'MPESA-OTHER-' . strtoupper(bin2hex(random_bytes(2))), 'KES 35,000', 'Mercy One', '', null);
+        $payId1 = (int)$sub1['id'];
+        $payId2 = (int)$sub2['id'];
+
+        // Simulate crash AFTER Phase 1 (tenant prepared, NOT live yet) and BEFORE Phase 2 (platform approval):
+        $platPdo = Database::forPlatform();
+        $platPdo->prepare("UPDATE payment_submissions SET activation_phase = 'tenant_preparing', activation_started_at = :at WHERE id = :id")
+            ->execute([':at' => date('Y-m-d H:i:s'), ':id' => $payId1]);
+        $prepared = TenantManager::prepareTenantForLiveActivation($paySlug, $refUnique, $payId1);
+        assert_true(!$prepared->isLiveProduction() && $prepared->billingStatus === 'pending_verification', '#220: Phase 1 keeps tenant pending_verification (never live before payment approval)');
+        assert_eq($payId1, $prepared->approvedPaymentId, '#220: Phase 1 binds approvedPaymentId');
+        $preparedAgain = TenantManager::prepareTenantForLiveActivation($paySlug, $refUnique, $payId1);
+        assert_eq($prepared->instanceId, $preparedAgain->instanceId, '#220: Phase 1 prepare is idempotent and preserves rotated instanceId');
+
+        // Now simulate crash AFTER Phase 2 (payment authoritatively approved in platform.sqlite) and BEFORE Phase 3 (live flag):
+        $platPdo->prepare("UPDATE payment_submissions SET status = 'approved', activation_phase = 'payment_approved', reviewed_at = :at WHERE id = :id")
+            ->execute([':at' => date('Y-m-d H:i:s'), ':id' => $payId1]);
+        $stillPendingLive = TenantManager::loadTenant($paySlug);
+        assert_true(!$stillPendingLive->isLiveProduction(), '#220: Before Phase 3 completes, tenant is not prematurely live');
+
+        // Resuming reviewPaymentSubmission($payId1, 'approved') completes Phase 3 cleanly and preserves instanceId
+        $resumed = PlatformAuth::reviewPaymentSubmission($payId1, 'approved', 'Resumed Phase 3');
+        assert_eq('approved', (string)$resumed['status'], '#220: Resumed Phase 3 keeps status=approved');
+        assert_eq('completed', (string)$resumed['activation_phase'], '#220: Resumed Phase 3 marks activation_phase=completed');
+        $liveAfterRec = TenantManager::loadTenant($paySlug);
+        assert_true($liveAfterRec->isLiveProduction() && $liveAfterRec->instanceId === $prepared->instanceId, '#220: Phase 3 activates tenant preserving prepared instanceId');
+
+        // A DIFFERENT pending payment MUST still be blocked from approving an already-live tenant
+        $blockedOther = false;
+        try {
+            PlatformAuth::reviewPaymentSubmission($payId2, 'approved', 'Wrong payment');
+        } catch (InvalidArgumentException $e) {
+            $blockedOther = str_contains($e->getMessage(), 'already active');
+        }
+        assert_true($blockedOther, '#220: Unrelated payment blocked when tenant is already active for another submission');
+
+        TenantManager::purgeTenant($paySlug, $liveAfterRec->instanceId);
+
+        // #221 H-04: Retention triggers on elapsed scheduled close, strictly read-only inspection never provisions missing DB,
+        // checkpoints WAL before completion, and deterministically surfaces unlink + checkpoint failures
+        $retSlug = 'codex-ret-' . bin2hex(random_bytes(3));
+        $pastOpen = (new DateTimeImmutable('-40 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $pastClose = (new DateTimeImmutable('-35 days', new DateTimeZone('Africa/Nairobi')))->format('c');
+        $retCreated = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $retSlug,
+                'organization' => ['name' => 'Retention Hardening Org', 'shortCode' => 'RHO', 'electionTitle' => 'RHO 2026', 'timezone' => 'Africa/Nairobi'],
+                'schedule'     => ['pollsOpenAt' => $pastOpen, 'pollsCloseAt' => $pastClose, 'tallyRevealDelaySeconds' => 0, 'statusOverride' => ''],
+                'governance'   => ['electionMode' => 'standalone', 'quorumEnabled' => false, 'piiRetentionDays' => 30],
+                'modules'      => ['nominations' => false, 'nominees' => false],
+                'positions'    => [['id' => 'chair', 'title' => 'Chair', 'seats' => 1, 'minSelections' => 1, 'maxSelections' => 1, 'candidates' => [['name' => 'Grace']]]],
+            ],
+            'RHO-PIN-2026',
+            "Grace Voter,grace@rho.org,+254700111222,Member,Y",
+            'https://elections.ericgitonga.com',
+            false,
+            'active',
+            null,
+            'super-admin'
+        );
+        $retTenant = $retCreated['tenant'];
+        $retPdo = Database::forTenant($retTenant);
+        $retEng = new VoteEngine($retTenant, $retPdo);
+
+        // #218 boundary: final 59 seconds before close grace deadline never extends past deadline; exact deadline refuses minting
+        $closeGrace = $retTenant->pollsCloseTimestamp + 3600;
+        $tokFinal25 = $retEng->mintSignedInviteToken(1, str_repeat('b', 64), false, null, $closeGrace - 25);
+        $expFinal25 = (string)$retPdo->query('SELECT expires_at FROM voter_invites ORDER BY id DESC LIMIT 1')->fetchColumn();
+        assert_true(strtotime($expFinal25) === $closeGrace, '#218: Final-minute invite expiry bounded strictly to closing grace deadline (25s, never extended to 60s)');
+        $exactDeadlineRefused = false;
+        try {
+            $retEng->mintSignedInviteToken(1, str_repeat('b', 64), false, null, $closeGrace);
+        } catch (ElectionRuleException $e) {
+            $exactDeadlineRefused = str_contains($e->getMessage(), 'scheduled voting window has closed');
+        }
+        assert_true($exactDeadlineRefused, '#218: Minting voter invite at exact closing grace deadline is refused');
+
+        // #218 boundary: minting an invite after pollsCloseTimestamp + 3600 elapsed is refused
+        $closedMintRefused = false;
+        try {
+            $retEng->mintSignedInviteToken(1, str_repeat('a', 64));
+        } catch (ElectionRuleException $e) {
+            $closedMintRefused = str_contains($e->getMessage(), 'scheduled voting window has closed');
+        }
+        assert_true($closedMintRefused, '#218: Minting voter invite after scheduled close elapsed is refused');
+
+        // #219 boundary: deterministic media cleanup failure & subsequent independent retry recovery
+        $retUploadsDir = $retTenant->tenantDir . '/uploads';
+        if (!is_dir($retUploadsDir)) {
+            mkdir($retUploadsDir, 0755, true);
+        }
+        $orphanNomPath = $retUploadsDir . '/nom_retry_check.png';
+        file_put_contents($orphanNomPath, 'stub');
+        $pruneFail = TenantManager::pruneUnreferencedNomineeMedia($retSlug, static fn(string $p): bool => false);
+        assert_true($pruneFail['pruned'] === 0 && in_array('nom_retry_check.png', $pruneFail['failed'], true) && is_file($orphanNomPath), '#219: Failed media cleanup explicitly surfaces failed filename');
+        $pruneScanFail = TenantManager::pruneUnreferencedNomineeMedia($retSlug, null, static fn(string $d) => false);
+        assert_true($pruneScanFail['pruned'] === 0 && in_array('uploads_dir_unreadable', $pruneScanFail['failed'], true), '#219: Unreadable uploads directory surfaces uploads_dir_unreadable failure instead of success');
+        $pruneRetry = TenantManager::pruneUnreferencedNomineeMedia($retSlug);
+        assert_true($pruneRetry['pruned'] === 1 && empty($pruneRetry['failed']) && !is_file($orphanNomPath), '#219: Independent retryable cleanup removes previously failed unreferenced file');
+
+        assert_true(!$retEng->isPollsFormallyClosed(), '#221: Polls were NOT formally closed by RO');
+        $retStatus = VoteEngine::inspectPiiRetentionReadOnly($retTenant);
+        assert_true($retStatus['status'] === 'ok' && $retStatus['overdue'] === true && $retStatus['trigger'] === 'scheduled_close', '#221: Read-only inspection detects overdue scheduled-close tenant');
+
+        // Deterministic checkpoint failure marks completed=false, persists incomplete_checkpoint, AND stays visible in subsequent inspection!
+        $incompleteRes = $retEng->anonymizePostElectionPii(null, false, null, null, static fn(\PDO $db): bool => false);
+        assert_true(
+            $incompleteRes['completed'] === false
+            && $incompleteRes['wal_checkpointed'] === false
+            && $incompleteRes['reason'] === 'incomplete_checkpoint',
+            '#221: Failed WAL checkpoint surfaces completed=false and reason=incomplete_checkpoint'
+        );
+        $metaRow = (string)$retPdo->query("SELECT setting_value FROM election_settings WHERE setting_key = 'pii_retention_last_run'")->fetchColumn();
+        assert_true(str_contains($metaRow, '"status":"incomplete_checkpoint"'), '#221: Incomplete checkpoint persisted in election_settings');
+        $midInspect = VoteEngine::inspectPiiRetentionReadOnly($retTenant);
+        assert_true(
+            $midInspect['status'] === 'ok'
+            && $midInspect['overdue'] === true
+            && $midInspect['reason'] === 'incomplete_checkpoint'
+            && $midInspect['incomplete_run_status'] === 'incomplete_checkpoint',
+            '#221: Subsequent read-only inspection keeps failed checkpoint visible as overdue until reconciled'
+        );
+
+        // Interruption before Phase C metadata write (e.g. crash during checkpoint) leaves durable `pending_checkpoint` visible as overdue
+        $crashCaught = false;
+        try {
+            $retEng->anonymizePostElectionPii(null, false, null, null, static function (\PDO $db): bool {
+                throw new \RuntimeException('Simulated mid-checkpoint crash');
+            });
+        } catch (\RuntimeException $e) {
+            $crashCaught = str_contains($e->getMessage(), 'Simulated mid-checkpoint crash');
+        }
+        assert_true($crashCaught, '#221: Simulated checkpoint crash propagated');
+        $crashInspect = VoteEngine::inspectPiiRetentionReadOnly($retTenant);
+        assert_true(
+            $crashInspect['status'] === 'ok'
+            && $crashInspect['overdue'] === true
+            && $crashInspect['reason'] === 'pending_checkpoint'
+            && $crashInspect['incomplete_run_status'] === 'pending_checkpoint',
+            '#221: Crash between DB commit and Phase C leaves durable pending_checkpoint visible as overdue'
+        );
+
+        // Re-running with normal checkpoint completes cleanly and clears pending/incomplete status in inspection
+        $scrubRes = $retEng->anonymizePostElectionPii();
+        assert_true(
+            $scrubRes['completed'] === true
+            && $scrubRes['wal_checkpointed'] === true
+            && $scrubRes['reason'] === 'already_clean',
+            '#221: Subsequent retention sweep completes WAL checkpoint cleanly'
+        );
+        $cleanInspect = VoteEngine::inspectPiiRetentionReadOnly($retTenant);
+        assert_true($cleanInspect['status'] === 'ok' && $cleanInspect['overdue'] === false && $cleanInspect['reason'] === 'already_clean', '#221: Inspection clears overdue status only after clean checkpoint');
+
+        // Deterministic unlink failure injection (filesystem-permission independent)
+        $seedPath = $retTenant->tenantDir . '/seed_voters.json';
+        file_put_contents($seedPath, '[]');
+        $unlinkCaught = false;
+        try {
+            $retEng->anonymizePostElectionPii(null, false, null, static fn(string $p): bool => false);
+        } catch (\RuntimeException $e) {
+            $unlinkCaught = str_contains($e->getMessage(), 'Failed to remove seed_voters.json');
+        }
+        @unlink($seedPath);
+        assert_true($unlinkCaught, '#221: Deterministic unlink failure throws RuntimeException instead of silently succeeding');
+
+        // Strictly read-only inspection on a tenant with a missing SQLite DB returns unavailable and NEVER creates the file
+        Database::resetConnections();
+        @unlink($retTenant->sqlitePath);
+        @unlink($retTenant->sqlitePath . '-wal');
+        @unlink($retTenant->sqlitePath . '-shm');
+        $missingInspect = VoteEngine::inspectPiiRetentionReadOnly($retTenant);
+        assert_true(
+            $missingInspect['status'] === 'unavailable'
+            && $missingInspect['reason'] === 'store_unavailable'
+            && !is_file($retTenant->sqlitePath),
+            '#221: Read-only retention inspection reports unavailable without creating a missing tenant DB'
+        );
+        // Existing-only maintenance sweep connection also refuses missing DB and NEVER creates it
+        $missingMaint = Database::openTenantExistingForMaintenance($retTenant);
+        assert_true($missingMaint === null && !is_file($retTenant->sqlitePath), '#221: Maintenance sweep connection returns null without provisioning missing tenant DB');
+
+        TenantManager::purgeTenant($retSlug, $retTenant->instanceId);
     });
 
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";

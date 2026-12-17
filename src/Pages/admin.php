@@ -182,7 +182,9 @@ $loadDashboardData = static function (): array {
     $tenantsByOwnerEmail = [];
     $pendingPaymentsBySlug = [];
     foreach ($payments as $p) {
-        if (($p['status'] ?? '') === 'pending') {
+        $pStatusLoop = (string)($p['status'] ?? '');
+        $pPhaseLoop = (string)($p['activation_phase'] ?? '');
+        if ($pStatusLoop === 'pending' || ($pStatusLoop === 'approved' && $pPhaseLoop === 'payment_approved')) {
             $pslug = strtolower(trim((string)($p['tenant_slug'] ?? '')));
             if ($pslug !== '') {
                 $pendingPaymentsBySlug[$pslug] = ($pendingPaymentsBySlug[$pslug] ?? 0) + 1;
@@ -437,6 +439,72 @@ if ($isSuperAdmin && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_PO
                 ee_session_unset('__platform__', 'last_created_tenant', 'last_dispatch_rows', 'last_dispatch_slug');
             }
             ee_session_set('__platform__', 'admin_flash_ok', "Organization '/{$slug}/' and all of its election records have been permanently purged.");
+        } elseif ($act === 'run_pii_retention') {
+            $redirectHash = '#organizations';
+            $targetSlug = strtolower(trim((string)($_POST['slug'] ?? '__all_overdue__')));
+            $allTenants = TenantManager::listTenants(null);
+            $scrubbedOrgs = 0;
+            $scrubbedVoters = 0;
+            $scrubbedDispatches = 0;
+            $scrubbedSeeds = 0;
+            $errors = [];
+
+            foreach ($allTenants as $tRow) {
+                $tSlug = strtolower(trim((string)($tRow['slug'] ?? '')));
+                if ($tSlug === '' || ($targetSlug !== '__all_overdue__' && $tSlug !== $targetSlug)) {
+                    continue;
+                }
+                try {
+                    $res = TenantManager::withTenantLock($tSlug, static function () use ($tSlug): array {
+                        $tObj = TenantManager::loadTenant($tSlug);
+                        if ($tObj === null) {
+                            throw new \RuntimeException("Organization '{$tSlug}' not found.");
+                        }
+                        // Maintenance sweep strictly requires an existing tenant DB — never provisions/seeds a missing DB (#221 H-04)
+                        $maintPdo = \ElectionEngine\Database::openTenantExistingForMaintenance($tObj);
+                        if ($maintPdo === null) {
+                            throw new \RuntimeException("Authoritative database file is missing or unreadable for '{$tSlug}'.");
+                        }
+                        $retRes = (new VoteEngine($tObj, $maintPdo))->anonymizePostElectionPii();
+                        $mediaPrune = TenantManager::pruneUnreferencedNomineeMedia($tSlug);
+                        if (!empty($mediaPrune['failed'])) {
+                            $retRes['media_prune_failed'] = $mediaPrune['failed'];
+                        }
+                        return $retRes;
+                    });
+                    if (empty($res['completed'])) {
+                        $errors[] = "/{$tSlug}/: retention incomplete (" . (string)($res['reason'] ?? 'incomplete_checkpoint') . ')';
+                    }
+                    if (!empty($res['media_prune_failed'])) {
+                        $errors[] = "/{$tSlug}/: unreferenced media cleanup failed (" . count($res['media_prune_failed']) . ' file(s))';
+                    }
+                    if (!empty($res['scrubbed'])) {
+                        $scrubbedOrgs++;
+                        $scrubbedVoters += (int)($res['rows_scrubbed'] ?? 0);
+                        $scrubbedDispatches += (int)($res['dispatch_scrubbed'] ?? 0);
+                        if (!empty($res['seed_removed'])) {
+                            $scrubbedSeeds++;
+                        }
+                    }
+                } catch (\Throwable $retErr) {
+                    $errors[] = "/{$tSlug}/: " . $retErr->getMessage();
+                }
+            }
+
+            if (!empty($errors)) {
+                throw new \RuntimeException('PII retention scrub encountered errors: ' . implode('; ', $errors));
+            }
+            if ($scrubbedOrgs > 0) {
+                ee_session_set('__platform__', 'admin_flash_ok', sprintf(
+                    'Kenya DPA 2019 PII retention scrub completed: %d organization(s) scrubbed (%d voter contact row(s), %d dispatch record(s), %d seed file(s)).',
+                    $scrubbedOrgs,
+                    $scrubbedVoters,
+                    $scrubbedDispatches,
+                    $scrubbedSeeds
+                ));
+            } else {
+                ee_session_set('__platform__', 'admin_flash_ok', 'All checked organizations are already compliant with post-election PII retention limits.');
+            }
         } elseif ($act === 'adjust_deadline') {
             $redirectHash = '#organizations';
             $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
@@ -620,7 +688,9 @@ if ($isSuperAdmin) {
         }
     }
     foreach ($allPayments as $p) {
-        if (($p['status'] ?? '') === 'pending') {
+        $pStKpi = (string)($p['status'] ?? '');
+        $pPhaseKpi = (string)($p['activation_phase'] ?? '');
+        if ($pStKpi === 'pending' || ($pStKpi === 'approved' && $pPhaseKpi === 'payment_approved')) {
             $kpis['pendingPayments']++;
         }
     }
@@ -768,6 +838,80 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
             <div class="admin-kpi-sub"><?= number_format($kpis['overallTurnoutPct'], 1) ?>% aggregate turnout</div>
         </div>
     </section>
+
+    <?php
+    $overdueRetentionTenants = [];
+    $retentionInspectionErrors = [];
+    foreach ($existingTenants as $et) {
+        $etSlug = strtolower(trim((string)($et['slug'] ?? '')));
+        if ($etSlug === '') {
+            continue;
+        }
+        $etOrgName = (string)($et['orgName'] ?? $etSlug);
+        try {
+            $etObj = TenantManager::loadTenant($etSlug);
+            if ($etObj === null) {
+                $retentionInspectionErrors[] = [
+                    'slug'    => $etSlug,
+                    'orgName' => $etOrgName,
+                    'error'   => 'Tenant configuration could not be loaded.',
+                ];
+                continue;
+            }
+            $retStatus = VoteEngine::inspectPiiRetentionReadOnly($etObj);
+            if (($retStatus['status'] ?? '') !== 'ok') {
+                $retentionInspectionErrors[] = [
+                    'slug'    => $etSlug,
+                    'orgName' => $etOrgName,
+                    'error'   => (string)($retStatus['error'] ?? 'Retention store unavailable.'),
+                ];
+            } elseif (!empty($retStatus['overdue'])) {
+                $overdueRetentionTenants[] = [
+                    'slug'                  => $etSlug,
+                    'orgName'               => $etOrgName,
+                    'pending_voter_rows'    => (int)$retStatus['pending_voter_rows'],
+                    'pending_dispatch_rows' => (int)$retStatus['pending_dispatch_rows'],
+                    'seed_file_present'     => !empty($retStatus['seed_file_present']),
+                    'effective_end_at'      => (string)$retStatus['effective_end_at'],
+                ];
+            }
+        } catch (\Throwable $retUiErr) {
+            $retentionInspectionErrors[] = [
+                'slug'    => $etSlug,
+                'orgName' => $etOrgName,
+                'error'   => $retUiErr->getMessage(),
+            ];
+        }
+    }
+    ?>
+
+    <?php if (!empty($retentionInspectionErrors)): ?>
+        <div class="alert alert-error" role="alert" style="margin-bottom:1.25rem;">
+            <strong>&#9888;&#65039; PII Retention Inspection Unavailable (<?= count($retentionInspectionErrors) ?> organization<?= count($retentionInspectionErrors) === 1 ? '' : 's' ?>):</strong>
+            <?php
+                $errItems = array_map(static fn(array $e): string => $e['orgName'] . ' (/' . $e['slug'] . '/): ' . $e['error'], $retentionInspectionErrors);
+            ?>
+            <span><?= htmlspecialchars(implode('; ', $errItems)) ?></span>
+        </div>
+    <?php endif; ?>
+
+    <?php if (!empty($overdueRetentionTenants)): ?>
+        <div class="alert" role="alert" style="background:#fffbeb;border:1px solid #f59e0b;color:#92400e;margin-bottom:1.25rem;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;">
+            <div>
+                <strong>&#9888;&#65039; Kenya DPA 2019 Post-Election PII Retention Overdue (<?= count($overdueRetentionTenants) ?> organization<?= count($overdueRetentionTenants) === 1 ? '' : 's' ?>):</strong>
+                <?php
+                    $overdueNames = array_map(static fn(array $o): string => $o['orgName'] . ' (/' . $o['slug'] . '/)', $overdueRetentionTenants);
+                ?>
+                <span><?= htmlspecialchars(implode(', ', $overdueNames)) ?> still hold post-election voter contact PII past their retention window.</span>
+            </div>
+            <form method="POST" action="/admin" style="display:inline;margin:0;">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                <input type="hidden" name="admin_action" value="run_pii_retention">
+                <input type="hidden" name="slug" value="__all_overdue__">
+                <button type="submit" class="btn btn-primary admin-btn-xs">Scrub Overdue PII Now</button>
+            </form>
+        </div>
+    <?php endif; ?>
 
     <!-- Section 1: Signed-Up Organizations & Election Instances -->
     <section id="organizations" class="card" style="margin-bottom: 1.75rem;">
@@ -1100,11 +1244,15 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                         <?php foreach ($allPayments as $p): ?>
                             <?php
                                 $pSt = (string)($p['status'] ?? 'pending');
-                                $pPillClass = match ($pSt) {
-                                    'approved' => 'admin-pill-live',
-                                    'rejected' => 'admin-pill-rejected',
-                                    default    => 'admin-pill-pending',
+                                $pPhase = trim((string)($p['activation_phase'] ?? ''));
+                                $needsActivationResume = ($pSt === 'approved' && $pPhase === 'payment_approved');
+                                $pPillClass = match (true) {
+                                    $needsActivationResume => 'admin-pill-pending',
+                                    $pSt === 'approved'    => 'admin-pill-live',
+                                    $pSt === 'rejected'    => 'admin-pill-rejected',
+                                    default                => 'admin-pill-pending',
                                 };
+                                $pStatusLabel = $needsActivationResume ? 'Approved — Finalization Pending' : ucfirst($pSt);
                             ?>
                             <tr>
                                 <td>
@@ -1125,7 +1273,7 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                     <div class="admin-org-meta"><?= htmlspecialchars((string)$p['payer_name']) ?></div>
                                 </td>
                                 <td class="admin-org-meta"><?= htmlspecialchars((string)($p['submitted_at'] ?? '')) ?></td>
-                                <td><span class="status-pill admin-pill <?= $pPillClass ?>"><?= htmlspecialchars(ucfirst($pSt)) ?></span></td>
+                                <td><span class="status-pill admin-pill <?= $pPillClass ?>"><?= htmlspecialchars($pStatusLabel) ?></span></td>
                                 <td>
                                     <?php if ($pSt === 'pending'): ?>
                                         <div class="admin-action-group">
@@ -1142,6 +1290,16 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                                 <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
                                                 <input type="hidden" name="decision" value="rejected">
                                                 <button type="submit" class="btn btn-secondary admin-btn-xs" style="color:#b91c1c;">Reject</button>
+                                            </form>
+                                        </div>
+                                    <?php elseif ($needsActivationResume): ?>
+                                        <div class="admin-action-group">
+                                            <form method="POST" action="/admin" style="display:inline;margin:0;">
+                                                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($adminCsrf) ?>">
+                                                <input type="hidden" name="admin_action" value="review_payment">
+                                                <input type="hidden" name="payment_id" value="<?= (int)$p['id'] ?>">
+                                                <input type="hidden" name="decision" value="approved">
+                                                <button type="submit" class="btn btn-primary admin-btn-xs">&#8635; Resume Activation</button>
                                             </form>
                                         </div>
                                     <?php else: ?>

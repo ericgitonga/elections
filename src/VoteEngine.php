@@ -913,28 +913,86 @@ class VoteEngine {
         return false;
     }
 
+    public const MAX_INVITE_TTL_SECONDS = 604800; // 7 days hard ceiling across all issuance paths (#218 H-01)
+
     /**
-     * Mint a signed invitation token (carries voter_id + token_hash inside HMAC envelope, never raw voting code).
+     * Mint a short-lived, single-use, revocable signed invitation token (#218 H-01).
+     * Stores only the HMAC-SHA256 digest of the unique invite nonce (`jti`) in `voter_invites`
+     * (never raw invite tokens or raw voting codes).
+     *
+     * Authoritative expiry policy:
+     *  - Never exceeds MAX_INVITE_TTL_SECONDS (7 days) on any issuance path (including explicit overrides).
+     *  - When pollsCloseTimestamp is configured on a non-demo tenant, capped to (pollsCloseTimestamp + 3600s);
+     *    refuses minting once that closing grace window has already elapsed.
      */
-    public function mintSignedInviteToken(int $voterId, string $tokenHash): string {
-        $now = time();
-        $ttl = 86400 * 30;
-        if ($this->tenant->pollsCloseTimestamp !== null && $this->tenant->pollsCloseTimestamp > $now) {
-            $ttl = min(86400 * 45, max(3600, ($this->tenant->pollsCloseTimestamp - $now) + 86400));
+    public function mintSignedInviteToken(
+        int $voterId,
+        string $tokenHash,
+        bool $revokePrior = false,
+        ?int $ttlOverride = null,
+        ?int $nowTs = null
+    ): string {
+        $now = $nowTs ?? time();
+        $maxAllowedTtl = self::MAX_INVITE_TTL_SECONDS;
+        if (!$this->tenant->isDemo && $this->tenant->pollsCloseTimestamp !== null) {
+            $closeGraceDeadline = $this->tenant->pollsCloseTimestamp + 3600;
+            if ($now >= $closeGraceDeadline) {
+                throw new ElectionRuleException('Cannot mint voting invitation after the scheduled voting window has closed.');
+            }
+            // Bound lifetime strictly to remaining time before the closing grace deadline (never exceeds deadline even in final 59s)
+            $maxAllowedTtl = min(self::MAX_INVITE_TTL_SECONDS, $closeGraceDeadline - $now);
         }
+
+        $ttl = $ttlOverride !== null
+            ? max(1, min($maxAllowedTtl, $ttlOverride))
+            : $maxAllowedTtl;
+
+        $jti = bin2hex(random_bytes(16));
+        $inviteHash = hash_hmac('sha256', $jti, $this->tenant->appSecret);
+        $issuedAt = date('Y-m-d H:i:s', $now);
+        $expiresAt = date('Y-m-d H:i:s', $now + $ttl);
+
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            if ($revokePrior) {
+                $revStmt = $this->db->prepare('
+                    UPDATE voter_invites
+                    SET revoked_at = :now
+                    WHERE voter_id = :vid AND consumed_at IS NULL AND revoked_at IS NULL
+                ');
+                $revStmt->execute([':now' => $issuedAt, ':vid' => $voterId]);
+            }
+            $insStmt = $this->db->prepare('
+                INSERT INTO voter_invites (invite_hash, voter_id, issued_at, expires_at, consumed_at, revoked_at)
+                VALUES (:ih, :vid, :iat, :exp, NULL, NULL)
+            ');
+            $insStmt->execute([
+                ':ih'  => $inviteHash,
+                ':vid' => $voterId,
+                ':iat' => $issuedAt,
+                ':exp' => $expiresAt,
+            ]);
+            $this->commitExclusiveLock($sqliteManual);
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
+
         return ee_sign_stateless_proof(
             $this->tenant->appSecret,
             $this->tenant->sessionKey(),
             'voter_invite',
-            ['vid' => $voterId, 'th' => $tokenHash],
+            ['vid' => $voterId, 'th' => $tokenHash, 'jti' => $jti],
             $ttl
         );
     }
 
     /**
-     * Verify a signed invitation token and return the accredited voter row.
+     * Parse and cryptographically validate a signed invitation envelope (without DB consumption).
+     *
+     * @return array{vid: int, th: string, jti: string, invite_hash: string}|null
      */
-    public function verifySignedInviteToken(string $invite): ?array {
+    private function parseSignedInviteEnvelope(string $invite): ?array {
         $payload = ee_verify_stateless_proof(
             $this->tenant->appSecret,
             $this->tenant->sessionKey(),
@@ -946,10 +1004,136 @@ class VoteEngine {
         }
         $vid = isset($payload['vid']) && is_numeric($payload['vid']) ? (int)$payload['vid'] : 0;
         $th = isset($payload['th']) && is_string($payload['th']) ? trim($payload['th']) : '';
-        if ($vid <= 0 || !preg_match('/^[0-9a-f]{64}$/', $th)) {
+        $jti = isset($payload['jti']) && is_string($payload['jti']) ? trim($payload['jti']) : '';
+        if ($vid <= 0 || !preg_match('/^[0-9a-f]{64}$/', $th) || !preg_match('/^[0-9a-f]{32}$/', $jti)) {
             return null;
         }
-        return $this->verifyVoterByIdAndHash($vid, $th);
+        return [
+            'vid'         => $vid,
+            'th'          => $th,
+            'jti'         => $jti,
+            'invite_hash' => hash_hmac('sha256', $jti, $this->tenant->appSecret),
+        ];
+    }
+
+    /**
+     * Read-only verification of a signed invitation token (used for GET ?invite= preview; never consumes).
+     * Strictly requires an active, unconsumed, unrevoked, unexpired digest in `voter_invites` (#218 H-01).
+     */
+    public function verifySignedInviteToken(string $invite): ?array {
+        $parsed = $this->parseSignedInviteEnvelope($invite);
+        if ($parsed === null) {
+            return null;
+        }
+        $nowStr = date('Y-m-d H:i:s');
+        $stmt = $this->db->prepare('
+            SELECT id FROM voter_invites
+            WHERE invite_hash = :ih
+              AND voter_id = :vid
+              AND consumed_at IS NULL
+              AND revoked_at IS NULL
+              AND expires_at >= :now
+            LIMIT 1
+        ');
+        $stmt->execute([
+            ':ih'  => $parsed['invite_hash'],
+            ':vid' => $parsed['vid'],
+            ':now' => $nowStr,
+        ]);
+        if ($stmt->fetchColumn() === false) {
+            return null;
+        }
+        return $this->verifyVoterByIdAndHash($parsed['vid'], $parsed['th']);
+    }
+
+    /**
+     * Atomically redeem (consume) a single-use signed voter invitation on confirmed POST (#218 H-01).
+     * Rejects any replayed, already-consumed, revoked, or expired link, and revokes sibling
+     * unconsumed invites for the same voter.
+     */
+    public function consumeSignedInviteToken(string $invite): ?array {
+        $parsed = $this->parseSignedInviteEnvelope($invite);
+        if ($parsed === null) {
+            return null;
+        }
+
+        $nowStr = date('Y-m-d H:i:s');
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            $voter = $this->verifyVoterByIdAndHash($parsed['vid'], $parsed['th']);
+            if ($voter === null) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                return null;
+            }
+            $upd = $this->db->prepare('
+                UPDATE voter_invites
+                SET consumed_at = :now
+                WHERE invite_hash = :ih
+                  AND voter_id = :vid
+                  AND consumed_at IS NULL
+                  AND revoked_at IS NULL
+                  AND expires_at >= :now
+            ');
+            $upd->execute([
+                ':now' => $nowStr,
+                ':ih'  => $parsed['invite_hash'],
+                ':vid' => $parsed['vid'],
+            ]);
+            if ($upd->rowCount() !== 1) {
+                $this->rollbackExclusiveLock($sqliteManual);
+                return null;
+            }
+            // Revoke any other unconsumed invites previously issued for this voter
+            $revOthers = $this->db->prepare('
+                UPDATE voter_invites
+                SET revoked_at = :now
+                WHERE voter_id = :vid AND invite_hash != :ih AND consumed_at IS NULL AND revoked_at IS NULL
+            ');
+            $revOthers->execute([
+                ':now' => $nowStr,
+                ':vid' => $parsed['vid'],
+                ':ih'  => $parsed['invite_hash'],
+            ]);
+            $audit = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+            $audit->execute([
+                ':action'  => 'INVITE_REDEEMED',
+                ':details' => json_encode([
+                    'voter_id'           => $parsed['vid'],
+                    'invite_hash_prefix' => substr($parsed['invite_hash'], 0, 12),
+                ]),
+                ':at'      => $nowStr,
+            ]);
+            $this->commitExclusiveLock($sqliteManual);
+            return $voter;
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
+    }
+
+    /**
+     * Revoke all outstanding unconsumed invitations for a voter (e.g. controlled reissue or compromise response).
+     */
+    public function revokeVoterInvites(int $voterId): int {
+        if ($voterId <= 0) {
+            return 0;
+        }
+        $nowStr = date('Y-m-d H:i:s');
+        $sqliteManual = $this->beginExclusiveLock();
+        try {
+            $stmt = $this->db->prepare('
+                UPDATE voter_invites
+                SET revoked_at = :now
+                WHERE voter_id = :vid AND consumed_at IS NULL AND revoked_at IS NULL
+            ');
+            $stmt->execute([':now' => $nowStr, ':vid' => $voterId]);
+            $affected = $stmt->rowCount();
+            $this->commitExclusiveLock($sqliteManual);
+            return $affected;
+        } catch (\Throwable $e) {
+            $this->rollbackExclusiveLock($sqliteManual);
+            throw $e;
+        }
     }
 
     /**
@@ -2731,6 +2915,10 @@ class VoteEngine {
                 $this->db->exec('DELETE FROM dispatch_log');
             } catch (\Throwable $ignored) {
             }
+            try {
+                $this->db->exec('DELETE FROM voter_invites');
+            } catch (\Throwable $ignored) {
+            }
             $this->db->exec("UPDATE voters SET consumed = 0, consumed_at = NULL, attendance_status = 'Pending', proxy_holder = NULL, checked_in = 0, checked_in_at = NULL, last_seen_at = NULL, early_vote_allowed = 0");
             $now = date('Y-m-d H:i:s');
             $stmt = $this->db->prepare("UPDATE election_settings SET setting_value = '0', updated_at = :at WHERE setting_key = 'polls_closed'");
@@ -3487,41 +3675,242 @@ class VoteEngine {
     }
 
     /**
-     * Automated Post-Election PII Retention Anonymizer (#202 — Kenya DPA 2019 s.39).
-     * Scrubs voter contact details (email, telephone, dispatch_log recipient emails, seed_voters.json)
-     * after polls have remained formally closed for at least $retentionDays days, strictly preserving
-     * anonymized ballots, tallies, hash chains, and certified closure snapshots.
-     *
-     * @return array{scrubbed: bool, reason: string, rows_scrubbed: int, dispatch_scrubbed: int, seed_removed: bool, closed_at: string, retention_days: int}
+     * Check whether a table exists on the current tenant DB connection without swallowing real SQL errors (#221 H-04).
      */
-    public function anonymizePostElectionPii(?int $retentionDays = null, bool $force = false, ?int $nowTs = null): array {
+    private function tableExists(string $tableName): bool {
+        $driver = (string)$this->db->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'sqlite') {
+            $stmt = $this->db->prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name LIMIT 1");
+            $stmt->execute([':name' => $tableName]);
+            return $stmt->fetchColumn() !== false;
+        }
+        $stmt = $this->db->prepare('SHOW TABLES LIKE :name');
+        $stmt->execute([':name' => $tableName]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Read-only evaluation of post-election PII retention eligibility and pending stores (#221 H-04).
+     * Triggers on either formal poll closure (`polls_closed_at`) OR elapsed scheduled poll end (`pollsCloseTimestamp`).
+     *
+     * @return array{eligible: bool, overdue: bool, reason: string, trigger: string, effective_end_at: string, effective_end_ts: int, retention_days: int, pending_voter_rows: int, pending_dispatch_rows: int, seed_file_present: bool}
+     */
+    public function getPiiRetentionStatus(?int $retentionDays = null, ?int $nowTs = null): array {
         $days = $retentionDays !== null ? max(0, $retentionDays) : $this->tenant->piiRetentionDays;
-        if (!$this->isPollsFormallyClosed()) {
+        $now = $nowTs ?? time();
+
+        $trigger = '';
+        $effectiveEndTs = 0;
+        $effectiveEndAt = '';
+
+        if ($this->isPollsFormallyClosed()) {
+            $closedAt = $this->getPollsClosedAt();
+            $closedTs = $closedAt !== '' ? strtotime($closedAt) : false;
+            if ($closedTs !== false && $closedTs > 0) {
+                $trigger = 'formal_closure';
+                $effectiveEndTs = $closedTs;
+                $effectiveEndAt = $closedAt;
+            }
+        }
+        if ($trigger === '' && $this->tenant->pollsCloseTimestamp !== null && $now >= $this->tenant->pollsCloseTimestamp) {
+            $trigger = 'scheduled_close';
+            $effectiveEndTs = $this->tenant->pollsCloseTimestamp;
+            $effectiveEndAt = date('Y-m-d H:i:s', $effectiveEndTs);
+        }
+
+        if ($trigger === '') {
             return [
+                'eligible'              => false,
+                'overdue'               => false,
+                'reason'                => 'polls_open',
+                'trigger'               => '',
+                'effective_end_at'      => '',
+                'effective_end_ts'      => 0,
+                'retention_days'        => $days,
+                'pending_voter_rows'    => 0,
+                'pending_dispatch_rows' => 0,
+                'seed_file_present'     => false,
+            ];
+        }
+
+        $windowElapsed = (($now - $effectiveEndTs) >= ($days * 86400));
+        if (!$windowElapsed) {
+            return [
+                'eligible'              => false,
+                'overdue'               => false,
+                'reason'                => 'retention_window_active',
+                'trigger'               => $trigger,
+                'effective_end_at'      => $effectiveEndAt,
+                'effective_end_ts'      => $effectiveEndTs,
+                'retention_days'        => $days,
+                'pending_voter_rows'    => 0,
+                'pending_dispatch_rows' => 0,
+                'seed_file_present'     => false,
+            ];
+        }
+
+        $pendingVoters = (int)$this->db->query("
+            SELECT COUNT(*) FROM voters
+            WHERE (email IS NOT NULL AND email != '') OR (telephone IS NOT NULL AND telephone != '')
+        ")->fetchColumn();
+
+        $pendingDispatch = 0;
+        if ($this->tableExists('dispatch_log')) {
+            $pendingDispatch = (int)$this->db->query("
+                SELECT COUNT(*) FROM dispatch_log
+                WHERE recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]'
+            ")->fetchColumn();
+        }
+
+        $seedPath = $this->tenant->tenantDir . '/seed_voters.json';
+        clearstatcache(true, $seedPath);
+        $seedPresent = is_file($seedPath);
+
+        // Include any unresolved incomplete retention run (e.g. failed WAL checkpoint or partial failure) in overdue status (#221 H-04)
+        $incompleteRunStatus = '';
+        if ($this->tableExists('election_settings')) {
+            $lastMetaRaw = (string)$this->db->query("SELECT setting_value FROM election_settings WHERE setting_key = 'pii_retention_last_run' LIMIT 1")->fetchColumn();
+            if ($lastMetaRaw !== '') {
+                $lastMeta = json_decode($lastMetaRaw, true);
+                if (is_array($lastMeta)) {
+                    $stVal = (string)($lastMeta['status'] ?? '');
+                    if ($stVal === 'incomplete_checkpoint' || $stVal === 'partial_failure' || $stVal === 'pending_checkpoint') {
+                        $incompleteRunStatus = $stVal;
+                    }
+                }
+            }
+        }
+
+        $hasPendingPii = ($pendingVoters > 0 || $pendingDispatch > 0 || $seedPresent);
+        $needsAttention = ($hasPendingPii || $incompleteRunStatus !== '');
+        $reason = $incompleteRunStatus !== ''
+            ? $incompleteRunStatus
+            : ($hasPendingPii ? 'overdue' : 'already_clean');
+
+        return [
+            'eligible'              => true,
+            'overdue'               => $needsAttention,
+            'reason'                => $reason,
+            'incomplete_run_status' => $incompleteRunStatus,
+            'trigger'               => $trigger,
+            'effective_end_at'      => $effectiveEndAt,
+            'effective_end_ts'      => $effectiveEndTs,
+            'retention_days'        => $days,
+            'pending_voter_rows'    => $pendingVoters,
+            'pending_dispatch_rows' => $pendingDispatch,
+            'seed_file_present'     => $seedPresent,
+        ];
+    }
+
+    /**
+     * Strictly read-only retention inspection that NEVER creates, migrates, or seeds a tenant database (#221 H-04).
+     * Explicitly distinguishes `unavailable` / `error` stores from clean tenants.
+     *
+     * @return array<string, mixed>
+     */
+    public static function inspectPiiRetentionReadOnly(TenantConfig $tenant, ?int $retentionDays = null, ?int $nowTs = null): array {
+        $days = $retentionDays !== null ? max(0, $retentionDays) : $tenant->piiRetentionDays;
+        try {
+            $roPdo = Database::openTenantReadOnly($tenant);
+            if ($roPdo === null) {
+                return [
+                    'status'                => 'unavailable',
+                    'error'                 => 'Tenant database file is missing or unreadable.',
+                    'eligible'              => false,
+                    'overdue'               => false,
+                    'reason'                => 'store_unavailable',
+                    'trigger'               => '',
+                    'effective_end_at'      => '',
+                    'effective_end_ts'      => 0,
+                    'retention_days'        => $days,
+                    'pending_voter_rows'    => 0,
+                    'pending_dispatch_rows' => 0,
+                    'seed_file_present'     => is_file($tenant->tenantDir . '/seed_voters.json'),
+                ];
+            }
+            $roEngine = new self($tenant, $roPdo);
+            $res = $roEngine->getPiiRetentionStatus($days, $nowTs);
+            $res['status'] = 'ok';
+            $res['error'] = '';
+            return $res;
+        } catch (\Throwable $e) {
+            return [
+                'status'                => 'unavailable',
+                'error'                 => $e->getMessage(),
+                'eligible'              => false,
+                'overdue'               => false,
+                'reason'                => 'inspection_error',
+                'trigger'               => '',
+                'effective_end_at'      => '',
+                'effective_end_ts'      => 0,
+                'retention_days'        => $days,
+                'pending_voter_rows'    => 0,
+                'pending_dispatch_rows' => 0,
+                'seed_file_present'     => is_file($tenant->tenantDir . '/seed_voters.json'),
+            ];
+        }
+    }
+
+    /**
+     * Automated Post-Election PII Retention Anonymizer (#202, #221 H-04 — Kenya DPA 2019 s.39).
+     * Scrubs voter contact details (email, telephone, dispatch_log recipient emails, seed_voters.json)
+     * after polls have ended (either formally closed OR scheduled close elapsed) for at least $retentionDays days,
+     * committing SQLite changes BEFORE unlinking seed_voters.json, propagating all store errors explicitly,
+     * executing a SQLite WAL truncate checkpoint BEFORE recording final completion status, and reporting
+     * incomplete checkpoints explicitly so monitoring/CLI never mask partial cleanup.
+     *
+     * @param callable|null $unlinkFn Optional deterministic unlink callback for testing (`fn(string $path): bool`)
+     * @return array{completed: bool, scrubbed: bool, reason: string, trigger: string, rows_scrubbed: int, dispatch_scrubbed: int, seed_removed: bool, seed_status: string, wal_checkpointed: bool, closed_at: string, retention_days: int}
+     */
+    public function anonymizePostElectionPii(
+        ?int $retentionDays = null,
+        bool $force = false,
+        ?int $nowTs = null,
+        ?callable $unlinkFn = null,
+        ?callable $checkpointFn = null
+    ): array {
+        $days = $retentionDays !== null ? max(0, $retentionDays) : $this->tenant->piiRetentionDays;
+        $now = $nowTs ?? time();
+        $status = $this->getPiiRetentionStatus($days, $now);
+
+        if ($status['trigger'] === '' && !$force) {
+            return [
+                'completed'         => true,
                 'scrubbed'          => false,
                 'reason'            => 'polls_open',
+                'trigger'           => '',
                 'rows_scrubbed'     => 0,
                 'dispatch_scrubbed' => 0,
                 'seed_removed'      => false,
+                'seed_status'       => $status['seed_file_present'] ? 'retained' : 'absent',
+                'wal_checkpointed'  => false,
                 'closed_at'         => '',
                 'retention_days'    => $days,
             ];
         }
-        $closedAt = $this->getPollsClosedAt();
-        $closedTs = $closedAt !== '' ? strtotime($closedAt) : false;
-        $now = $nowTs ?? time();
-        if (!$force && ($closedTs === false || ($now - $closedTs) < ($days * 86400))) {
+        if (!$force && !$status['eligible']) {
             return [
+                'completed'         => true,
                 'scrubbed'          => false,
                 'reason'            => 'retention_window_active',
+                'trigger'           => $status['trigger'],
                 'rows_scrubbed'     => 0,
                 'dispatch_scrubbed' => 0,
                 'seed_removed'      => false,
-                'closed_at'         => $closedAt,
+                'seed_status'       => $status['seed_file_present'] ? 'retained' : 'absent',
+                'wal_checkpointed'  => false,
+                'closed_at'         => $status['effective_end_at'],
                 'retention_days'    => $days,
             ];
         }
 
+        $triggerLabel = $status['trigger'] !== '' ? $status['trigger'] : 'forced';
+        $closedAt = $status['effective_end_at'];
+        $nowStr = date('Y-m-d H:i:s', $now);
+
+        // Phase A: Scrub database stores atomically inside exclusive transaction (zero swallowed errors)
+        $rowsScrubbed = 0;
+        $dispatchScrubbed = 0;
         $sqliteManual = $this->beginExclusiveLock();
         try {
             $vStmt = $this->db->prepare("
@@ -3532,47 +3921,146 @@ class VoteEngine {
             $vStmt->execute();
             $rowsScrubbed = $vStmt->rowCount();
 
-            $dispatchScrubbed = 0;
-            try {
-                $dStmt = $this->db->prepare("UPDATE dispatch_log SET recipient_email = '[redacted]' WHERE recipient_email != '[redacted]'");
+            if ($this->tableExists('dispatch_log')) {
+                $dStmt = $this->db->prepare("UPDATE dispatch_log SET recipient_email = '[redacted]' WHERE recipient_email IS NOT NULL AND recipient_email != '' AND recipient_email != '[redacted]'");
                 $dStmt->execute();
                 $dispatchScrubbed = $dStmt->rowCount();
-            } catch (\Throwable $ignored) {
             }
 
-            $seedRemoved = false;
-            $seedFile = $this->tenant->tenantDir . '/seed_voters.json';
-            if (is_file($seedFile)) {
-                $seedRemoved = @unlink($seedFile);
-            }
-
-            if ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved) {
+            if ($rowsScrubbed > 0 || $dispatchScrubbed > 0) {
                 $audit = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
                 $audit->execute([
                     ':action'  => 'POST_ELECTION_PII_SCRUBBED',
                     ':details' => json_encode([
+                        'trigger'           => $triggerLabel,
                         'retention_days'    => $days,
                         'rows_scrubbed'     => $rowsScrubbed,
                         'dispatch_scrubbed' => $dispatchScrubbed,
-                        'seed_removed'      => $seedRemoved,
+                        'phase'             => 'db_committed',
                     ]),
-                    ':at'      => date('Y-m-d H:i:s', $now),
+                    ':at'      => $nowStr,
                 ]);
             }
 
-            $this->commitExclusiveLock($sqliteManual);
-            return [
-                'scrubbed'          => ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved),
-                'reason'            => ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved) ? 'scrubbed' : 'already_clean',
+            // Persist durable intermediate `pending_checkpoint` state inside the same DB transaction (#221 H-04)
+            // so a crash before Phase C completion remains visible to overdue monitoring until a clean retry finishes.
+            $this->recordRetentionRunMetadata($nowStr, [
+                'status'            => 'pending_checkpoint',
+                'trigger'           => $triggerLabel,
+                'retention_days'    => $days,
                 'rows_scrubbed'     => $rowsScrubbed,
                 'dispatch_scrubbed' => $dispatchScrubbed,
-                'seed_removed'      => $seedRemoved,
-                'closed_at'         => $closedAt,
-                'retention_days'    => $days,
-            ];
+                'seed_status'       => 'pending',
+                'wal_checkpointed'  => false,
+            ]);
+
+            $this->commitExclusiveLock($sqliteManual);
         } catch (\Throwable $e) {
             $this->rollbackExclusiveLock($sqliteManual);
             throw $e;
+        }
+
+        // Phase B: Remove seed_voters.json ONLY AFTER DB commit succeeds; never swallow unlink failures
+        $seedFile = $this->tenant->tenantDir . '/seed_voters.json';
+        clearstatcache(true, $seedFile);
+        $seedRemoved = false;
+        $seedStatus = 'absent';
+        if (is_file($seedFile)) {
+            $unlinked = $unlinkFn !== null ? (bool)$unlinkFn($seedFile) : @unlink($seedFile);
+            clearstatcache(true, $seedFile);
+            if (!$unlinked || is_file($seedFile)) {
+                $seedStatus = 'failed';
+                $this->recordRetentionRunMetadata($nowStr, [
+                    'status'            => 'partial_failure',
+                    'trigger'           => $triggerLabel,
+                    'retention_days'    => $days,
+                    'rows_scrubbed'     => $rowsScrubbed,
+                    'dispatch_scrubbed' => $dispatchScrubbed,
+                    'seed_status'       => 'failed',
+                    'wal_checkpointed'  => false,
+                ]);
+                throw new \RuntimeException("Failed to remove seed_voters.json for tenant '{$this->tenant->tenantId}'.");
+            }
+            $seedRemoved = true;
+            $seedStatus = 'removed';
+            if ($rowsScrubbed === 0 && $dispatchScrubbed === 0) {
+                $auditSeed = $this->db->prepare('INSERT INTO audit_log (action, details, created_at) VALUES (:action, :details, :at)');
+                $auditSeed->execute([
+                    ':action'  => 'POST_ELECTION_PII_SCRUBBED',
+                    ':details' => json_encode([
+                        'trigger'        => $triggerLabel,
+                        'retention_days' => $days,
+                        'seed_removed'   => true,
+                    ]),
+                    ':at'      => $nowStr,
+                ]);
+            }
+        }
+
+        // Phase C: Single authoritative SQLite WAL truncate checkpoint flushing all redacted PII pages out of -wal,
+        // followed by persisting the matching non-PII status so persisted metadata, returned result, and monitoring always agree (#221 H-04).
+        $scrubbed = ($rowsScrubbed > 0 || $dispatchScrubbed > 0 || $seedRemoved);
+        $isSqlite = ((string)$this->db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite');
+        $walCheckpointed = !$isSqlite;
+        if ($isSqlite) {
+            if ($checkpointFn !== null) {
+                $walCheckpointed = (bool)$checkpointFn($this->db);
+            } else {
+                $cpRows = $this->db->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(PDO::FETCH_NUM);
+                $walCheckpointed = (is_array($cpRows) && isset($cpRows[0][0]) && (int)$cpRows[0][0] === 0);
+            }
+        }
+
+        $completed = $walCheckpointed;
+        $runStatus = $completed ? 'completed' : 'incomplete_checkpoint';
+
+        $this->recordRetentionRunMetadata($nowStr, [
+            'status'            => $runStatus,
+            'trigger'           => $triggerLabel,
+            'retention_days'    => $days,
+            'rows_scrubbed'     => $rowsScrubbed,
+            'dispatch_scrubbed' => $dispatchScrubbed,
+            'seed_status'       => $seedStatus,
+            'wal_checkpointed'  => $walCheckpointed,
+        ]);
+
+        return [
+            'completed'         => $completed,
+            'scrubbed'          => $scrubbed,
+            'reason'            => !$completed ? 'incomplete_checkpoint' : ($scrubbed ? 'scrubbed' : 'already_clean'),
+            'trigger'           => $triggerLabel,
+            'rows_scrubbed'     => $rowsScrubbed,
+            'dispatch_scrubbed' => $dispatchScrubbed,
+            'seed_removed'      => $seedRemoved,
+            'seed_status'       => $seedStatus,
+            'wal_checkpointed'  => $walCheckpointed,
+            'closed_at'         => $closedAt,
+            'retention_days'    => $days,
+        ];
+    }
+
+    /**
+     * Persist last retention run summary into election_settings for operational monitoring (#221 H-04).
+     *
+     * @param array<string, mixed> $meta
+     */
+    private function recordRetentionRunMetadata(string $nowStr, array $meta): void {
+        $json = json_encode($meta, JSON_UNESCAPED_SLASHES) ?: '{}';
+        $driver = (string)$this->db->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'sqlite') {
+            $stmt = $this->db->prepare("
+                INSERT INTO election_settings (setting_key, setting_value, updated_at)
+                VALUES ('pii_retention_last_run', :val, :at)
+                ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at
+            ");
+            $stmt->execute([':val' => $json, ':at' => $nowStr]);
+        } else {
+            $stmt = $this->db->prepare("
+                INSERT INTO election_settings (setting_key, setting_value, updated_at)
+                VALUES ('pii_retention_last_run', :val, :at)
+                ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = VALUES(updated_at)
+            ");
+            $stmt->execute([':val' => $json, ':at' => $nowStr]);
         }
     }
 }

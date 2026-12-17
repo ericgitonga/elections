@@ -2,6 +2,26 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.12.1] - 2026-12-17
+
+### Security, Privacy & Reliability Hardening (Codex 3-Round Adversarial Pairing — #218–#221)
+- **Single-Use, Short-Lived, Revocable Signed Voter Invitations (`src/Database.php`, `src/VoteEngine.php`, `src/Pages/voter_portal.php`, `src/TenantManager.php`, `src/Pages/results.php`)** (#218):
+  - Bumped tenant schema to `v6`, adding `voter_invites` storing strictly `HMAC-SHA256` digests (`invite_hash`) of random 128-bit `jti` nonces with an unconditional `MAX_INVITE_TTL_SECONDS` (7-day) ceiling bounded strictly to the closing grace deadline (refusing post-close issuance).
+  - Replaced reusable invitation verification on POST with atomic `VoteEngine::consumeSignedInviteToken()` inside `BEGIN IMMEDIATE` (rejecting replays, revoking sibling unconsumed invites for the same voter, and logging `INVITE_REDEEMED` with hashed prefix only) while keeping `GET ?invite=` strictly read-only.
+  - Eliminated read-time invite minting on `GET /results` and revoked prior unconsumed invites on Returning Officer email reissue (`send_voter_email`).
+- **Tenant Media Publication Allowlist, Immediate Withdrawal Revalidation & Retryable Cleanup (`src/TenantConfig.php`, `src/Pages/tenant_media.php`, `src/TenantManager.php`, `src/NominationEngine.php`)** (#219):
+  - Restricted public `/media/<file>` serving strictly to live `config.json` publication references (`logoUrl`, `governingDocumentUrl`, published candidate portraits) with `Cache-Control: public, no-cache, must-revalidate` and strong `ETag` (`304`) for immediate revocation on withdrawal.
+  - Gated unpublished draft nominee portraits (active non-declined `nomination_decisions.photo_url`) strictly to authenticated tenant Returning Officer or Super-Admin sessions with `Cache-Control: private, no-store, max-age=0`; unlisted/declined/orphan files return `404`.
+  - Added retryable `TenantManager::pruneUnreferencedNomineeMedia()` (distinguishing unreadable `uploads/` directories from absent ones), wired into nomination publication/withdrawal (`MEDIA_PRUNE_INCOMPLETE` audit event on failure) as well as independent maintenance sweeps (`scripts/enforce_retention.php` and `/admin`).
+- **Authoritative 3-Phase Restartable Billing Approval & Dashboard Recovery (`src/Database.php`, `src/TenantConfig.php`, `src/TenantManager.php`, `src/PlatformAuth.php`, `src/Pages/admin.php`)** (#220):
+  - Bumped platform schema to `v4`, adding `activation_phase` and `activation_started_at` on `payment_submissions`, and persisted `billing.approvedPaymentId` on tenant `config.json`.
+  - Split activation so `platform.sqlite` commits authoritative payment approval (`status = 'approved', activation_phase = 'payment_approved'`) BEFORE `billing.status = 'active'` is published (`prepareTenantForLiveActivation` keeps `pending_verification`; `finalizeTenantLiveActivation` publishes `active` idempotently).
+  - Added an authenticated, CSRF-protected **Resume Activation** action (`Approved — Finalization Pending`) and pending-action accounting on `/admin` for interrupted Phase-3 activations.
+- **Post-Election PII Retention Durability, Read-Only Inspection & Maintenance Safety (`src/Database.php`, `src/VoteEngine.php`, `scripts/enforce_retention.php`, `src/Pages/admin.php`)** (#221):
+  - Added `Database::openTenantReadOnly()` (`PRAGMA query_only = ON`) and `Database::openTenantExistingForMaintenance()` so retention inspection and sweeps never create, migrate, or auto-seed missing tenant databases.
+  - Triggered retention on either formal closure or elapsed `pollsCloseTimestamp`, persisted `pending_checkpoint` transactionally before committing DB scrubs, stopped swallowing `dispatch_log` and `seed_voters.json` unlink errors, ran a single authoritative `PRAGMA wal_checkpoint(TRUNCATE)` before marking completion, and kept incomplete/failed runs visible in overdue monitoring (`--check-overdue`, `--json`, and `/admin` overdue & unavailable-store banners).
+  - Expanded unit (`Test 41`, 41/41 passing) and HTTP security (`HTTP 30`, 30/30 passing) regression suites.
+
 ## [0.12.0] - 2026-12-17
 
 ### Added

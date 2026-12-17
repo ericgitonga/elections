@@ -912,6 +912,79 @@ class PlatformAuth {
             $now = date('Y-m-d H:i:s');
             $note = mb_substr(trim($reviewNote), 0, 300);
 
+            if ($decision === 'rejected') {
+                $shouldRevertSandbox = false;
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $subStmt = $pdo->prepare('SELECT * FROM payment_submissions WHERE id = :id LIMIT 1');
+                    $subStmt->execute([':id' => $id]);
+                    $sub = $subStmt->fetch(PDO::FETCH_ASSOC);
+                    if (!$sub) {
+                        throw new InvalidArgumentException('Payment submission not found.');
+                    }
+                    if ((string)$sub['status'] !== 'pending') {
+                        throw new InvalidArgumentException('This payment submission has already been reviewed and cannot be modified.');
+                    }
+                    if (strtolower(trim((string)$sub['tenant_slug'])) !== $slug) {
+                        throw new InvalidArgumentException('Payment submission target mismatch.');
+                    }
+
+                    $tenant = TenantManager::loadTenant($slug);
+                    if ($tenant === null) {
+                        throw new InvalidArgumentException('Target organization no longer exists.');
+                    }
+                    $recordedInst = trim((string)($sub['tenant_instance_id'] ?? ''));
+                    if (!$tenant->isLiveProduction() && $recordedInst !== '' && !hash_equals($tenant->instanceId, $recordedInst)) {
+                        throw new InvalidArgumentException('This payment submission belongs to an archived/purged instance of this organization and cannot be applied.');
+                    }
+                    if ($tenant->isLiveProduction() && $tenant->approvedPaymentId === $id) {
+                        throw new InvalidArgumentException('Cannot reject this payment: live election activation already completed for this submission. Approve to reconcile.');
+                    }
+
+                    $finalNote = ($tenant->isLiveProduction() && $note === '')
+                        ? 'Superseded (organization already active)'
+                        : $note;
+
+                    $upd = $pdo->prepare("UPDATE payment_submissions SET status = 'rejected', activation_phase = '', review_note = :note, reviewed_at = :at WHERE id = :id AND status = 'pending'");
+                    $upd->execute([':note' => $finalNote, ':at' => $now, ':id' => $id]);
+                    if ($upd->rowCount() !== 1) {
+                        throw new InvalidArgumentException('Payment submission was already reviewed by another session.');
+                    }
+
+                    if (!$tenant->isLiveProduction()) {
+                        $otherPending = $pdo->prepare("SELECT COUNT(*) FROM payment_submissions WHERE tenant_slug = :slug AND status = 'pending'");
+                        $otherPending->execute([':slug' => $slug]);
+                        $shouldRevertSandbox = ((int)$otherPending->fetchColumn() === 0);
+                    }
+
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $e) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $e;
+                }
+
+                if ($shouldRevertSandbox) {
+                    TenantManager::updateBillingStatus($slug, 'sandbox', '');
+                }
+                return self::getPaymentSubmission($id) ?? [];
+            }
+
+            // Approval flow — Authoritative 3-Phase Restartable Activation (#220 H-03):
+            // Live status (`billing.status = 'active'`) is NEVER published until AFTER platform.sqlite
+            // authoritatively commits `status = 'approved'`:
+            //   Phase 1: Commit `activation_phase = 'tenant_preparing'` in platform.sqlite, then run idempotent
+            //            `TenantManager::prepareTenantForLiveActivation()` (clears rehearsal data, rotates instanceId,
+            //            keeps `billing.status = 'pending_verification'`).
+            //   Phase 2: Commit authoritative `status = 'approved'`, `activation_phase = 'payment_approved'`
+            //            in platform.sqlite and supersede competing pending payments.
+            //   Phase 3: Run idempotent `TenantManager::finalizeTenantLiveActivation()` (flips `billing.status = 'active'`)
+            //            and mark `activation_phase = 'completed'` in platform.sqlite.
+            // Re-invoking `reviewPaymentSubmission($id, 'approved')` after an interruption in Phase 1, 2, or 3
+            // cleanly resumes and completes the remaining phases without losing or re-wiping live election state.
+            $txRef = '';
+            $needsPhase1 = true;
+            $needsPhase2 = true;
+
             $pdo->exec('BEGIN IMMEDIATE');
             try {
                 $subStmt = $pdo->prepare('SELECT * FROM payment_submissions WHERE id = :id LIMIT 1');
@@ -920,35 +993,54 @@ class PlatformAuth {
                 if (!$sub) {
                     throw new InvalidArgumentException('Payment submission not found.');
                 }
-                if ((string)$sub['status'] !== 'pending') {
-                    throw new InvalidArgumentException('This payment submission has already been reviewed and cannot be modified.');
-                }
                 if (strtolower(trim((string)$sub['tenant_slug'])) !== $slug) {
                     throw new InvalidArgumentException('Payment submission target mismatch.');
                 }
 
-                $recordedInst = trim((string)($sub['tenant_instance_id'] ?? ''));
+                $curStatus = (string)($sub['status'] ?? '');
+                $prevPhase = trim((string)($sub['activation_phase'] ?? ''));
+                $txRef = (string)($sub['transaction_ref'] ?? '');
+                $subRef = strtoupper(trim($txRef));
+
                 $tenant = TenantManager::loadTenant($slug);
                 if ($tenant === null) {
                     throw new InvalidArgumentException('Target organization no longer exists.');
                 }
-                if ($recordedInst !== '' && !hash_equals($tenant->instanceId, $recordedInst)) {
-                    throw new InvalidArgumentException('This payment submission belongs to an archived/purged instance of this organization and cannot be applied.');
-                }
-                if ($decision === 'approved') {
-                    // Enforce cross-tenant transaction_ref uniqueness before activating (#200 L1-MED-02)
-                    $subRef = strtoupper(trim((string)($sub['transaction_ref'] ?? '')));
+
+                // Resume interrupted Phase 3: payment was already authoritatively approved in Phase 2
+                if ($curStatus === 'approved' && $prevPhase === 'payment_approved') {
+                    $needsPhase1 = false;
+                    $needsPhase2 = false;
+                    $pdo->exec('COMMIT');
+                } elseif ($curStatus !== 'pending') {
+                    throw new InvalidArgumentException('This payment submission has already been reviewed and cannot be modified.');
+                } else {
+                    $alreadyPreparedForSelf = ($tenant->approvedPaymentId === $id && $prevPhase === 'tenant_preparing');
+                    if ($tenant->isLiveProduction()) {
+                        if ($tenant->approvedPaymentId === $id) {
+                            $needsPhase1 = false;
+                        } else {
+                            throw new InvalidArgumentException('This organization is already active for live voting.');
+                        }
+                    } elseif (!$alreadyPreparedForSelf) {
+                        $recordedInst = trim((string)($sub['tenant_instance_id'] ?? ''));
+                        if ($recordedInst !== '' && !hash_equals($tenant->instanceId, $recordedInst)) {
+                            throw new InvalidArgumentException('This payment submission belongs to an archived/purged instance of this organization and cannot be applied.');
+                        }
+                    }
+
+                    // Enforce cross-tenant transaction_ref uniqueness against any other approved or in-flight submission (#200, #220)
                     if ($subRef !== '') {
-                        $dupApprovedStmt = $pdo->prepare("
+                        $dupStmt = $pdo->prepare("
                             SELECT id, tenant_slug
                             FROM payment_submissions
                             WHERE UPPER(TRIM(transaction_ref)) = :ref
-                              AND status = 'approved'
+                              AND (status = 'approved' OR activation_phase IN ('tenant_preparing', 'payment_approved'))
                               AND id != :id
                             LIMIT 1
                         ");
-                        $dupApprovedStmt->execute([':ref' => $subRef, ':id' => $id]);
-                        $dupApp = $dupApprovedStmt->fetch(PDO::FETCH_ASSOC);
+                        $dupStmt->execute([':ref' => $subRef, ':id' => $id]);
+                        $dupApp = $dupStmt->fetch(PDO::FETCH_ASSOC);
                         if ($dupApp) {
                             throw new InvalidArgumentException(sprintf(
                                 "Cannot approve payment #%d: transaction reference '%s' was already approved for organization '%s' (#%d).",
@@ -959,44 +1051,73 @@ class PlatformAuth {
                             ));
                         }
                     }
-                }
-                if ($tenant->isLiveProduction()) {
-                    // Never downgrade or re-reset an already active live election
-                    if ($decision === 'rejected') {
-                        $upd = $pdo->prepare("UPDATE payment_submissions SET status = 'rejected', review_note = :note, reviewed_at = :at WHERE id = :id AND status = 'pending'");
-                        $upd->execute([':note' => $note !== '' ? $note : 'Superseded (organization already active)', ':at' => $now, ':id' => $id]);
-                        $pdo->exec('COMMIT');
-                        return self::getPaymentSubmission($id) ?? [];
+
+                    $phase1Mark = $pdo->prepare("
+                        UPDATE payment_submissions
+                        SET activation_phase = 'tenant_preparing',
+                            activation_started_at = COALESCE(activation_started_at, :at),
+                            review_note = :note
+                        WHERE id = :id AND status = 'pending'
+                    ");
+                    $phase1Mark->execute([':at' => $now, ':note' => $note, ':id' => $id]);
+                    if ($phase1Mark->rowCount() !== 1) {
+                        throw new InvalidArgumentException('Payment submission was already reviewed by another session.');
                     }
-                    throw new InvalidArgumentException('This organization is already active for live voting.');
+                    $pdo->exec('COMMIT');
                 }
+            } catch (\Throwable $e) {
+                @$pdo->exec('ROLLBACK');
+                throw $e;
+            }
 
-                // Conditional pending-only transition
-                $stmt = $pdo->prepare("UPDATE payment_submissions SET status = :st, review_note = :note, reviewed_at = :at WHERE id = :id AND status = 'pending'");
-                $stmt->execute([
-                    ':st'   => $decision,
-                    ':note' => $note,
-                    ':at'   => $now,
-                    ':id'   => $id,
-                ]);
-                if ($stmt->rowCount() !== 1) {
-                    throw new InvalidArgumentException('Payment submission was already reviewed by another session.');
-                }
+            // Phase 1 execution: prepare tenant (stays pending_verification — NOT live yet)
+            if ($needsPhase1) {
+                TenantManager::prepareTenantForLiveActivation($slug, $txRef, $id);
+            }
 
-                if ($decision === 'approved') {
-                    // Supersede any other stale pending submissions for the same tenant
-                    $sup = $pdo->prepare("UPDATE payment_submissions SET status = 'superseded', review_note = 'Superseded by approved payment', reviewed_at = :at WHERE tenant_slug = :slug AND id != :id AND status = 'pending'");
+            // Phase 2 execution: commit authoritative payment approval in platform.sqlite BEFORE exposing live status
+            if ($needsPhase2) {
+                $pdo->exec('BEGIN IMMEDIATE');
+                try {
+                    $phase2 = $pdo->prepare("
+                        UPDATE payment_submissions
+                        SET status = 'approved',
+                            activation_phase = 'payment_approved',
+                            review_note = :note,
+                            reviewed_at = :at
+                        WHERE id = :id AND status = 'pending'
+                    ");
+                    $phase2->execute([':note' => $note, ':at' => $now, ':id' => $id]);
+                    if ($phase2->rowCount() !== 1) {
+                        throw new InvalidArgumentException('Payment submission was already reviewed by another session.');
+                    }
+                    $sup = $pdo->prepare("
+                        UPDATE payment_submissions
+                        SET status = 'superseded',
+                            activation_phase = '',
+                            review_note = 'Superseded by approved payment',
+                            reviewed_at = :at
+                        WHERE tenant_slug = :slug AND id != :id AND status = 'pending'
+                    ");
                     $sup->execute([':at' => $now, ':slug' => $slug, ':id' => $id]);
-                    TenantManager::activateTenantAfterPayment($slug, (string)$sub['transaction_ref']);
-                } else {
-                    // Only revert to sandbox if no other pending payment exists and tenant is not live
-                    $otherPending = $pdo->prepare("SELECT COUNT(*) FROM payment_submissions WHERE tenant_slug = :slug AND status = 'pending'");
-                    $otherPending->execute([':slug' => $slug]);
-                    if ((int)$otherPending->fetchColumn() === 0) {
-                        TenantManager::updateBillingStatus($slug, 'sandbox', '');
-                    }
+                    $pdo->exec('COMMIT');
+                } catch (\Throwable $e) {
+                    @$pdo->exec('ROLLBACK');
+                    throw $e;
                 }
+            }
 
+            // Phase 3 execution: publish live billing.status = 'active' strictly after payment approval committed
+            TenantManager::finalizeTenantLiveActivation($slug, $txRef, $id);
+
+            $pdo->exec('BEGIN IMMEDIATE');
+            try {
+                $phase3 = $pdo->prepare("
+                    UPDATE payment_submissions
+                    SET activation_phase = 'completed'
+                    WHERE id = :id AND status = 'approved'
+                ");
+                $phase3->execute([':id' => $id]);
                 $pdo->exec('COMMIT');
             } catch (\Throwable $e) {
                 @$pdo->exec('ROLLBACK');

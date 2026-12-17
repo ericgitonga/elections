@@ -3302,6 +3302,317 @@ try {
         ], $roC);
     });
 
+    // =========================================================================
+    // HTTP TEST 30: Codex Pairing Hardening — Single-Use Invite Replay (#218),
+    //               Unpublished/Orphan Media Gate (#219), Admin Overdue Retention Scrub (#221)
+    // =========================================================================
+    http_test('Codex Pairing Hardening: single-use invite replay block, media publication gate & admin retention scrub (#218, #219, #221)', function () use ($baseUrl, $adminPass, $tmpBase) {
+        $adminC = [];
+        $sGet = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $sLoginCsrf = extract_input($sGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/setup", [
+            'login_csrf_token'  => $sLoginCsrf,
+            'auth_action'       => 'super_admin_login',
+            'platform_password' => $adminPass,
+        ], $adminC);
+        $setupPage = http_req('GET', "{$baseUrl}/setup", [], $adminC);
+        $setupCsrf = extract_input($setupPage['body'], 'csrf_token');
+
+        $slug = 'codex-http-' . bin2hex(random_bytes(3));
+        $futureOpen = date('Y-m-d\TH:i', time() + 86400 * 5);
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'Codex HTTP Hardening Org',
+            'tenant_slug'            => $slug,
+            'short_code'             => 'CHHO',
+            'election_title'         => 'CHHO 2027',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'CHHO-PIN-2027',
+            'initial_billing_status' => 'active',
+            'mod_nominations_present'=> '1',
+            'mod_nominations'        => '1',
+            'mod_nominees_present'   => '1',
+            'mod_nominees'           => '1',
+            'voter_csv_text'         => "Alice One,alice@chho.org,Y\nBob Two,bob@chho.org,Y",
+            'positions'              => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+
+        // 30a (#219 H-02): Unpublished nominee draft photo returns 404 anonymously, 200 private/no-store to RO, 200 public after publication; orphan file returns 404
+        $roC = [];
+        $nGet = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        $nLoginCsrf = extract_input($nGet['body'], 'login_csrf_token');
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'login_csrf_token' => $nLoginCsrf,
+            'pin'              => 'CHHO-PIN-2027',
+        ], $roC);
+        $nDash = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        $nCsrf = extract_input($nDash['body'], 'csrf_token');
+        preg_match('/<select id="comm-add-pos"[^>]*>.*?<option value="([^"]+)"/s', $nDash['body'], $mp);
+        preg_match('/<select id="comm-add-member"[^>]*>.*?<option value="(\d+)"/s', $nDash['body'], $mv);
+        $posId = $mp[1] ?? 'chair';
+        $nomVid = $mv[1] ?? '1';
+
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'add_committee_nomination',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $nomVid,
+        ], $roC);
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $nomVid,
+            'decision_status'  => 'accepted',
+        ], $roC);
+
+        // Create a valid 10x10 PNG in memory and upload as draft nominee photo (BEFORE publishing)
+        $img = imagecreatetruecolor(10, 10);
+        ob_start();
+        imagepng($img);
+        $pngBytes = (string)ob_get_clean();
+        imagedestroy($img);
+
+        http_multipart_post("{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'update_nominee_manual',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $nomVid,
+            'writeup_text'     => 'Draft manifesto for Alice.',
+        ], [
+            'nominee_photo' => [
+                'filename'     => 'alice.png',
+                'content_type' => 'image/png',
+                'content'      => $pngBytes,
+            ],
+        ], $roC);
+
+        $nAfterUp = http_req('GET', "{$baseUrl}/{$slug}/nominations", [], $roC);
+        assert_ok(preg_match('#/' . preg_quote($slug, '#') . '/media/(nom_[a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp))#', $nAfterUp['body'], $mPhoto) === 1, '#219: Extracted draft nominee photo URL');
+        $draftFile = $mPhoto[1];
+
+        $anonC = [];
+        $anonDraft = http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $anonC);
+        assert_ok($anonDraft['status'] === 404, '#219: Unpublished nominee draft photo returns HTTP 404 to anonymous visitor');
+
+        $roDraft = http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $roC);
+        $roDraftHeaders = implode("\n", $roDraft['headers']);
+        assert_ok(
+            $roDraft['status'] === 200 && stripos($roDraftHeaders, 'private, no-store') !== false,
+            '#219: Authenticated RO can preview draft nominee photo with Cache-Control: private, no-store'
+        );
+
+        // Drop an unreferenced orphan file in uploads/ -> MUST return 404 even for authenticated RO
+        $uploadsDir = "{$tmpBase}/tenants/{$slug}/uploads";
+        file_put_contents("{$uploadsDir}/orphan_unlisted.png", $pngBytes);
+        $roOrphan = http_req('GET', "{$baseUrl}/{$slug}/media/orphan_unlisted.png", [], $roC);
+        assert_ok($roOrphan['status'] === 404, '#219: Unlisted/orphan file on disk returns HTTP 404 even for authenticated RO');
+
+        // Publish accepted nominees -> draft photo is now publicly accessible with immediate revalidation + ETag
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $roC);
+        $anonPub = http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $anonC);
+        $anonPubHeaders = implode("\n", $anonPub['headers']);
+        assert_ok(
+            $anonPub['status'] === 200
+            && stripos($anonPubHeaders, 'public, no-cache, must-revalidate') !== false
+            && preg_match('/^ETag:\s*("[^"]+")/im', $anonPubHeaders, $mEtag) === 1,
+            '#219: Published nominee photo serves publicly with no-cache, must-revalidate and strong ETag'
+        );
+        $reval304 = http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $anonC, ['If-None-Match: ' . $mEtag[1]]);
+        assert_ok($reval304['status'] === 304, '#219: Conditional ETag revalidation returns HTTP 304');
+
+        // Withdrawal lifecycle: decline nominee & re-publish -> photo immediately 404s and unreferenced file is pruned
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $nomVid,
+            'decision_status'  => 'declined',
+        ], $roC);
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $roC);
+        assert_ok(http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $anonC)['status'] === 404, '#219: Withdrawn nominee photo immediately returns HTTP 404 anonymously');
+        assert_ok(http_req('GET', "{$baseUrl}/{$slug}/media/{$draftFile}", [], $roC)['status'] === 404, '#219: Withdrawn nominee photo returns HTTP 404 to RO too');
+        assert_ok(!is_file("{$uploadsDir}/{$draftFile}"), '#219: Unreferenced withdrawn nominee photo pruned from uploads/');
+
+        // Re-accept & re-populate nominee so ballot has a candidate for 30b single-use invite test
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'set_decision',
+            'position_id'      => $posId,
+            'nominee_voter_id' => $nomVid,
+            'decision_status'  => 'accepted',
+        ], $roC);
+        http_req('POST', "{$baseUrl}/{$slug}/nominations", [
+            'csrf_token'       => $nCsrf,
+            'committee_action' => 'submit_populate_nominees',
+        ], $roC);
+
+        // Open polls and finalize portal design so official voting & signed ?invite= interstitial are live
+        $rDash = http_req('GET', "{$baseUrl}/{$slug}/results", [], $roC);
+        $rCsrf = extract_input($rDash['body'], 'csrf_token');
+        $openNowNairobi = (new DateTimeImmutable('-5 minutes', new DateTimeZone('Africa/Nairobi')))->format('Y-m-d\TH:i');
+        http_req('POST', "{$baseUrl}/{$slug}/results", [
+            'csrf_token'          => $rCsrf,
+            'action'              => 'update_timings',
+            'polls_open_at'       => $openNowNairobi,
+            'voting_window_hours' => '48',
+        ], $roC);
+        http_req('POST', "{$baseUrl}/{$slug}/results", [
+            'csrf_token'      => $rCsrf,
+            'action'          => 'finalize_design',
+            'reset_test_data' => '1',
+        ], $roC);
+
+        // 30b (#218 H-01): Single-use invite link works once, then replay from a second session is rejected
+        $csvRes = http_req('GET', "{$baseUrl}/setup?download=dispatch_csv&slug={$slug}", [], $adminC);
+        assert_ok(preg_match('/\?invite=([A-Za-z0-9._%-]+)/', $csvRes['body'], $mInv) === 1, '#218: Extracted signed invite from dispatch CSV');
+        $invTok = rawurldecode($mInv[1]);
+
+        $v1C = [];
+        $g1 = http_req('GET', "{$baseUrl}/{$slug}/?invite=" . rawurlencode($invTok), [], $v1C);
+        assert_ok($g1['status'] === 200 && str_contains($g1['body'], 'invite_token'), '#218: First GET ?invite= shows confirmation interstitial');
+        $g2 = http_req('GET', "{$baseUrl}/{$slug}/?invite=" . rawurlencode($invTok), [], $v1C);
+        assert_ok($g2['status'] === 200 && str_contains($g2['body'], 'invite_token'), '#218: Second GET ?invite= still works (GET is non-mutating)');
+
+        $v1Csrf = extract_input($g1['body'], 'csrf_token');
+        $p1 = http_req('POST', "{$baseUrl}/{$slug}/", [
+            'csrf_token'   => $v1Csrf,
+            'invite_token' => $invTok,
+        ], $v1C);
+        assert_ok($p1['status'] === 200 && str_contains($p1['body'], 'Alice One') && !str_contains($p1['body'], 'already been used'), '#218: First POST redemption authenticates voter cleanly');
+
+        // Attacker / second holder attempts to replay the same invite link
+        $attackerC = [];
+        $gReplay = http_req('GET', "{$baseUrl}/{$slug}/?invite=" . rawurlencode($invTok), [], $attackerC);
+        assert_ok(str_contains($gReplay['body'], 'already been used, revoked, or has expired'), '#218: Consumed invite rejected on GET preview');
+        $attCsrf = extract_input($gReplay['body'], 'csrf_token');
+        $pReplay = http_req('POST', "{$baseUrl}/{$slug}/", [
+            'csrf_token'   => $attCsrf,
+            'invite_token' => $invTok,
+        ], $attackerC);
+        assert_ok(str_contains($pReplay['body'], 'already been used, revoked, or expired') && !str_contains($pReplay['body'], 'Official Ballot'), '#218: Replayed POST invite_token rejected');
+
+        // 30c (#221 H-04): /admin surfaces overdue retention alert and scrubs cleanly via run_pii_retention
+        $cfgFile = "{$tmpBase}/tenants/{$slug}/config.json";
+        $cfgJson = json_decode((string)file_get_contents($cfgFile), true);
+        $cfgJson['schedule']['pollsOpenAt'] = date('c', time() - 86400 * 37);
+        $cfgJson['schedule']['pollsCloseAt'] = date('c', time() - 86400 * 35);
+        $cfgJson['schedule']['statusOverride'] = '';
+        file_put_contents($cfgFile, json_encode($cfgJson, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        $admOverdue = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(str_contains($admOverdue['body'], 'Post-Election PII Retention Overdue') && str_contains($admOverdue['body'], 'Scrub Overdue PII Now'), '#221: /admin alerts Super-Admin about overdue PII retention');
+
+        $admCsrf = extract_input($admOverdue['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $admCsrf,
+            'admin_action' => 'run_pii_retention',
+            'slug'         => $slug,
+        ], $adminC);
+        $admAfterScrub = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(
+            str_contains($admAfterScrub['body'], 'PII retention scrub completed')
+            && !str_contains($admAfterScrub['body'], 'Codex HTTP Hardening Org (/' . $slug . '/) still hold'),
+            '#221: Super-Admin one-click retention scrub clears overdue tenant PII'
+        );
+        assert_ok(!is_file("{$tmpBase}/tenants/{$slug}/seed_voters.json"), '#221: seed_voters.json removed by /admin retention scrub');
+
+        // 30d (#220 H-03): Interrupted Phase-2 payment activation surfaces Resume Activation on /admin and recovers cleanly via HTTP
+        $recSlug = 'codex-rec-' . bin2hex(random_bytes(3));
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'             => $setupCsrf,
+            'setup_action'           => 'instantiate_tenant',
+            'election_mode'          => 'standalone',
+            'org_name'               => 'Codex Recovery Org',
+            'tenant_slug'            => $recSlug,
+            'short_code'             => 'CRO',
+            'election_title'         => 'CRO 2027',
+            'polls_open_at'          => $futureOpen,
+            'tally_reveal_delay_min' => '0',
+            'quorum_preset'          => 'none',
+            'registrar_pin'          => 'CRO-PIN-2027',
+            'initial_billing_status' => 'sandbox',
+            'voter_csv_text'         => "Carol Three,carol@cro.org,Y",
+            'positions'              => [['title' => 'Chair', 'seats' => '1', 'min' => '1', 'max' => '1']],
+        ], $adminC);
+        $recRef = 'MPESA-HTTP-REC-' . strtoupper(bin2hex(random_bytes(3)));
+        http_req('POST', "{$baseUrl}/setup", [
+            'csrf_token'      => $setupCsrf,
+            'setup_action'    => 'submit_payment',
+            'tenant_slug'     => $recSlug,
+            'payment_method'  => 'M-Pesa',
+            'transaction_ref' => $recRef,
+            'amount_kes'      => 'KES 35,000',
+            'payer_name'      => 'Carol Three',
+        ], $adminC);
+
+        // Simulate interruption right after Phase 2 committed `status='approved', activation_phase='payment_approved'` while tenant stayed `pending_verification`
+        $platDb = new PDO('sqlite:' . "{$tmpBase}/data/platform.sqlite");
+        $platDb->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $payId = (int)$platDb->query("SELECT id FROM payment_submissions WHERE tenant_slug = " . $platDb->quote($recSlug) . " ORDER BY id DESC LIMIT 1")->fetchColumn();
+        assert_ok($payId > 0, '#220: Located payment submission for HTTP recovery test');
+        $platDb->prepare("UPDATE payment_submissions SET status = 'approved', activation_phase = 'payment_approved', reviewed_at = :at WHERE id = :id")
+            ->execute([':at' => date('Y-m-d H:i:s'), ':id' => $payId]);
+        $recCfgFile = "{$tmpBase}/tenants/{$recSlug}/config.json";
+        $recCfg = json_decode((string)file_get_contents($recCfgFile), true);
+        $recCfg['billing']['status'] = 'pending_verification';
+        $recCfg['billing']['approvedPaymentId'] = $payId;
+        $recCfg['billing']['paymentReference'] = $recRef;
+        $recCfg['billing']['preparedAt'] = date('c');
+        file_put_contents($recCfgFile, json_encode($recCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        $admResume = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        assert_ok(
+            str_contains($admResume['body'], 'Approved — Finalization Pending')
+            && str_contains($admResume['body'], 'Resume Activation'),
+            '#220: /admin surfaces interrupted payment_approved activation with Resume Activation button'
+        );
+        $admCsrfRec = extract_input($admResume['body'], 'csrf_token');
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'   => $admCsrfRec,
+            'admin_action' => 'review_payment',
+            'payment_id'   => (string)$payId,
+            'decision'     => 'approved',
+        ], $adminC);
+        $admResumed = http_req('GET', "{$baseUrl}/admin", [], $adminC);
+        $recCfgAfter = json_decode((string)file_get_contents($recCfgFile), true);
+        $recPhaseAfter = (string)$platDb->query("SELECT activation_phase FROM payment_submissions WHERE id = {$payId}")->fetchColumn();
+        assert_ok(
+            ($recCfgAfter['billing']['status'] ?? '') === 'active'
+            && $recPhaseAfter === 'completed'
+            && !str_contains($admResumed['body'], 'Resume Activation'),
+            '#220: Clicking Resume Activation on /admin completes Phase 3, activates tenant, and clears recovery prompt'
+        );
+
+        // Clean up both test tenants
+        $recInstId = extract_purge_instance_id($admResumed['body'], $recSlug);
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrfRec,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $recSlug,
+            'expected_instance_id' => $recInstId,
+            'confirm_org_name'     => 'Codex Recovery Org',
+        ], $adminC);
+        $instId = extract_purge_instance_id($admResumed['body'], $slug);
+        http_req('POST', "{$baseUrl}/admin", [
+            'csrf_token'           => $admCsrfRec,
+            'admin_action'         => 'purge_tenant',
+            'slug'                 => $slug,
+            'expected_instance_id' => $instId,
+            'confirm_org_name'     => 'Codex HTTP Hardening Org',
+        ], $adminC);
+    });
+
     echo "\n>>> ALL {$passed} HTTP SECURITY & MULTI-TENANT TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     proc_terminate($proc);

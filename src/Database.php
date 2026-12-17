@@ -8,8 +8,8 @@ use RuntimeException;
  * Per-tenant and platform database connection manager (SQLite WAL default, MySQL supported).
  */
 class Database {
-    private const TENANT_SCHEMA_VERSION = 5;
-    private const PLATFORM_SCHEMA_VERSION = 3;
+    private const TENANT_SCHEMA_VERSION = 6;
+    private const PLATFORM_SCHEMA_VERSION = 4;
 
     /** @var array<string, PDO> */
     private static array $instances = [];
@@ -45,6 +45,72 @@ class Database {
             self::$instances[$key] = $pdo;
         }
         return self::$instances[$key];
+    }
+
+    /**
+     * Open an existing tenant database in strict read-only inspection mode (#221 H-04).
+     * Never creates a missing database file, never runs schema migrations, and never auto-seeds voters.
+     * Returns null when the tenant database file does not exist.
+     */
+    public static function openTenantReadOnly(TenantConfig $tenant): ?PDO {
+        if ($tenant->dbType === 'mysql') {
+            $dsn = sprintf(
+                'mysql:host=%s;dbname=%s;charset=utf8mb4',
+                $tenant->mysqlConfig['host'] ?? 'localhost',
+                $tenant->mysqlConfig['name'] ?? ''
+            );
+            $pdo = new PDO(
+                $dsn,
+                (string)($tenant->mysqlConfig['user'] ?? ''),
+                (string)($tenant->mysqlConfig['pass'] ?? ''),
+                [
+                    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                ]
+            );
+            return $pdo;
+        }
+
+        if (!is_file($tenant->sqlitePath) || !is_readable($tenant->sqlitePath)) {
+            return null;
+        }
+        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $pdo->exec('PRAGMA busy_timeout = 5000;');
+        $pdo->exec('PRAGMA query_only = ON;');
+        return $pdo;
+    }
+
+    /**
+     * Open an existing tenant database for maintenance operations (e.g., post-election PII retention) (#221 H-04).
+     * Strictly requires the database file to already exist — never creates a replacement database, never runs
+     * schema migrations, and never auto-seeds voters. Returns null if the database file is missing/unreadable.
+     */
+    public static function openTenantExistingForMaintenance(TenantConfig $tenant): ?PDO {
+        if ($tenant->dbType === 'mysql') {
+            $dsn = sprintf(
+                'mysql:host=%s;dbname=%s;charset=utf8mb4',
+                $tenant->mysqlConfig['host'] ?? 'localhost',
+                $tenant->mysqlConfig['name'] ?? ''
+            );
+            return new PDO(
+                $dsn,
+                (string)($tenant->mysqlConfig['user'] ?? ''),
+                (string)($tenant->mysqlConfig['pass'] ?? ''),
+                [
+                    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                ]
+            );
+        }
+
+        if (!is_file($tenant->sqlitePath) || !is_readable($tenant->sqlitePath)) {
+            return null;
+        }
+        $pdo = new PDO('sqlite:' . $tenant->sqlitePath);
+        self::configureSqliteConnection($pdo, true);
+        return $pdo;
     }
 
     public static function forPlatform(): PDO {
@@ -100,6 +166,8 @@ class Database {
                     notes TEXT DEFAULT '',
                     receipt_filename TEXT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
+                    activation_phase TEXT NOT NULL DEFAULT '',
+                    activation_started_at DATETIME NULL,
                     review_note TEXT DEFAULT '',
                     submitted_at DATETIME NOT NULL,
                     reviewed_at DATETIME NULL
@@ -116,6 +184,8 @@ class Database {
                     || !in_array('policy_version', $userCols, true)
                     || !in_array('consent_accepted_at', $userCols, true)
                     || !in_array('tenant_instance_id', $payCols, true)
+                    || !in_array('activation_phase', $payCols, true)
+                    || !in_array('activation_started_at', $payCols, true)
                 ) {
                     $pdo->exec('BEGIN IMMEDIATE');
                     try {
@@ -132,6 +202,12 @@ class Database {
                         $payColsLocked = array_column($pdo->query('PRAGMA table_info(payment_submissions)')->fetchAll(PDO::FETCH_ASSOC), 'name');
                         if (!in_array('tenant_instance_id', $payColsLocked, true)) {
                             $pdo->exec("ALTER TABLE payment_submissions ADD COLUMN tenant_instance_id TEXT NOT NULL DEFAULT ''");
+                        }
+                        if (!in_array('activation_phase', $payColsLocked, true)) {
+                            $pdo->exec("ALTER TABLE payment_submissions ADD COLUMN activation_phase TEXT NOT NULL DEFAULT ''");
+                        }
+                        if (!in_array('activation_started_at', $payColsLocked, true)) {
+                            $pdo->exec('ALTER TABLE payment_submissions ADD COLUMN activation_started_at DATETIME NULL');
                         }
                         $pdo->exec('COMMIT');
                     } catch (\Throwable $migErr) {
@@ -379,6 +455,17 @@ class Database {
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_nom_decisions_pos_status ON nomination_decisions(position_id, status);
+
+                CREATE TABLE IF NOT EXISTS voter_invites (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    invite_hash TEXT UNIQUE NOT NULL,
+                    voter_id INTEGER NOT NULL,
+                    issued_at DATETIME NOT NULL,
+                    expires_at DATETIME NOT NULL,
+                    consumed_at DATETIME NULL,
+                    revoked_at DATETIME NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_voter_invites_voter ON voter_invites(voter_id);
             ");
 
             $seedClosedStmt = $pdo->prepare("INSERT OR IGNORE INTO election_settings (setting_key, setting_value, updated_at) VALUES ('polls_closed', '0', :at)");
@@ -671,6 +758,17 @@ class Database {
                     updated_at DATETIME NOT NULL,
                     UNIQUE KEY uq_nom_decisions_pos_nom (position_id, nominee_voter_id),
                     INDEX idx_nom_decisions_pos_status (position_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+                CREATE TABLE IF NOT EXISTS voter_invites (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    invite_hash VARCHAR(64) UNIQUE NOT NULL,
+                    voter_id INT NOT NULL,
+                    issued_at DATETIME NOT NULL,
+                    expires_at DATETIME NOT NULL,
+                    consumed_at DATETIME NULL,
+                    revoked_at DATETIME NULL,
+                    INDEX idx_voter_invites_voter (voter_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             ");
 

@@ -2,6 +2,14 @@
 
 All notable changes to the Societies Elections platform are documented in this file.
 
+## [0.12.3] - 2026-12-18
+
+### Fixed
+- **Shared-Host SQLite Non-URI Fallback & Degraded Tenant Visibility (`src/Database.php`, `src/TenantManager.php`, `src/Pages/admin.php`, `tests/test_voting.php`)** (#233):
+  - Added `Database::openExistingSqlitePdo()` so `createTenantConnection()`, `openTenantReadOnly()`, and `openTenantExistingForMaintenance()` prefer SQLite URI syntax (`sqlite:file:<path>?mode=rw|ro`) where supported and cleanly fall back to plain `sqlite:<path>` on hosts where `libsqlite3` lacks `SQLITE_USE_URI` or PHP `open_basedir` rejects `file:` DSNs — while preserving all `#231` M-10 fail-closed guarantees (re-verifying `isValidExistingSqliteFile()`, validating C-level no-create open via `SQLite3` without `SQLITE3_OPEN_CREATE` when available, and enforcing `PRAGMA query_only = ON` for read-only connections).
+  - Updated `TenantManager::listTenants()` and `src/Pages/admin.php` so tenants whose database temporarily fails to open remain visible in the Super-Admin dashboard with a `DB Unavailable` status pill instead of being silently dropped from the list.
+  - Added unit regression test `Test 43` (43/43 unit, 31/31 HTTP passing) exercising the non-URI fallback and degraded tenant listing.
+
 ## [0.12.2] - 2026-12-17
 
 ### Security, Privacy & DPA 2019 Medium Hardening (Codex Adversarial Pairing — #223–#227, #229–#231)

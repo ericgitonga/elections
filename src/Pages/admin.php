@@ -1045,14 +1045,16 @@ $pendingActionTotal = $kpis['pendingUsers'] + $kpis['pendingPayments'];
                                     default                => 'Sandbox',
                                 };
                                 $pClass = match ($pStatus) {
-                                    'open'   => 'admin-pill-open',
-                                    'closed' => 'admin-pill-closed',
-                                    default  => 'admin-pill-scheduled',
+                                    'open'        => 'admin-pill-open',
+                                    'closed'      => 'admin-pill-closed',
+                                    'unavailable' => 'admin-pill-pending',
+                                    default       => 'admin-pill-scheduled',
                                 };
                                 $pLabel = match ($pStatus) {
-                                    'open'   => 'Polls Open',
-                                    'closed' => 'Polls Closed',
-                                    default  => 'Scheduled',
+                                    'open'        => 'Polls Open',
+                                    'closed'      => 'Polls Closed',
+                                    'unavailable' => 'DB Unavailable',
+                                    default       => 'Scheduled',
                                 };
                                 $searchBlob = strtolower(implode(' ', [
                                     (string)$t['orgName'],

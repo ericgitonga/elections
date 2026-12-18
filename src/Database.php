@@ -14,6 +14,16 @@ class Database {
     /** @var array<string, PDO> */
     private static array $instances = [];
     private static ?PDO $platformInstance = null;
+    private static ?bool $sqliteUriSupported = null;
+    private static bool $forcePlainSqliteFallback = false;
+
+    /**
+     * Test hook to exercise the non-URI SQLite fallback path deterministically on hosts that support SQLITE_USE_URI.
+     */
+    public static function setForcePlainSqliteFallbackForTesting(bool $force): void {
+        self::$forcePlainSqliteFallback = $force;
+        self::$sqliteUriSupported = null;
+    }
 
     /**
      * Apply per-connection SQLite pragmas in safe order:
@@ -68,8 +78,57 @@ class Database {
     }
 
     /**
-     * Open an existing tenant database in strict read-only inspection mode (#221 H-04, #231 M-10).
-     * Uses SQLite URI mode=ro (genuine C-library read-only + no-create), never runs schema migrations,
+     * Open an existing SQLite database file without ever silently creating a blank replacement (#231 M-10, #233).
+     * Prefers SQLite URI mode (`file:<path>?mode=ro|rw`) where supported by the host's pdo_sqlite/libsqlite3,
+     * and falls back cleanly to plain `sqlite:<path>` when URI DSNs are unsupported or blocked by PHP open_basedir
+     * (after re-verifying file validity and, when ext-sqlite3 is available, confirming C-level no-create open).
+     */
+    private static function openExistingSqlitePdo(string $path, bool $readOnly = false): PDO {
+        if (!self::isValidExistingSqliteFile($path)) {
+            throw new RuntimeException('Authoritative election database file is missing, empty, or corrupted.');
+        }
+
+        if (!self::$forcePlainSqliteFallback && self::$sqliteUriSupported !== false) {
+            $mode = $readOnly ? 'ro' : 'rw';
+            try {
+                $pdo = new PDO('sqlite:file:' . $path . '?mode=' . $mode);
+                self::$sqliteUriSupported = true;
+                return $pdo;
+            } catch (\PDOException $uriErr) {
+                // On shared hosts whose libsqlite3 lacks SQLITE_USE_URI or where PHP open_basedir rejects `file:` DSNs,
+                // PDO throws SQLSTATE[HY000] [14] unable to open database file. Re-verify the existing file before
+                // falling back so we never create a blank replacement database.
+                if (!self::isValidExistingSqliteFile($path)) {
+                    throw new RuntimeException('Authoritative election database file is missing, empty, or corrupted.', 0, $uriErr);
+                }
+            }
+        }
+
+        if (class_exists(\SQLite3::class) && defined('SQLITE3_OPEN_READONLY') && defined('SQLITE3_OPEN_READWRITE')) {
+            $flags = $readOnly ? \SQLITE3_OPEN_READONLY : \SQLITE3_OPEN_READWRITE;
+            try {
+                $probe = new \SQLite3($path, $flags);
+                $probe->close();
+            } catch (\Throwable $sqlite3Err) {
+                throw new RuntimeException('Authoritative election database file could not be opened: ' . $sqlite3Err->getMessage(), 0, $sqlite3Err);
+            }
+        }
+
+        if (!self::isValidExistingSqliteFile($path)) {
+            throw new RuntimeException('Authoritative election database file is missing, empty, or corrupted.');
+        }
+
+        $pdo = new PDO('sqlite:' . $path);
+        if (!self::$forcePlainSqliteFallback) {
+            self::$sqliteUriSupported = false;
+        }
+        return $pdo;
+    }
+
+    /**
+     * Open an existing tenant database in strict read-only inspection mode (#221 H-04, #231 M-10, #233).
+     * Prefers SQLite URI mode=ro and safely falls back to plain path + PRAGMA query_only = ON when
+     * the host lacks SQLITE_USE_URI or blocks `file:` via open_basedir; never runs schema migrations
      * and never auto-seeds voters. Returns null when the tenant database file is missing, empty, or invalid.
      */
     public static function openTenantReadOnly(TenantConfig $tenant): ?PDO {
@@ -94,7 +153,7 @@ class Database {
         if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
             return null;
         }
-        $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=ro');
+        $pdo = self::openExistingSqlitePdo($tenant->sqlitePath, true);
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
         $pdo->exec('PRAGMA busy_timeout = 5000;');
@@ -103,8 +162,8 @@ class Database {
     }
 
     /**
-     * Open an existing tenant database for maintenance operations (e.g., post-election PII retention) (#221 H-04, #231 M-10).
-     * Uses SQLite URI mode=rw (strictly existing-file-only, no-create), verifies initialized schema (`voters`),
+     * Open an existing tenant database for maintenance operations (e.g., post-election PII retention) (#221 H-04, #231 M-10, #233).
+     * Strictly requires the database file to already exist, verifies initialized schema (`voters`),
      * never runs schema migrations, and never auto-seeds voters. Returns null if missing/unreadable/invalid.
      */
     public static function openTenantExistingForMaintenance(TenantConfig $tenant): ?PDO {
@@ -128,7 +187,7 @@ class Database {
         if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
             return null;
         }
-        $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=rw');
+        $pdo = self::openExistingSqlitePdo($tenant->sqlitePath, false);
         self::configureSqliteConnection($pdo, true);
         $hasVoters = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voters' LIMIT 1")->fetchColumn();
         if ($hasVoters === false) {
@@ -310,8 +369,8 @@ class Database {
                 if (!self::isValidExistingSqliteFile($tenant->sqlitePath)) {
                     throw new RuntimeException('Authoritative election database file is empty or corrupted. Portal is unavailable until restored and verified.');
                 }
-                // Open strictly with SQLite mode=rw (no-create at C-library level) so normal requests can NEVER create a replacement DB (#231 M-10)
-                $pdo = new PDO('sqlite:file:' . $tenant->sqlitePath . '?mode=rw');
+                // Open existing DB strictly in no-create mode (prefers URI mode=rw; safely falls back on hosts lacking SQLITE_USE_URI / open_basedir) (#231 M-10, #233)
+                $pdo = self::openExistingSqlitePdo($tenant->sqlitePath, false);
                 self::configureSqliteConnection($pdo, true);
                 $hasVoters = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voters' LIMIT 1")->fetchColumn();
                 if ($hasVoters === false) {

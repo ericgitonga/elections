@@ -3979,6 +3979,111 @@ PHP;
         @unlink($pDir . '/' . $approvedReceiptFile);
     });
 
+    // 43. Shared-host SQLite non-URI fallback & degraded tenant visibility (#233)
+    test_case('Shared-host SQLite non-URI fallback preserves M-10 fail-closed guarantees & keeps tenants visible (#233)', function () {
+        $fbSlug = 'fb-host-' . substr(bin2hex(random_bytes(4)), 0, 6);
+        $fbRes = TenantManager::instantiateTenant(
+            [
+                'tenantId'     => $fbSlug,
+                'organization' => [
+                    'name'          => 'Fallback Host Society',
+                    'shortCode'     => 'FHS',
+                    'electionTitle' => '2026 AGM Elections',
+                    'timezone'      => 'Africa/Nairobi',
+                ],
+                'schedule'     => [
+                    'pollsOpenAt'       => date('c', time() - 3600),
+                    'votingWindowHours' => 24,
+                    'statusOverride'    => '',
+                ],
+                'positions'    => [
+                    [
+                        'id'            => 'chair',
+                        'title'         => 'Chairperson',
+                        'seats'         => 1,
+                        'minSelections' => 1,
+                        'maxSelections' => 1,
+                        'candidates'    => [['name' => 'Amina Otieno', 'subtitle' => 'Member'], ['name' => 'Brian Kamau', 'subtitle' => 'Member']],
+                    ],
+                ],
+            ],
+            'FHS-PIN-2026',
+            "Name,Email,Phone,Group,Voting Eligible\nAmina Otieno,amina@fhs.org,,Member,Y\nBrian Kamau,brian@fhs.org,,Member,Y\n",
+            'https://elections.ericgitonga.com',
+            false,
+            'sandbox'
+        );
+
+        $fbTenant = $fbRes['tenant'];
+        try {
+            // Simulate a shared host whose pdo_sqlite / open_basedir rejects sqlite:file:... URI DSNs
+            Database::resetConnections();
+            Database::setForcePlainSqliteFallbackForTesting(true);
+
+            // 1. Valid existing DB opens cleanly across forTenant, openTenantReadOnly, and openTenantExistingForMaintenance
+            $pdoRw = Database::forTenant($fbTenant);
+            assert_eq(2, (int)$pdoRw->query('SELECT COUNT(*) FROM voters')->fetchColumn(), '#233: Fallback forTenant() opens valid existing SQLite DB');
+
+            $pdoRo = Database::openTenantReadOnly($fbTenant);
+            assert_true($pdoRo !== null, '#233: Fallback openTenantReadOnly() opens valid existing SQLite DB');
+            $roBlocked = false;
+            try {
+                $pdoRo->exec("DELETE FROM voters WHERE id = 1");
+            } catch (\Throwable $e) {
+                $roBlocked = true;
+            }
+            assert_true($roBlocked, '#233: Fallback openTenantReadOnly() enforces PRAGMA query_only = ON');
+
+            $pdoMaint = Database::openTenantExistingForMaintenance($fbTenant);
+            assert_true($pdoMaint !== null, '#233: Fallback openTenantExistingForMaintenance() opens valid existing SQLite DB');
+
+            // 2. Missing DB still fails closed without creating replacement file AND tenant remains visible in listTenants()
+            Database::resetConnections();
+            @unlink($fbTenant->sqlitePath);
+            @unlink($fbTenant->sqlitePath . '-wal');
+            @unlink($fbTenant->sqlitePath . '-shm');
+
+            $missingCaught = false;
+            try {
+                Database::forTenant($fbTenant);
+            } catch (\RuntimeException $e) {
+                $missingCaught = stripos($e->getMessage(), 'database file is missing') !== false;
+            }
+            clearstatcache(true, $fbTenant->sqlitePath);
+            assert_true(
+                $missingCaught && !is_file($fbTenant->sqlitePath),
+                '#233: Fallback forTenant() still fails closed when DB is missing and never creates a replacement file'
+            );
+
+            $listed = TenantManager::listTenants(null);
+            $matched = array_values(array_filter($listed, static fn($t) => ($t['slug'] ?? '') === $fbSlug));
+            assert_eq(1, count($matched), '#233: Tenant with unavailable DB remains visible in listTenants() instead of silently disappearing');
+            assert_true(!empty($matched[0]['dbUnavailable']) && ($matched[0]['pollsStatus'] ?? '') === 'unavailable', '#233: listTenants() marks degraded tenant as dbUnavailable/unavailable');
+            clearstatcache(true, $fbTenant->sqlitePath);
+            assert_true(!is_file($fbTenant->sqlitePath), '#233: listTenants() does not create a blank DB for degraded tenant');
+
+            // 3. 0-byte file also fails closed across all 3 helpers in fallback mode
+            file_put_contents($fbTenant->sqlitePath, '');
+            $zeroCaught = false;
+            try {
+                Database::forTenant($fbTenant);
+            } catch (\RuntimeException $e) {
+                $zeroCaught = stripos($e->getMessage(), 'empty or corrupted') !== false;
+            }
+            assert_true(
+                $zeroCaught
+                && Database::openTenantReadOnly($fbTenant) === null
+                && Database::openTenantExistingForMaintenance($fbTenant) === null
+                && filesize($fbTenant->sqlitePath) === 0,
+                '#233: Fallback helpers still refuse 0-byte SQLite files without initializing them'
+            );
+        } finally {
+            Database::setForcePlainSqliteFallbackForTesting(false);
+            Database::resetConnections();
+            TenantManager::purgeTenant($fbSlug, $fbTenant->instanceId);
+        }
+    });
+
     echo "\n>>> ALL {$passed} UNIT & MULTI-TENANT ENGINE TESTS PASSED SUCCESSFULLY! <<<\n";
 } finally {
     Database::resetConnections();

@@ -353,18 +353,32 @@ class TenantManager {
                 if ($ownerUserId !== null && $tenant->ownerUserId !== $ownerUserId) {
                     continue;
                 }
-                $pdo = Database::forTenant($tenant);
-                $engine = new VoteEngine($tenant, $pdo);
-                $turnout = $engine->getAggregateTurnout();
-                $totalVoters = (int)$turnout['total_voters'];
-                $ballotsCast = (int)$turnout['ballots_cast'];
-                $turnoutPercent = $totalVoters > 0 ? round(($ballotsCast / $totalVoters) * 100, 1) : 0.0;
-                $pollsClosed = $engine->isPollsFormallyClosed();
-                $pollsStatus = $pollsClosed ? 'closed' : ($tenant->isPollsOpenBySchedule(false) ? 'open' : 'scheduled');
+                $totalVoters = 0;
+                $ballotsCast = 0;
+                $turnoutPercent = 0.0;
+                $pollsClosed = false;
+                $pollsStatus = $tenant->isPollsOpenBySchedule(false) ? 'open' : 'scheduled';
                 $trafficHits = 0;
+                $dbUnavailable = false;
+                $dbError = '';
                 try {
-                    $trafficHits = (int)$pdo->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
-                } catch (\Throwable $ignored) {
+                    $pdo = Database::forTenant($tenant);
+                    $engine = new VoteEngine($tenant, $pdo);
+                    $turnout = $engine->getAggregateTurnout();
+                    $totalVoters = (int)$turnout['total_voters'];
+                    $ballotsCast = (int)$turnout['ballots_cast'];
+                    $turnoutPercent = $totalVoters > 0 ? round(($ballotsCast / $totalVoters) * 100, 1) : 0.0;
+                    $pollsClosed = $engine->isPollsFormallyClosed();
+                    $pollsStatus = $pollsClosed ? 'closed' : ($tenant->isPollsOpenBySchedule(false) ? 'open' : 'scheduled');
+                    try {
+                        $trafficHits = (int)$pdo->query('SELECT COUNT(*) FROM page_visits')->fetchColumn();
+                    } catch (\Throwable $ignored) {
+                    }
+                } catch (\Throwable $dbErr) {
+                    $dbUnavailable = true;
+                    $dbError = $dbErr->getMessage();
+                    $pollsStatus = 'unavailable';
+                    error_log("Tenant '{$entry}' database unavailable during listTenants: " . $dbError);
                 }
                 $createdTs = $tenant->createdAt !== '' ? (int)(strtotime($tenant->createdAt) ?: 0) : 0;
                 $createdLabel = $createdTs > 0 ? $tenant->formatTimestamp($createdTs, 'j M Y, H:i') : 'Legacy';
@@ -383,6 +397,8 @@ class TenantManager {
                     'pollsOpenTimestamp'    => $tenant->pollsOpenTimestamp,
                     'pollsOpenLabel'        => $tenant->electionDateLabel(),
                     'pollsStatus'           => $pollsStatus,
+                    'dbUnavailable'         => $dbUnavailable,
+                    'dbError'               => $dbError,
                     'positionsCount'        => count($tenant->positions),
                     'candidatesCount'       => count($tenant->getAllCandidates()),
                     'votersCount'           => $totalVoters,
@@ -398,7 +414,7 @@ class TenantManager {
                     'editDeadlineAt'        => $tenant->editDeadlineAt,
                     'editDeadlineLabel'     => $tenant->editDeadlineLabel(),
                     'editDeadlineNote'      => $tenant->editDeadlineNote,
-                    'isDesignEditable'      => !$pollsClosed && $tenant->isDesignEditable(),
+                    'isDesignEditable'      => !$dbUnavailable && !$pollsClosed && $tenant->isDesignEditable(),
                     'isEditDeadlinePassed'  => $tenant->isEditDeadlinePassed(),
                     'designLockReason'      => $tenant->designLockReason(),
                     'electionMode'          => $tenant->electionMode,
